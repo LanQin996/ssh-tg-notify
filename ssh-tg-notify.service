@@ -1,0 +1,19 @@
+[Unit]
+Description=Telegram notifications for successful SSH logins
+After=systemd-journald.service network.target
+
+[Service]
+Type=simple
+User=ssh-tg-notify
+Group=ssh-tg-notify
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/python3 -IBu /usr/local/lib/ssh-tg-notify/ssh_tg_notify.py
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

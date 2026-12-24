@@ -1,0 +1,466 @@
+use super::*;
+use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use ssh_tg_common::{DAY, Event, Grant, Host, http_client, now, sha256};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+async fn serve_test(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+fn memory() -> Connection {
+    database::open(Path::new(":memory:")).unwrap()
+}
+fn host() -> Host {
+    Host {
+        hostname: "test-host".into(),
+        os: "Debian 12".into(),
+    }
+}
+fn login() -> Event {
+    Event {
+        id: sha256("cursor"),
+        occurred_at: now(),
+        offset_seconds: 28800,
+        user: "alice".into(),
+        ip: "2001:db8::4".parse().unwrap(),
+        port: 22345,
+        method: "publickey".into(),
+    }
+}
+fn register(conn: &Connection, name: &str) -> Grant {
+    let (_, code) = nodes::add(conn, name).unwrap();
+    nodes::enroll(conn, &code, &host()).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn malformed_optional_configuration_does_not_prevent_ingestion_and_delivery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let admin = dir.path().join("admin.json");
+    let visitor = dir.path().join("visitor.json");
+    std::fs::write(&admin, "invalid")?;
+    std::fs::write(&visitor, "{}")?;
+    let cfg = config::Config::from_input(
+        &b"https://test.example.org\n123:test\n42\n42\nserver\n"[..],
+        None,
+    )?;
+    let c = memory();
+    let grant = register(&c, "edge");
+    let db = database::Db::new(c);
+    let (app, gate) = web_services(&cfg, db.clone(), &admin, &visitor);
+    let gate = gate.expect("unavailable visitor gate");
+    assert_eq!(
+        gate.admit_message(101, None, 1, None, false).await?.0,
+        visitor::Decision::Unavailable
+    );
+    let base = serve_test(app).await;
+    let http = http_client()?;
+    for path in ["/", "/?verify", "/ui-api/overview", "/ui-api/settings"] {
+        assert_eq!(
+            http.get(format!("{base}{path}")).send().await?.status(),
+            404
+        );
+    }
+    // A damaged feature preference must not poison either the journal or the SSH queue.
+    db.run(|c| {
+        c.execute("INSERT INTO runtime_settings VALUES(1,'bad')", [])?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        http.post(format!("{base}/api/v1/events"))
+            .bearer_auth(&grant.credential)
+            .json(&login())
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let (capture, mut sent) = mpsc::unbounded_channel();
+    let tg = bot::Telegram::mock(
+        serve_test(Router::new().route(
+            "/sendMessage",
+            post(move |Json(data): Json<Value>| {
+                capture.send(data).unwrap();
+                async { Json(json!({"ok":true,"result":{"message_id":1}})) }
+            }),
+        ))
+        .await,
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let worker = tokio::spawn(bot::deliver(db.clone(), tg, "42".into(), rx));
+    let alert = timeout(Duration::from_secs(3), sent.recv()).await?.unwrap();
+    assert!(alert["text"].as_str().unwrap().contains("SSH 登录成功"));
+    drop(tx);
+    worker.await??;
+    assert!(db.run(database::next_pending).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_private_send_cannot_block_ssh_or_mix_confirmation_ids() -> Result<()> {
+    let conn = memory();
+    let grant = register(&conn, "edge");
+    let digest = sha256(&grant.credential);
+    // Login and presence sequences both begin at one, but acknowledgements must
+    // affect only the source queue. A missed scan queues offline, then recovery.
+    conn.execute("UPDATE nodes SET seen=?", [now() - 240])?;
+    let db = database::Db::new(conn);
+    let (capture, mut observed) = mpsc::unbounded_channel();
+    let tg = bot::Telegram::mock(
+        serve_test(Router::new().route(
+            "/sendMessage",
+            post(move |Json(data): Json<Value>| {
+                capture.send(data.clone()).unwrap();
+                async move {
+                    if data["chat_id"] == 101 {
+                        sleep(Duration::from_secs(10)).await;
+                    }
+                    Json(json!({"ok":true,"result":{"message_id":1}}))
+                }
+            }),
+        ))
+        .await,
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let worker = tokio::spawn(bot::deliver(db.clone(), tg, "-10001".into(), rx));
+    let private = tokio::spawn(async move {
+        bot::send(&tx, "sendMessage", json!({"chat_id":101,"text":"fixture"})).await
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(3), observed.recv())
+            .await?
+            .unwrap()["chat_id"],
+        101
+    );
+    db.run(move |c| {
+        assert!(nodes::heartbeat(c, &digest, &host())?);
+        assert_eq!(nodes::ingest(c, &digest, &login())?, Some(true));
+        Ok(())
+    })
+    .await?;
+    db.ready.notify_one();
+    timeout(Duration::from_secs(4), async {
+        for label in ["SSH 登录成功", "分机离线", "分机恢复在线"] {
+            let item = observed.recv().await.unwrap();
+            assert_eq!(item["chat_id"], "-10001");
+            assert!(item["text"].as_str().unwrap().contains(label));
+            assert!(item.get("reply_markup").is_none());
+        }
+        while db.run(|c| presence::pending_count(c)).await.unwrap() != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert!(db.run(database::next_pending).await?.is_none());
+    assert!(!private.is_finished());
+    worker.abort();
+    private.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_worker_restarts_without_orphaning_the_first_attempt() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(supervise("test", move || {
+        let n = attempts.fetch_add(1, Ordering::SeqCst);
+        let tx = tx.clone();
+        async move {
+            if n == 0 {
+                anyhow::bail!("expected test failure");
+            }
+            tx.send(n)?;
+            std::future::pending().await
+        }
+    }));
+    assert_eq!(timeout(Duration::from_secs(6), rx.recv()).await?, Some(1));
+    task.abort();
+    assert_eq!(timeout(Duration::from_secs(2), rx.recv()).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_pair_once_ingest_twice_revoke_and_isolate_nodes() {
+    let conn = memory();
+    let (id, code) = nodes::add(&conn, "香港-01").unwrap();
+    let other = register(&conn, "香港-02");
+    let db = database::Db::new(conn);
+    let base = serve_test(api::router(db.clone())).await;
+    let client = http_client().unwrap();
+    let post = |path: &str| client.post(format!("{base}/api/v1/{path}"));
+    let enroll = || {
+        post("enroll")
+            .json(&json!({"code":code,"host":host()}))
+            .send()
+    };
+    let (a, b) = tokio::join!(enroll(), enroll());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (ok, bad) = if a.status().is_success() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    let grant: Grant = ok.json().await.unwrap();
+    assert_eq!(grant.node_id, id);
+    let event = login();
+    let push = |credential: &str| post("events").bearer_auth(credential).json(&event).send();
+    assert_eq!(
+        post("events").json(&event).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(push(&code).await.unwrap().status(), 401);
+    for token in [&grant.credential, &grant.credential, &other.credential] {
+        assert_eq!(
+            push(token).await.unwrap().json::<Value>().await.unwrap(),
+            json!({"accepted":true})
+        );
+    }
+    let mut invalid = serde_json::to_value(&event).unwrap();
+    invalid["node_id"] = json!(other.node_id);
+    assert_eq!(
+        post("events")
+            .bearer_auth(&grant.credential)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    let mut expired = event;
+    expired.occurred_at -= 31 * DAY;
+    assert_eq!(
+        post("events")
+            .bearer_auth(&grant.credential)
+            .json(&expired)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    let beat = |key: &str| post("heartbeat").bearer_auth(key).json(&host()).send();
+    assert_eq!(beat(&grant.credential).await.unwrap().status(), 200);
+    let expected_hash = sha256(&grant.credential);
+    db.run(move |c| {
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM logins", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        let hash: String = c.query_row(
+            "SELECT secret_hash FROM nodes WHERE id=? AND pair_hash IS NULL",
+            [id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(hash, expected_hash);
+        nodes::revoke(c, id)
+    })
+    .await
+    .unwrap();
+    assert_eq!(beat(&grant.credential).await.unwrap().status(), 401);
+    assert_eq!(beat(&other.credential).await.unwrap().status(), 200);
+    assert_eq!(
+        client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/logs"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[test]
+fn expiry_renewal_and_history_retention() {
+    let mut conn = memory();
+    let (id, expired) = nodes::add(&conn, "test").unwrap();
+    conn.execute("UPDATE nodes SET expires=?", [now() - 1])
+        .unwrap();
+    assert!(nodes::enroll(&conn, &expired, &host()).unwrap().is_none());
+    let code = nodes::reissue(&conn, id).unwrap();
+    let grant = nodes::enroll(&conn, &code, &host()).unwrap().unwrap();
+    assert!(nodes::reissue(&conn, id).is_err());
+    nodes::rename(&conn, id, "renamed").unwrap();
+    let mut e = login();
+    nodes::ingest(&mut conn, &sha256(&grant.credential), &e).unwrap();
+    let pending = database::next_pending(&mut conn).unwrap().unwrap();
+    assert!(pending.message.contains("renamed"));
+    database::record_delivery(&conn, pending.seq, Some(20)).unwrap();
+    assert!(database::next_pending(&mut conn).unwrap().is_none());
+    e.occurred_at -= 31 * DAY;
+    e.id = sha256("expired");
+    nodes::ingest(&mut conn, &sha256(&grant.credential), &e).unwrap();
+    database::cleanup(&conn).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM logins", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn imports_python_config_and_mapping_only_for_matching_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("old.json");
+    ssh_tg_common::write_json(
+        &cfg_path,
+        &json!({"bot_token":"123:test","admin_id":42,"chat_id":-100,"server_name":"web-1"}),
+    )
+    .unwrap();
+    let cfg = config::Config::from_input(
+        &b"https://notify.example.com\n\n\n\n\n"[..],
+        Some(&cfg_path),
+    )
+    .unwrap();
+    assert_eq!(cfg.chat_id, "-100");
+    assert_eq!(cfg.scope(), "123-42");
+    let legacy = dir.path().join("relay-123-42.sqlite3");
+    let old = Connection::open(&legacy).unwrap();
+    old.execute_batch("CREATE TABLE routes(mid INTEGER PRIMARY KEY,visitor INTEGER,created INTEGER); CREATE TABLE progress(id INTEGER PRIMARY KEY,next_id INTEGER,updated INTEGER);").unwrap();
+    old.execute(
+        "INSERT INTO routes VALUES (5,101,?),(6,102,?)",
+        params![now(), now() - 31 * DAY],
+    )
+    .unwrap();
+    old.execute("INSERT INTO progress VALUES(1,18,?)", [now()])
+        .unwrap();
+    drop(old);
+    let db_path = dir.path().join("hub.db");
+    let mut db = database::open(&db_path).unwrap();
+    assert_eq!(
+        database::import_legacy(&mut db, &legacy, &cfg.scope()).unwrap(),
+        1
+    );
+    database::commit_update(&mut db, &cfg.scope(), 20, None).unwrap();
+    assert_eq!(
+        database::import_legacy(&mut db, &legacy, &cfg.scope()).unwrap(),
+        0
+    );
+    drop(db);
+    let db = database::open(&db_path).unwrap();
+    assert_eq!(database::offset(&db, &cfg.scope()).unwrap(), 20);
+    assert_eq!(
+        database::destination(&db, &cfg.scope(), 5).unwrap(),
+        Some(101)
+    );
+    assert_eq!(database::destination(&db, &cfg.scope(), 6).unwrap(), None);
+    assert_eq!(database::destination(&db, "123-43", 5).unwrap(), None);
+}
+
+#[tokio::test]
+async fn persisted_outbox_then_two_visitors_and_admin_replies_via_mock_telegram() {
+    type Mail = Arc<Mutex<Vec<Value>>>;
+    async fn capture(State(sent): State<Mail>, Json(body): Json<Value>) -> Json<Value> {
+        let mut sent = sent.lock().unwrap();
+        sent.push(body);
+        Json(json!({"ok":true,"result":{"message_id":sent.len()}}))
+    }
+    async fn poll(Json(body): Json<Value>) -> Json<Value> {
+        if body["offset"] == 0 {
+            let update = |n: i64, uid: i64, reply: i64| json!({"update_id":n,"message":{"chat":{"type":"private","id":uid},"from":{"id":uid},"message_id":n,"text":"hello","reply_to_message":{"message_id":reply}}});
+            Json(
+                json!({"ok":true,"result":[update(10,101,0),update(11,102,0),update(12,42,3),update(13,42,2),update(14,42,1)]}),
+            )
+        } else {
+            sleep(Duration::from_secs(5)).await;
+            Json(json!({"ok":true,"result":[]}))
+        }
+    }
+    let sent: Mail = Arc::default();
+    let app = Router::new()
+        .route("/sendMessage", post(capture))
+        .route("/copyMessage", post(capture))
+        .route("/getUpdates", post(poll))
+        .with_state(sent.clone());
+    let tg = bot::Telegram::mock(serve_test(app).await);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let mut conn = database::open(&path).unwrap();
+    let grant = register(&conn, "server-a");
+    nodes::ingest(&mut conn, &sha256(&grant.credential), &login()).unwrap();
+    drop(conn);
+    let db = database::Db::new(database::open(&path).unwrap());
+    let (tx, rx) = mpsc::channel(4);
+    let worker = tokio::spawn(bot::deliver(db.clone(), tg.clone(), "42".into(), rx));
+    let gate = visitor::Gate::fixture(db.clone(), &[101, 102]).await;
+    let polling = tokio::spawn(relay::poll(tg, tx, Arc::new(gate)));
+    timeout(Duration::from_secs(5), async {
+        while db.run(|c| database::offset(c, "123-42")).await.unwrap() != 15 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    polling.abort();
+    worker.abort();
+    let calls = sent.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(calls[0]["text"].as_str().unwrap().contains("SSH 登录成功"));
+    assert_eq!(calls[3]["chat_id"], 102);
+    assert_eq!(calls[4]["chat_id"], 101);
+    assert_eq!(calls[5]["chat_id"], 42);
+    assert!(calls[5]["text"].as_str().unwrap().contains("未发送"));
+    let mut reopened = database::open(&path).unwrap();
+    assert!(database::next_pending(&mut reopened).unwrap().is_none());
+    assert_eq!(database::destination(&reopened, "123-42", 1).unwrap(), None);
+    assert_eq!(
+        database::destination(&reopened, "123-42", 2).unwrap(),
+        Some(101)
+    );
+}
+
+#[tokio::test]
+async fn bot_throttle_is_respected_and_webhooks_are_never_removed() {
+    let app = Router::new()
+        .route(
+            "/sendMessage",
+            post(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"ok":false,"parameters":{"retry_after":7}})),
+                )
+            }),
+        )
+        .route(
+            "/getWebhookInfo",
+            post(|| async { Json(json!({"ok":true,"result":{"url":"https://example.org/"}})) }),
+        );
+    let tg = bot::Telegram::mock(serve_test(app).await);
+    let cfg =
+        config::Config::from_input(&b"https://example.org\n123:test\n42\n42\nhub\n"[..], None)
+            .unwrap();
+    assert!(
+        tg.check(&cfg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Webhook")
+    );
+    assert_eq!(
+        tg.call("sendMessage", json!({}))
+            .await
+            .unwrap_err()
+            .retry_after,
+        Some(7)
+    );
+}

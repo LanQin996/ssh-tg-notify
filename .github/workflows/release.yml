@@ -1,0 +1,103 @@
+name: Rust CI and release
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release tag against the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must be v$version to match Cargo.toml"
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build Vue and shadcn-vue single-file panel
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+          test -s web/dist/index.html
+      - name: Prepare stable Rust and musl
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          rustup component add rustfmt clippy
+          sudo apt-get update
+          sudo apt-get install -y musl-tools shellcheck
+      - name: Verify
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          bash -n install.sh
+          bash -n deploy/package.sh
+          bash -n docker-hub.sh
+          bash -n deploy/package-docker.sh
+          shellcheck install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
+          python3 -B tests/test_hardening.py
+          python3 -B tests/test_image.py
+      - name: Build static x86_64 binaries
+        run: |
+          cargo build --release --locked --workspace --target x86_64-unknown-linux-musl
+          for role in agent hub; do
+            binary="target/x86_64-unknown-linux-musl/release/ssh-tg-$role"
+            [[ $(readelf -l "$binary") != *INTERP* ]]
+            "$binary" --version
+          done
+          bash deploy/package.sh
+      - name: Package and verify the Hub image with native Agent downloads
+        run: |
+          bash deploy/package-docker.sh
+          docker compose config --quiet
+          docker load -i dist/docker/ssh-tg-hub-image.tar
+          image=$(docker compose config --images)
+          docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
+          cp dist/ssh-tg-notify-{linux,docker}-x86_64.tar.gz dist/rust/
+          cd dist/rust
+          sha256sum ssh-tg-notify-{linux,docker}-x86_64.tar.gz >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/rust/
+          if-no-files-found: error
+  publish-image:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      artifact: linux-x86_64
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
+            ssh-tg-notify-{linux,docker}-x86_64.tar.gz

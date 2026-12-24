@@ -1,0 +1,33 @@
+# Only the Hub runs inside Docker. The Agent archive is served, never executed.
+name: ssh-tg-notify
+services:
+  hub:
+    image: ssh-tg-hub:1.5.0
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    command: ["run", "--container"]
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./runtime/config:/etc/ssh-tg:ro,Z
+      - ./runtime/data:/var/lib/ssh-tg-hub:rw,Z
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ssh-tg-hub", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 10s
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

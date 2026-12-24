@@ -1,0 +1,21 @@
+[Unit]
+Description=SSH-TG login journal agent
+After=systemd-journald.service network.target ssh-tg-hub.service
+
+[Service]
+Type=simple
+User=ssh-tg-agent
+Group=ssh-tg-agent
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/var/lib/ssh-tg-agent
+ExecStart=/usr/local/bin/ssh-tg-agent run
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

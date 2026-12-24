@@ -1,0 +1,20 @@
+[Unit]
+Description=SSH-TG central hub and Telegram relay
+After=network.target
+
+[Service]
+Type=simple
+User=ssh-tg-hub
+Group=ssh-tg-hub
+WorkingDirectory=/var/lib/ssh-tg-hub
+ExecStart=/usr/local/bin/ssh-tg-hub run
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

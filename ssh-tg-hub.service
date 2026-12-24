@@ -1,0 +1,20 @@
+[Unit]
+Description=Telegram private chat relay for SSH notifications
+After=network.target
+
+[Service]
+Type=simple
+User=ssh-tg-hub
+Group=ssh-tg-notify
+WorkingDirectory=/var/lib/ssh-tg-hub
+ExecStart=/usr/bin/python3 -IBu /usr/local/lib/ssh-tg-notify/ssh_tg_hub.py
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

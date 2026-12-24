@@ -1,0 +1,110 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { ArrowRight, CheckCheck, ChevronLeft, ChevronRight, Clock3, FileClock, KeyRound, LockKeyhole, RotateCcw, Search, X } from '@lucide/vue'
+import { Card } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Dialog, DialogContent, DialogTitle, DialogHeader, DialogDescription } from '@/components/ui/dialog'
+import { Select, SelectContent, SelectTrigger, SelectItem, SelectValue } from '@/components/ui/select'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { api, clock, errorText, methods, type Login, type Logs, type Server } from '@/lib/api'
+
+const props = defineProps<{ compact: boolean; servers: Server[]; revision: number; serverId: string; delivery: string }>()
+const emit = defineEmits<{ more: [] }>()
+const limit = computed(() => props.compact ? 5 : 12)
+const defaults = () => ({ node: 'all', user: '', ip: '', days: '30', delivery: 'all' })
+const filters = reactive(defaults())
+const applied = ref(defaults())
+const page = ref(1)
+const records = ref<Logs>({ total: 0, items: [] })
+const pages = computed(() => Math.max(1, Math.ceil(records.value.total / limit.value)))
+const busy = ref(false)
+const error = ref('')
+const selected = ref<Login>()
+let seq = 0
+function reset() { Object.assign(filters, defaults()); apply() }
+function apply() { page.value=1; applied.value = { ...filters }; void load() }
+async function load() {
+  const id = ++seq
+  const params = new URLSearchParams({ page: String(page.value), limit: String(limit.value) })
+  for (const [field, val] of Object.entries(applied.value)) {
+    if (val.trim() && (val !== 'all' || field==='user')) params.set(field, val.trim())
+  }
+  busy.value = true
+  try {
+    const data = await api<Logs>('logs?' + params)
+    if (id !== seq) return
+    records.value = data
+    error.value = ''
+    if (page.value > pages.value) {page.value=pages.value; void load()}
+  } catch (e) { if (id === seq) error.value = errorText(e) }
+  finally { if (id === seq) busy.value = false }
+}
+watch(() => [props.serverId,props.delivery,props.compact], () => {
+  Object.assign(filters, defaults(), { node:props.serverId, delivery:props.delivery }); apply()
+}, { immediate: true })
+watch(() => props.revision, load)
+function move(by: number) { page.value += by; void load() }
+function zone(seconds: number) {
+  const minutes = Math.abs(Math.trunc(seconds / 60))
+  return 'UTC' + (seconds<0?'-':'+') + String(Math.floor(minutes/60)).padStart(2,'0') + ':' + String(minutes%60).padStart(2,'0')
+}
+</script>
+
+<template>
+  <Card class="surface logs gap-0 overflow-hidden py-0">
+    <div class="section-title">
+      <h2>{{ compact ? '最近登录' : '登录明细' }}</h2>
+      <Button v-if="compact" variant="ghost" class="view-all" size="sm" @click="emit('more')">查看全部 <ArrowRight /></Button>
+      <span v-else class="text-xs text-muted-foreground">保留最近 30 天 · 北京时间</span>
+    </div>
+    <form v-if="!compact" class="filter-form" @submit.prevent="apply">
+      <Select v-model="filters.node"><SelectTrigger aria-label="筛选分机" class="w-full min-w-0"><SelectValue/></SelectTrigger>
+        <SelectContent><SelectItem value="all">全部分机</SelectItem><SelectItem v-for="n in servers" :key="n.id" :value="String(n.id)">{{ n.name }}</SelectItem></SelectContent>
+      </Select>
+      <Input v-model="filters.user" placeholder="登录用户" aria-label="登录用户"/>
+      <Input v-model="filters.ip" placeholder="来源 IP" aria-label="来源 IP"/>
+      <Select v-model="filters.days"><SelectTrigger aria-label="时间范围" class="w-full"><SelectValue/></SelectTrigger>
+        <SelectContent><SelectItem v-for="n in [1,3,7,14,30]" :key="n" :value="String(n)">最近 {{ n }} 天</SelectItem></SelectContent>
+      </Select>
+      <Select v-model="filters.delivery"><SelectTrigger aria-label="投递状态" class="w-full"><SelectValue/></SelectTrigger>
+        <SelectContent><SelectItem value="all">全部投递</SelectItem><SelectItem value="sent">已发送</SelectItem><SelectItem value="pending">待发送</SelectItem></SelectContent>
+      </Select>
+      <div class="flex gap-2"><Button :disabled="busy"><Search />查询</Button><Button type="button" aria-label="重置筛选" title="重置筛选" variant="outline" size="icon" @click="reset"><RotateCcw /></Button></div>
+    </form>
+    <p v-if="error" role="alert" class="flex items-center gap-2 px-5 pb-4 text-sm text-destructive"><X class="size-4"/>{{ error }}<Button variant="outline" size="sm" @click="load">重试</Button></p>
+    <Table :aria-busy="busy" class="log-table">
+      <TableHeader><TableRow>
+        <TableHead>分机名称</TableHead><TableHead class="hidden sm:table-cell">登录用户</TableHead><TableHead>来源 IP</TableHead>
+        <TableHead class="hidden lg:table-cell">认证方式</TableHead><TableHead class="hidden md:table-cell">登录时间</TableHead><TableHead>通知状态</TableHead>
+      </TableRow></TableHeader>
+      <TableBody>
+        <TableRow v-for="row in records.items" :key="row.id" class="click-row" tabindex="0" @click="selected=row" @keydown.enter="selected=row">
+          <TableCell><span class="block max-w-[170px] truncate font-medium">{{ row.name }}</span><small class="cell-sub sm:hidden">{{ row.user }}</small></TableCell>
+          <TableCell class="hidden sm:table-cell"><span class="user-tag">{{ row.user }}</span></TableCell>
+          <TableCell><span class="ip-address" :title="row.ip">{{ row.ip }}</span><small class="cell-sub md:hidden">{{ clock(row.occurred).slice(5) }}</small></TableCell>
+          <TableCell class="hidden lg:table-cell"><span class="flex items-center gap-1.5 text-muted-foreground"><component :is="row.method==='publickey'?KeyRound:LockKeyhole" class="size-[14px]"/>{{ methods[row.method] ?? row.method }}</span></TableCell>
+          <TableCell class="hidden text-muted-foreground tabular-nums md:table-cell">{{ clock(row.occurred).slice(compact?5:0) }}</TableCell>
+          <TableCell><span class="delivery" :class="{ pending:!row.sent }"><CheckCheck v-if="row.sent"/><Clock3 v-else/>{{ row.sent?'已发送':'待发送' }}</span></TableCell>
+        </TableRow>
+      </TableBody>
+    </Table>
+    <div v-if="records.items.length===0" class="empty-state"><FileClock/>{{ busy ? '正在查询…' : '暂无符合条件的登录记录' }}</div>
+    <div v-if="!compact" class="page-controls">
+      <span>共 {{ records.total }} 条</span>
+      <div class="flex items-center gap-3"><Button aria-label="上一页" size="icon-sm" variant="outline" :disabled="page<=1||busy" @click="move(-1)"><ChevronLeft/></Button>
+      <span>{{ page }} / {{ pages }}</span><Button aria-label="下一页" size="icon-sm" variant="outline" :disabled="page>=pages||busy" @click="move(1)"><ChevronRight/></Button></div>
+    </div>
+  </Card>
+  <Dialog :open="!!selected" @update:open="!$event && (selected=undefined)">
+    <DialogContent v-if="selected" class="sm:max-w-[430px]">
+      <DialogHeader><DialogTitle>SSH 登录详情</DialogTitle><DialogDescription>记录 #{{ selected.id }} · {{ selected.name }}</DialogDescription></DialogHeader>
+      <dl class="detail-list">
+        <dt>登录用户</dt><dd>{{ selected.user }}</dd><dt>来源 IP</dt><dd>{{ selected.ip }}</dd><dt>来源端口</dt><dd>{{ selected.port }}</dd>
+        <dt>认证方式</dt><dd>{{ methods[selected.method] ?? selected.method }}</dd>
+        <dt>服务器时间</dt><dd>{{ clock(selected.occurred, selected.offset) }}<br>{{ zone(selected.offset) }}</dd>
+        <dt>通知状态</dt><dd>{{ selected.sent?'已发送':'待发送' }}</dd>
+      </dl>
+    </DialogContent>
+  </Dialog>
+</template>
