@@ -1,4 +1,4 @@
-# Optional source build: docker build --platform linux/amd64 -t ssh-tg-hub:1.5.0 .
+# Optional source build: docker build --platform linux/amd64 -t ssh-tg-hub:local .
 # The release bundle also includes an offline docker-load tar; it needs no build.
 FROM node:24-bookworm-slim AS web
 WORKDIR /build/web

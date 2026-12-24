@@ -6,17 +6,22 @@
 
 准备好专用 HTTPS 域名、Telegram Bot Token、管理员数字 ID。先用管理员账号私聊机器人发 `/start`。使用面板或访客私聊还需 Cloudflare Turnstile 正式站点密钥，使用面板时还需 TOTP 身份验证器。
 
-将 `ssh-tg-notify-docker-x86_64.tar.gz` 上传到主控。在不对外提供静态文件的固定目录解压并执行：
+如果同一主机上已有旧版 systemd 总控，**不要执行新装**。将下面最后一行替换为 `sudo bash docker-hub.sh --migrate-systemd`，见下方迁移说明。
+
+## 从 GHCR 拉取主控镜像
+
+新装默认在线拉取，不用下载源码、离线整合包或手动给镜像打标签。在不对外提供静态文件的固定目录运行：
 
 ```bash
-tar -xzf ssh-tg-notify-docker-x86_64.tar.gz
-cd ssh-tg-docker
+mkdir -p ssh-tg-docker && cd ssh-tg-docker &&
+base=https://github.com/LanQin996/ssh-tg-notify/releases/latest/download &&
+curl -fsSLO "$base/compose.yml" && curl -fsSLO "$base/docker-hub.sh" &&
 sudo bash docker-hub.sh
 ```
 
-如果同一主机上已有旧版 systemd 总控，**不要执行新装**，改用下方迁移命令。
+如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.5.1`。私有包需要先执行 `sudo docker login ghcr.io`。
 
-脚本校验发布包，使用 `docker load` 导入包内镜像，无需从 Docker Hub 拉取镜像或安装 Node.js、Python、Rust。首次运行在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。选择：
+**首次部署请先运行脚本，不要直接执行 `docker compose up`**。脚本将创建配置和数据目录，在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。选择：
 
 | 输入 | 服务 |
 | --- | --- |
@@ -26,18 +31,17 @@ sudo bash docker-hub.sh
 
 向导会隐藏敏感输入。不要录屏或分享二维码。初始化不发送 Telegram 测试消息；启动完执行 `sudo bash docker-hub.sh --check` 才会实际检查 Webhook 和发出测试通知。离线镜像不等于离线运行：总控仍需访问 Telegram 和启用的 Cloudflare 服务。
 
-## 从 GHCR 拉取主控镜像
+## 可选：使用离线镜像
 
-也可以不下载离线包。使用与镜像**相同版本的仓库源码**，在包含 `compose.yaml`、`docker-hub.sh` 和 `Dockerfile` 的项目根目录执行。将 `owner/repo` 换成全小写的 GitHub 仓库路径。私有包需先执行 `sudo docker login ghcr.io`，使用有该包读取权限的账号。
+无法访问 GHCR 时，将 Release 内的 `ssh-tg-notify-docker-x86_64.tar.gz` 上传到主控，解压到单独目录：
 
 ```bash
-image=ghcr.io/owner/repo:1.5.0
-sudo docker pull "$image" &&
-  sudo docker tag "$image" "$(sudo docker compose config --images)" &&
-  sudo bash docker-hub.sh
+tar -xzf ssh-tg-notify-docker-x86_64.tar.gz
+cd ssh-tg-docker
+sudo bash docker-hub.sh
 ```
 
-本地标签供默认禁止自动拉取的 Compose 使用，不会重新构建镜像。初始化、反向代理和分机操作与离线包相同。已有原生主控时将最后一行改为 `sudo bash docker-hub.sh --migrate-systemd`；已用源码目录部署的 Docker 主控更新时，在原目录同步新版部署文件，保留 `runtime/`，拉取并标记对应版本后执行 `sudo bash docker-hub.sh --update`。不要混用带离线镜像的解压目录，脚本会优先校验和加载包内镜像。
+离线包使用独立生成的 `compose.yaml`，只校验和导入包内镜像，不会拉取 GHCR。若从旧离线部署切换到在线部署，先备份原部署目录，将原 `compose.yaml` 改名为 `compose.yaml.bak`，在同一目录下载新版 `compose.yml` 和 `docker-hub.sh`，保留 `runtime/`，执行 `sudo bash docker-hub.sh --update`。不要同时保留两份生效的 Compose 配置。
 
 ## 域名和分机
 
@@ -60,7 +64,7 @@ sudo docker compose exec -T hub ssh-tg-hub node add 香港-01
 
 ## 从原生 systemd 主控迁移
 
-在原主控同一台机器上解压 Docker 整合包，进入 `ssh-tg-docker/`，确保没有其他同名 Compose 项目和未归档的容器数据：
+在原主控同一台机器上准备好在线部署的两个文件或解压离线包，进入 `ssh-tg-docker/`，确保没有其他同名 Compose 项目和未归档的容器数据：
 
 ```bash
 sudo bash docker-hub.sh --migrate-systemd
@@ -90,7 +94,7 @@ sudo bash docker-hub.sh --stop            # 停止并移除容器，保留 runti
 sudo bash docker-hub.sh --start           # 复用配置启动
 ```
 
-更新时将新版 Docker 包解压到原目录，保留 `runtime/`，然后运行 `sudo bash docker-hub.sh --update`。脚本会备份配置和数据库、导入新镜像并等待健康检查。也可在完成初始化后使用 `sudo docker compose up -d` 和 `sudo docker compose ps`。Compose 不从注册表自动拉取；不可只拷贝 compose.yaml 而不加载镜像。镜像不含命令行 shell，使用 `docker compose exec -T hub ssh-tg-hub …` 直接执行管理命令即可。
+在线更新直接运行 `sudo bash docker-hub.sh --update`；如果固定了版本，先修改 `.env` 中的标签。离线更新先将新版离线包解压到原目录，保留 `runtime/`，再运行同一更新命令。脚本会备份配置和数据库、重建容器并等待健康检查。初始化后也可以用 `sudo docker compose up -d`，在线配置每次会拉取镜像，但不会执行脚本的备份和回滚流程。镜像不含命令行 shell，使用 `docker compose exec -T hub ssh-tg-hub …` 直接执行管理命令即可。
 
 如需备份，先停容器再复制整个 `runtime/config/` 与 `runtime/data/` 至安全位置。不要只拷贝运行中的单个 SQLite 文件。恢复时在容器停止状态下还原同一快照的两个目录，再运行 `sudo bash docker-hub.sh --start`。
 
@@ -99,8 +103,8 @@ sudo bash docker-hub.sh --start           # 复用配置启动
 源码包提供 `Dockerfile` 和 `.dockerignore`。在 Linux amd64 构建机项目根目录运行以下命令，使用多阶段构建自动编译 Vue、Hub 和给分机下载的 Agent，运行容器仍只有 Hub；构建需要访问基础镜像及依赖源。
 
 ```bash
-sudo docker build --platform linux/amd64 -t ssh-tg-hub:1.5.0 .
-sudo bash docker-hub.sh
+sudo docker build --platform linux/amd64 -t ssh-tg-hub:local .
+sudo env SSH_TG_IMAGE=ssh-tg-hub:local bash docker-hub.sh
 ```
 
 如果选择通过 Rust 原生构建链生成离线镜像，请在 [README.md](README.md) 的发行构建完成后执行 `bash deploy/package-docker.sh`。镜像生成器使用 Python 3.11+ 标准库，只在构建机运行。

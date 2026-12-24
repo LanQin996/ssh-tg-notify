@@ -1,15 +1,18 @@
-# SSH-TG Notify · Rust Edition 1.5.0
+# SSH-TG Notify · Rust Edition 1.5.1
 
 多台 Linux 服务器共用一个 Telegram 机器人。每台机器运行 **Agent** 读取 OpenSSH 认证成功日志；一台机器运行 **Hub**，负责分机配对、30 天登录记录、通知投递和双向私聊。只有 Hub 持有 Bot Token。可用本地 CLI 管理，也可按需启用内嵌的 Vue 公网面板。Telegram 里的管理员按钮只处理访客私聊，不提供远程 Shell 或服务器管理命令。
 
-**推荐方式：Docker 主控 + 原生分机。** 主控下载 `ssh-tg-notify-docker-x86_64.tar.gz`，内置离线镜像、管理界面和 Agent 发布包，按 [Docker 部署说明](DOCKER.md) 操作。分机仍从面板复制一条命令，**不需要 Docker**。不要在同一台机器同时运行 Docker 和 systemd 两套主控。
+**推荐方式：Docker 主控 + 原生分机。** 主控只需 [compose.yml](compose.yml) 和 [docker-hub.sh](docker-hub.sh)，默认从 GHCR 在线拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`。分机仍从面板复制一条命令，**不需要 Docker**。不要在同一台机器同时运行 Docker 和 systemd 两套主控。
 
 ```bash
-tar -xzf ssh-tg-notify-docker-x86_64.tar.gz
-cd ssh-tg-docker
-sudo bash docker-hub.sh                   # 全新部署
+mkdir -p ssh-tg-docker && cd ssh-tg-docker &&
+base=https://github.com/LanQin996/ssh-tg-notify/releases/latest/download &&
+curl -fsSLO "$base/compose.yml" && curl -fsSLO "$base/docker-hub.sh" &&
+sudo bash docker-hub.sh
 # 若本机已装 systemd 主控，改用 sudo bash docker-hub.sh --migrate-systemd
 ```
+
+首次安装需要在终端完成配置向导。后续在原目录运行 `sudo bash docker-hub.sh --update` 拉取新镜像，备份后重建。固定版本、离线安装和 HTTPS 反代见 [Docker 部署说明](DOCKER.md)。
 
 Docker 版默认只跑 Hub，不挂载宿主机日志或 Docker 套接字。全新部署若需监控主控自身 SSH，请在宿主机也执行一次分机接入命令。文中 `install.sh --hub`、直接运行 Hub CLI 及 systemd 更新命令只适用于原生方式；Docker 用户请使用 `docker-hub.sh` 和 `docker compose exec -T hub ssh-tg-hub …`。
 
@@ -249,7 +252,7 @@ bash deploy/package-docker.sh    # 构建机 Python 3.11+，生成主控容器�
 
 ### GitHub 容器镜像（GHCR）
 
-- **正式发布**：保持 `Cargo.toml` 和 `compose.yaml` 的版本一致，推送对应标签（例如 `git tag v1.5.0 && git push origin v1.5.0`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/owner/repo:1.5.0`、`:v1.5.0` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。
+- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.5.1 && git push origin v1.5.1`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.5.1`、`:v1.5.1` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后再发布包含 `compose.yml` 和 `docker-hub.sh` 的 Release。
 - **手动预览**：在 GitHub 的 **Actions → Publish Hub image to GHCR → Run workflow** 选择分支。使用 `Dockerfile` 构建 `linux/amd64`，只发布 `:preview-<12 位提交号>`，默认分支还会更新 `:edge`。不创建 Release，不覆盖正式版。
 - **权限与拉取**：工作流使用内置 `GITHUB_TOKEN`，需要允许 `packages: write`，不需要配置 Docker Hub 密钥。包名为小写的 GitHub 仓库路径。首次发布后如需匿名拉取，在 GitHub Packages 中将该包设为 Public。实际拉取命令见工作流运行摘要和 [GHCR 部署说明](DOCKER.md#从-ghcr-拉取主控镜像)。分机不拉镜像。
 

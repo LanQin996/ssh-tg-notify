@@ -3,10 +3,20 @@
 # static artifacts. The Agent and native installer are never Docker-dependent.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-"${PYTHON:-python3}" -B deploy/build_image.py
+metadata=$("${PYTHON:-python3}" -B deploy/build_image.py)
+image=${metadata%% *}
+[[ $image == ssh-tg-hub:* ]] || { printf 'Invalid offline image: %s\n' "$image" >&2; exit 1; }
 out=dist/docker
 mkdir -p "$out/deploy"
-cp compose.yaml docker-hub.sh README.md DOCKER.md LICENSE "$out/"
+# Keep the self-contained bundle offline, without duplicating the Compose service.
+while IFS= read -r line; do
+    case $line in
+        '    image: '*) line="    image: $image" ;;
+        '    pull_policy: '*) line='    pull_policy: never' ;;
+    esac
+    printf '%s\n' "$line"
+done < compose.yml > "$out/compose.yaml"
+cp docker-hub.sh README.md DOCKER.md LICENSE "$out/"
 cp deploy/nginx.conf deploy/Caddyfile "$out/deploy/"
 (
     cd "$out"

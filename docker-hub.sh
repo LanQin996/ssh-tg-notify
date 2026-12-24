@@ -24,7 +24,12 @@ cd -P -- "$(dirname -- "$0")"
 [[ $PWD != *:* && $PWD != *$'\n'* ]] || fail '解压路径请勿包含冒号或换行。'
 command -v docker >/dev/null || fail '请先在主控安装 Docker Engine 与 Docker Compose v2。分机不需要 Docker。'
 docker compose version >/dev/null || fail '缺少 docker compose 插件。'
-[[ -f compose.yaml ]] || fail '未找到 compose.yaml，请完整解压主控包。'
+compose_file=compose.yml
+if [[ -f compose.yaml ]]; then
+    [[ ! -f compose.yml ]] || fail '同时存在 compose.yaml 和 compose.yml，请只保留当前部署使用的一个。'
+    compose_file=compose.yaml
+fi
+[[ -f $compose_file ]] || fail '未找到 compose.yml，请将它和 docker-hub.sh 放在同一目录。'
 project=ssh-tg-notify
 hub=ssh-tg-hub
 bin=/usr/local/bin/$hub
@@ -32,7 +37,7 @@ unit=$hub.service
 root=$PWD/runtime
 config=$root/config
 data=$root/data
-compose() { docker compose -p "$project" -f "$PWD/compose.yaml" "$@"; }
+compose() { docker compose -p "$project" -f "$PWD/$compose_file" "$@"; }
 # Do not accidentally stop or replace another project installed in a different directory.
 existing=$(compose ps -a -q hub)
 if [[ -n $existing ]]; then
@@ -62,14 +67,21 @@ elif [[ -d /run/systemd/system ]] && { systemctl is-active --quiet "$unit" || sy
 fi
 
 image=$(compose config --images)
-[[ $image == "$hub:"* && $image != *$'\n'* ]] || fail 'Compose 必须仅包含一个主控服务。'
+[[ $(compose config --services) == hub && $image != *$'\n'* ]] || fail 'Compose 必须仅包含一个主控服务。'
+[[ $image == ghcr.io/* || $image == "$hub:"* ]] || fail '请使用 GHCR 主控镜像或本地构建的主控镜像。'
 archive=$hub-image.tar
 matches_release() {
     local loaded
     loaded=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || return 1
     [[ $loaded == "$expected" || $loaded == "$manifest" ]]
 }
-if [[ -f $archive ]]; then
+if [[ $image == ghcr.io/* ]]; then
+    # Pull before configuration or downtime. All subsequent steps use this local copy.
+    if [[ $mode == --start || $mode == --update || $mode == --migrate-systemd ]] || ! docker image inspect "$image" >/dev/null 2>&1; then
+        printf '从 GHCR 拉取主控镜像：%s\n' "$image"
+        compose pull hub || fail '拉取失败，未停止现有服务。请检查网络、镜像标签及 GHCR 包可见性；私有包请先用 sudo docker login ghcr.io 登录。'
+    fi
+elif [[ -f $archive ]]; then
     sha256sum -c SHA256SUMS || fail '发行包校验失败。请重新下载完整包。'
     expected=$(<IMAGE_ID)
     manifest=$(<MANIFEST_ID)

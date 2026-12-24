@@ -61,13 +61,16 @@ jobs:
       - name: Package and verify the Hub image with native Agent downloads
         run: |
           bash deploy/package-docker.sh
-          docker compose config --quiet
+          docker compose -f compose.yml config --quiet
+          test "$(docker compose -f compose.yml config --images)" = ghcr.io/lanqin996/ssh-tg-notify:latest
+          docker compose -f dist/docker/compose.yaml config --quiet
           docker load -i dist/docker/ssh-tg-hub-image.tar
-          image=$(docker compose config --images)
+          image=$(docker compose -f dist/docker/compose.yaml config --images)
+          test "$(SSH_TG_IMAGE="$image" docker compose -f compose.yml config --images)" = "$image"
           docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
-          cp dist/ssh-tg-notify-{linux,docker}-x86_64.tar.gz dist/rust/
+          cp compose.yml docker-hub.sh dist/ssh-tg-notify-{linux,docker}-x86_64.tar.gz dist/rust/
           cd dist/rust
-          sha256sum ssh-tg-notify-{linux,docker}-x86_64.tar.gz >> SHA256SUMS
+          sha256sum compose.yml docker-hub.sh ssh-tg-notify-{linux,docker}-x86_64.tar.gz >> SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -84,7 +87,7 @@ jobs:
     with:
       artifact: linux-x86_64
   publish:
-    needs: build
+    needs: [build, publish-image]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -99,5 +102,5 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
+            compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
             ssh-tg-notify-{linux,docker}-x86_64.tar.gz
