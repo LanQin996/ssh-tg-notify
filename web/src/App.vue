@@ -9,6 +9,9 @@ import VisitorCheck from '@/components/VisitorCheck.vue'
 import VisitorManage from '@/components/VisitorManage.vue'
 import { api, errorText, type Session } from '@/lib/api'
 
+try {
+  document.documentElement.classList.toggle('dark', localStorage.getItem('ssh-tg-theme') === 'dark')
+} catch { /* Storage may be disabled in embedded browsers. */ }
 const visitor = new URLSearchParams(location.search).has('verify')
 const manage = new URLSearchParams(location.search).has('manage')
 const session = ref<Session>()
@@ -16,7 +19,6 @@ const issue = ref('')
 const notice = ref('')
 function setSession(value: Session) {
   session.value = value
-  document.documentElement.classList.toggle('dark',value.authenticated && localStorage.getItem('ssh-tg-theme')==='dark')
 }
 async function init() {
   issue.value = ''

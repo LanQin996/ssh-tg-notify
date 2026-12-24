@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Activity, ArrowRight, BellRing, ChevronRight, CircleAlert, FileClock, LayoutDashboard, LoaderCircle, LogOut, Menu, Moon, PanelLeft, Plus, RefreshCw, Save, Server, ServerOff, Settings2, ShieldCheck, Sun, Terminal, UserRoundX, Users, X } from '@lucide/vue'
+import { Activity, ArrowRight, BellRing, Blocks, ChevronRight, CircleAlert, FileClock, LayoutDashboard, LoaderCircle, LogOut, Menu, PanelLeft, Plus, RefreshCw, Save, Server, ServerOff, Settings2, ShieldCheck, Terminal, UserRoundX, Users, X } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Separator } from '@/components/ui/separator'
 import { api, clock, errorText, type Overview } from '@/lib/api'
 import Brand from './Brand.vue'
+import ThemeToggle from './ThemeToggle.vue'
 import LogTable from './LogTable.vue'
 import LoginTrend from './LoginTrend.vue'
 import StatePill from './StatePill.vue'
@@ -26,14 +27,13 @@ const nav = [
   { key:'bot', text:'通知中心', icon:BellRing },
   { key:'visitors', text:'访客管理', icon:Users },
   { key:'settings', text:'功能设置', icon:Settings2 },
-  { key:'apps', text:'关联应用', icon:ShieldCheck },
+  { key:'apps', text:'关联应用', icon:Blocks },
   { key:'system', text:'系统设置', icon:ShieldCheck },
 ] as const
 type Page = typeof nav[number]['key']
 const page = ref<Page>(sessionStorage.getItem('ssh-tg-open-bot') ? 'bot' : location.hash==='#apps' ? 'apps' : 'overview')
 sessionStorage.removeItem('ssh-tg-open-bot')
 const title = computed(()=>nav.find(n=>n.key===page.value)!.text)
-const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
 const collapsed = ref(false)
 const data = ref<Overview>()
@@ -82,11 +82,6 @@ function go(target: Page, filter='all', sent='all') {
   page.value = target
   mobileOpen.value = false
   window.scrollTo({top:0})
-}
-function toggleTheme() {
-  dark.value = !dark.value
-  document.documentElement.classList.toggle('dark',dark.value)
-  localStorage.setItem('ssh-tg-theme',dark.value?'dark':'light')
 }
 function handleEscape(e: KeyboardEvent) { if(e.key==='Escape') mobileOpen.value=false }
 function resume() { if (!document.hidden) void refresh() }
@@ -137,17 +132,18 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-2.5">
           <span class="sync-dot hidden sm:inline-flex" :class="{stale:error}"><i/>{{ error?'同步异常':data?'实时更新':'连接中' }}</span>
           <Separator orientation="vertical" class="mx-1 hidden h-4! sm:block"/>
-          <Button variant="ghost" size="icon-sm" :aria-label="dark?'浅色模式':'深色模式'" :title="dark?'浅色模式':'深色模式'" @click="toggleTheme"><Sun v-if="dark"/><Moon v-else/></Button>
+          <ThemeToggle/>
           <Button v-if="collapsed" class="hidden md:inline-flex" variant="ghost" size="icon-sm" aria-label="退出登录" @click="emit('logout')"><LogOut/></Button>
         </div>
       </header>
       <main class="page-main">
         <div class="heading-row">
-          <div><h1>{{ title }}</h1><p v-if="page !== 'overview'">{{ descriptions[page] }}</p><p v-else-if="data">上次更新于 {{ clock(data.now).slice(11) }} · 每 30 秒自动刷新</p></div>
-          <div class="flex shrink-0 gap-2.5">
+          <div><h1>{{ title }}</h1><p v-if="page !== 'overview'">{{ descriptions[page] }}</p></div>
+          <div class="flex shrink-0 items-center gap-2">
+            <span v-if="page==='overview' && data" class="mr-1 hidden text-xs text-muted-foreground tabular-nums lg:inline" title="每 30 秒自动刷新">更新于 {{ clock(data.now).slice(11) }}</span>
             <Button v-if="page==='settings'" type="submit" form="feature-settings" :disabled="!settings?.canSave"><LoaderCircle v-if="settings?.saving" class="animate-spin"/><Save v-else/>保存设置</Button>
             <template v-else>
-              <Button variant="outline" class="refresh-btn" aria-label="刷新" :disabled="busy" @click="refresh"><RefreshCw :class="{ 'animate-spin':busy }"/><span class="hidden sm:inline">刷新</span></Button>
+              <Button variant="outline" class="refresh-btn" size="icon" title="刷新" aria-label="刷新" :disabled="busy" @click="refresh"><RefreshCw :class="{ 'animate-spin':busy }"/></Button>
               <Button v-if="page==='visitors'" @click="visitors?.manualBlock()"><UserRoundX/>按 UID 拉黑</Button>
               <Button v-else-if="page==='overview'||page==='nodes'" @click="nodeDialog?.show('add')"><Plus/>添加分机</Button>
             </template>

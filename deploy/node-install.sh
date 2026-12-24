@@ -84,6 +84,10 @@ if [[ $mode == --both || $mode == --signed-ssh ]]; then
         else
             SSH_TG_RELEASE_DIR=$PWD bash ./install.sh --agent "$@"
         fi
+    elif [[ ! -x /usr/local/bin/ssh-tg-agent || ! -f /etc/systemd/system/ssh-tg-agent.service ]]; then
+        [[ ! -e /etc/ssh-tg/hub.json && ! -e /etc/systemd/system/ssh-tg-hub.service ]] || { printf '请使用原生 Hub 安装包修复同机分机。\n' >&2; exit 1; }
+        printf '检测到保留的 SSH 身份，按原配置恢复监控程序和服务。\n'
+        SSH_TG_RELEASE_DIR=$PWD bash ./install.sh --update
     else
         printf '%s\n' '已有 SSH 分机，保留原凭据、队列与防护设置。'
     fi
@@ -133,25 +137,59 @@ if [[ $mode == --cert-repair ]]; then
     systemctl start lanqin-cert.service
     exit 0
 fi
-if [[ -f /etc/systemd/system/lanqin-cert.timer ]]; then
-    systemctl stop lanqin-cert.timer lanqin-cert.service lanqin-cert-helper.socket
-    "$helper" recover
-fi
+# Partial installs can lack a timer, socket or helper. Stop only loaded units;
+# never execute an old, possibly damaged helper during a repair.
+for unit in lanqin-cert.timer lanqin-cert.service lanqin-cert-helper.socket; do
+    if systemctl is-active --quiet "$unit" || [[ -f /etc/systemd/system/$unit ]]; then
+        systemctl stop "$unit"
+    fi
+done
 install -o root -g root -m 0755 ./lanqin-cert-agent ./lanqin-cert-helper /usr/local/bin/
 install -o root -g root -m 0644 "${units[@]}" /etc/systemd/system/
 systemctl daemon-reload
+if [[ -e $base/journal ]]; then "$helper" recover; fi
 if [[ ! -s $conf/sites.json ]]; then "$helper" configure; fi
+
+# Generate the verifier locally. Only its hash is passed to the Hub, under the
+# SSH service account. The raw verifier goes to the confirmed DNS origin only.
+pair_via_ssh() {
+    local proof hash discovery node dns answer
+    proof=$(openssl rand -hex 32) || return 1
+    hash=$(printf '%s' "$proof" | sha256sum) || return 1
+    hash=${hash%% *}
+    while ! discovery=$(printf '%s\n' "$hash" | runuser -u ssh-tg-agent -- /usr/local/bin/lanqin-node pair-request); do
+        printf '在 SSH-TG「关联应用」中勾选本分机并保存。回车重试，m 手动配对，q 取消。\n'
+        read -r answer || return 1
+        case $answer in m|M) return 2 ;; '') continue ;; *) return 1 ;; esac
+    done
+    read -r node dns <<< "$discovery" || return 1
+    [[ $node =~ ^[1-9][0-9]*$ && $dns =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || return 1
+    printf 'SSH #%s 发现 DNS 主控：%s。请核对地址，回车继续，m 手动配对，q 取消。\n' "$node" "$dns"
+    read -r answer || return 1
+    case $answer in m|M) return 2 ;; ''|y|Y) ;; *) return 1 ;; esac
+    printf '请在 %s/#servers 点击「一键配对」：分机 #%s，识别码 %s，有效期 10 分钟。无需输入密钥。\n' "$dns" "$node" "${hash:0:10}"
+    printf '%s\n' "$proof" | runuser -u "$account" -- "$agent" link "$dns" || return 1
+    printf '证书节点已自动配对。\n'
+}
 if [[ ! -s $state/agent.json ]]; then
+    code='' url=''
     if [[ $kind == cert && -n ${pair:-} ]]; then
         url=$origin code=$pair
         unset pair
-    else
-        read -rp 'LanQin-DNS HTTPS 地址: ' url
-        read -rsp '证书节点一次性配对码: ' code
-        printf '\n'
+    elif [[ -s /etc/ssh-tg/agent.json && ! -e /etc/ssh-tg/hub.json ]]; then
+        result=0
+        pair_via_ssh || result=$?
+        if [[ $result == 1 ]]; then printf '自动配对未完成。请检查授权后重新运行组件管理。\n' >&2; exit 1; fi
     fi
-    printf '%s\n' "$code" | runuser -u "$account" -- "$agent" enroll "$url"
-    unset code
+    if [[ ! -s $state/agent.json ]]; then
+        if [[ -z ${code:-} ]]; then
+            read -rp 'LanQin-DNS HTTPS 地址: ' url
+            read -rsp '证书节点一次性配对码: ' code
+            printf '\n'
+        fi
+        printf '%s\n' "$code" | runuser -u "$account" -- "$agent" enroll "$url"
+        unset code
+    fi
 else
     printf '已有证书身份，保留原配对。换绑请使用 sudo lanqin-node cert repair。\n'
 fi

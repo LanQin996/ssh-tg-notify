@@ -35,11 +35,11 @@ openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
 
 **首次安装**：在任一 HTTPS 面板选择「复制验签安装命令」，在 Linux x86_64 的交互式 Bash 终端执行。需要 systemd、curl、OpenSSL、GNU tar、coreutils 和 sudo 或 root，不要求预装 CLI 或公钥。更新反代规则，额外允许 `GET /api/v1/node-files/lanqin-bootstrap.sh`，固定 CDN 时也要同步该文件。引导摘要与版本绑定，升级主控时同步更新。旧版仅 SSH 下载命令不属于此流程。
 
-命令默认包含当前面板 10 分钟单次配对码，可能留在剪贴板或历史记录中。可关闭自动配对并在本机单独输入。安装器通过标准输入传递配对码，不向下载源发送。双平台的另一端必须单独配对；已有身份不覆盖。证书站点由管理员在本机逐项确认。
+命令默认包含当前面板 10 分钟单次配对码，可能留在剪贴板或历史记录中。可关闭自动配对并在本机单独输入。安装器通过标准输入传递配对码，不向下载源发送。已授权的 SSH 分机可一键配对 DNS；已有身份不覆盖。证书站点由管理员在本机逐项确认。
 
 首装先核对命令来源和引导摘要，后检查引导内的公钥、包签名及版本。已有不同公钥时停止，不静默换钥。若主控不可信，不要执行其提供的任何命令；请在独立可信环境核验下列指纹并使用离线安装。更换签名密钥时需同步更新两端引导和指纹。
 
-- v1.9.0 引导 SHA-256：`e9e315b591ca5e9fad34333d045889950a4bdb1cf79716634e922823c476aa3e`
+- v1.10.0 引导 SHA-256：`e9e315b591ca5e9fad34333d045889950a4bdb1cf79716634e922823c476aa3e`
 - 发行公钥 SHA-256（DER SPKI）：`725b882cb66814f0973e0a89e86dd5700f427eb7bfb60a7bc09daf5c87e55342`
 
 自动和优先级模式仅在常规源全部失败时访问 `https://ghfast.top/https://github.com/…`，不会把第三方镜像参与正常竞速。固定源模式不回退。`source test` 主动检查所有来源，包括 ghfast；单次 `update --source ghfast` 可直接指定。镜像不接收分机身份或主控凭据，不能跳过验签。
@@ -103,6 +103,13 @@ bash ./install.sh --cert
 
 ### 本地菜单与命令行
 
+**忘装了一个组件？** 在分机执行 `sudo lanqin`，选 `10. 组件管理`。也可以直接进入 SSH、SSL 或网站授权菜单，缺少对应组件时会询问是否补装，回车默认不改动。菜单补装优先复用本机验签缓存，缓存不可用时询问是否切换到已配置的在线下载源。补装证书时优先发现已关联的 DNS，无须手输地址和密钥。补装 SSH 不会自动启用 Fail2ban；如需防护，在菜单另行确认。
+
+- `sudo lanqin-node components list`：查看两项组件、证书定时器及 Fail2ban 状态。定时执行的证书服务在两次检查间处于 inactive 属于正常现象。
+- `sudo lanqin-node components install cert` 或 `components install ssh`：只补缺失项，不覆盖正在运行的另一组件。
+- `sudo lanqin-node components repair cert` 或 `components repair ssh`：重新安装指定组件，保留已有配对和授权；与 `cert repair`、`ssh repair` 的**重新配对**不同。证书组件恢复后会同步一次。原生 Hub 同机时 SSH 组件须由 Hub 安装器维护。
+- `sudo lanqin-node components check`：将已装程序及 systemd 文件与本地签名包比对，不修改文件。分组件升级导致版本不同也会报告差异。`11` 仍为卸载菜单。
+
 在分机终端输入 `sudo lanqin` 打开中文菜单，`0` 返回或退出。安装器不会覆盖已有的同名 DNS 主控程序。若有冲突，统一使用 `sudo lanqin-node`，也可以指定绝对路径 `/usr/local/bin/lanqin-node`。菜单没有监听端口，不接受主控下发的命令。
 
 **升级旧分机**：先按第 2 节验签并提取本次发行包内的 `install.sh`。仅有 SSH 监控时执行 `sudo bash ./install.sh --cli` 即可保留原配对；已有旧证书组件时执行 `sudo bash ./install.sh --cert-update`，同时更新 Helper 支持的本地操作。新安装 `--signed-ssh`、`--cert`、`--both` 均自动带上菜单。旧版 Hub 下载的 SSH 单行命令不含该 CLI。
@@ -121,7 +128,13 @@ bash ./install.sh --cert
 | `sudo lanqin-node ssh repair`、`sudo lanqin-node cert repair` | 在本机输入新地址与单次码，分别换绑。旧身份需在原主控撤销 |
 | `sudo lanqin-node update --check --from /路径/发行目录` | 核验目录内的归档与同名 `.sig`，显示 SHA-256，不更新、不联网发现版本 |
 | `sudo lanqin-node update cert --from /路径/发行目录` | 可选 `ssh`、`cert`、`all`；默认更新已安装组件，随包更新 CLI。不传 `--from` 时使用在线源 |
-| `sudo lanqin-node uninstall` | 选择 `ssh`、`cert` 或 `cli` 并确认。移除 CLI 只删除本工具的入口、二进制及缓存，不影响服务 |
+| `sudo lanqin-node uninstall` | 交互选择 `ssh`、`cert`、`cli` 或全部卸载。仅移除 CLI 不影响服务 |
+| `sudo lanqin-node uninstall all` | 卸载 SSH 监控、证书组件、Helper、定时器及本机 CLI 和安装缓存。保留配对、配置、队列和站点授权 |
+| `sudo lanqin-node uninstall all --purge` | 额外清除本机配对、SSH 待发队列、下载源、站点授权及待签发状态。交互时输入 `PURGE` 确认。重装需重新配对 |
+
+在「11. 卸载组件」中选择 4 或 5 也可执行上述两种全卸载。仅在分机本机操作，无需联网或执行缓存脚本。明确指定 `all` 后可加 `--yes` 跳过确认，含 `--purge` 时不可恢复本机配对。请先在两端后台分别撤销不再使用的分机身份。
+
+两种方式都保留线上证书和私钥、历史回滚备份、独立发行公钥、系统服务账户以及 Fail2ban 防护；不删除主控记录、系统日志或第三方文件。检测到同机原生 Hub、证书事务未恢复或服务未停止时拒绝继续清理。请先处理异常再重试。
 
 授权变更在本机立即生效，下一次同步反映到 DNS。若希望立即刷新，可另执行 `sudo lanqin-node cert sync`。菜单不使用 `--yes`；批处理可以在明确指定目标后使用该参数确认，不能代替站点授权、配对码或发行验签。自动化脚本可使用 `--help` 查询参数和非零退出码判断失败。原生 Hub 同机时，CLI 禁止换绑、更新或卸载其 SSH 组件。
 
@@ -132,12 +145,19 @@ bash ./install.sh --cert
 Hub 可用 [Docker](DOCKER.md) 或原生模式，需使用包含新代码的构建并启用管理面板。升级反向代理规则：[Nginx](deploy/nginx.conf) / [Caddy](deploy/Caddyfile)。机器接口保留 Bearer，禁止缓存及注入 Cookie 或浏览器挑战。原有分机路由保留，增加：
 
 - `GET /api/v1/apps/info` 和 `GET /api/v1/apps/nodes`；
+- `POST /api/v1/cert-pair`（SSH 分机提交短时请求摘要）与 `POST /api/v1/apps/pair-claim`（DNS 确认领取）。反代须放行两条新路由并保留 Authorization；
 - `POST /api/v1/apps/cert-status` 和 `POST /api/v1/apps/alerts`；
 - `GET/POST /ui-api/apps` 只给管理员同源浏览器，保留管理 Cookie、Origin 和 Host，变更要求动态码。
 
-在 Hub「关联应用」填写独立 DNS HTTPS 来源并勾选已配对分机。把一次性显示的凭据交给 DNS 管理员，在 DNS 的 `LANQIN_NOTIFY_ORIGINS` 加入 Hub 公网 HTTPS 来源，重启或重建，再从 DNS「关联应用」保存凭据。在 DNS 面板按本机核对的 Hub 节点编号显式绑定；不按 IP 或主机名猜测。两端保持独立登录。
+在 Hub「关联应用」填写独立 DNS HTTPS 来源并勾选已配对分机。把一次性显示的凭据交给 DNS 管理员，在新版 DNS「关联应用」确认 Hub 公网 HTTPS 地址、完成身份验证并保存，不需要修改 Webhook 名单。仍显示旧版提示的 DNS 需要先配置 `LANQIN_NOTIFY_ORIGINS` 并重建容器。在 DNS 面板按本机核对的 Hub 节点编号显式绑定；不按 IP 或主机名猜测。两端保持独立登录。
 
 Hub 只读取授权分机的证书摘要，不收站点域名和证书内容。Telegram 启用时按 Hub 本地别名和固定模板提醒；不要在别名中放入 IP、域名或敏感值。应用队列与登录提醒分开。轮换后立即在 DNS 更新凭据；修改范围会重置摘要及待发提醒。解除联动时先在 DNS 解绑并在 Hub 吊销。Hub 在线恢复业务快照后重新确认应用授权，不使用旧快照恢复联动凭据。
+
+### 已有 SSH 分机一键配对 DNS
+
+两端及分机安装器都要支持新版协议。在 Hub「关联应用」填入正确的 DNS HTTPS 域名并授权此分机，DNS 端已关联这个 Hub。分机执行 `sudo lanqin → 10 → 补装 SSL 证书管理`，本机选好站点后核对自动发现的地址并回车。在 DNS「服务器管理」核对 SSH 编号与 10 位识别码，点击「一键配对」，无需新建节点或传递 DNS 密钥。首次同时装两个组件时，新 SSH 分机可能尚未加入授权范围，在 Hub 勾选后回车重试即可。
+
+请求有效期 10 分钟，只能领取一次。现有身份不会自动换绑。申请时按 `m` 保留手动方式，按 `q` 取消。没有受信的 DNS 关联、旧版或原生 Hub 同机时使用手动配对。SSH 长期凭据仅用于原 Hub，DNS 独立发放证书身份。密钥和证书目录仍由本机控制。
 
 ## 4. 运维与验收
 

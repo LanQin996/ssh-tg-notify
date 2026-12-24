@@ -139,7 +139,7 @@ async fn main() -> Result<()> {
     let http = http_client()?;
     let mut args = std::env::args().skip(1);
     let mode = args.next().context("expected sync, enroll or repair")?;
-    if mode == "enroll" || mode == "repair" {
+    if mode == "enroll" || mode == "repair" || mode == "link" {
         ensure!(mode == "repair" || !path.exists(), "already enrolled");
         let url = origin(&args.next().context("HTTPS origin")?, false)?;
         let mut code = String::new();
@@ -151,7 +151,11 @@ async fn main() -> Result<()> {
                 credential: String::new(),
             },
         };
-        let g: Grant = c.call("enroll", Some(json!({"code":code.trim()}))).await?;
+        let g: Grant = if mode == "link" {
+            wait_approval(&c, code.trim()).await?
+        } else {
+            c.call("enroll", Some(json!({"code":code.trim()}))).await?
+        };
         ensure!(
             g.credential.len() <= 128
                 && g.credential
@@ -180,6 +184,38 @@ async fn main() -> Result<()> {
     }
     ensure!(errors == 0, "{errors} certificate tasks incomplete");
     Ok(())
+}
+// A pending approval is not a credential. Never retry a failed grant or send
+// the local proof to the Hub, a mirror, or a redirected endpoint.
+async fn wait_approval(c: &Client, proof: &str) -> Result<Grant> {
+    ensure!(ssh_tg_common::hex_id(proof), "请求无效");
+    let start = tokio::time::Instant::now();
+    let url = format!("{}/api/v1/cert-agent/enroll", c.cfg.url);
+    while start.elapsed().as_secs() < 600 {
+        let mut r = c
+            .http
+            .post(&url)
+            .header("X-LanQin-Request", "1")
+            .json(&json!({"code":format!("link.{proof}")}))
+            .send()
+            .await?;
+        if r.status() == 202 {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            continue;
+        }
+        ensure!(
+            r.status() == 200,
+            "配对未完成，请核对授权、反代和两端版本 (HTTP {})",
+            r.status()
+        );
+        let mut data = Vec::new();
+        while let Some(b) = r.chunk().await? {
+            ensure!(data.len() + b.len() <= 1024, "配对响应过大");
+            data.extend_from_slice(&b)
+        }
+        return Ok(serde_json::from_slice(&data)?);
+    }
+    anyhow::bail!("一键配对超时，请在分机重新发起")
 }
 #[test]
 fn order_is_one_segment() {

@@ -52,3 +52,34 @@ test('ghfast is deferred, never used for pinned primary or on primary success',(
  assert.match(invoke('auto','error'),/try-0[\s\S]+probe-3[\s\S]+try-3/)
  assert.doesNotMatch(invoke('hub','error'),/probe-3|try-3/)
 })
+
+test('certificate discovery sends only a challenge to the Hub and requires a confirmed origin',()=>{
+ const installer=readFileSync(new URL('../../deploy/node-install.sh',import.meta.url),'utf8')
+ const pair=installer.split('pair_via_ssh() {')[1].split('\n}')[0]
+ const runner=`
+ set -euo pipefail
+ agent=cert-agent account=cert-service
+ runuser(){
+   local value
+   read -r value
+   case "$5" in
+     pair-request) [[ "$value" == "$expected" ]] || return 1; printf '%s\n' '27 https://dns.example.test' ;;
+     link) [[ "$4" == cert-agent && "$6" == https://dns.example.test && "$value" == "$mock" ]] || return 1; printf 'linked\n' ;;
+     *) return 1 ;;
+   esac
+ }
+ mock=$1 expected=$2
+ openssl(){ printf '%s\n' "$mock"; }
+ pair_via_ssh(){${pair}
+ }
+ pair_via_ssh || printf 'stop-%s\n' "$?"
+ `
+ const hash=createHash('sha256').update(secret).digest('hex')
+ const invoke=answer=>bash(['-c',runner,'test',secret,hash],answer+'\n')
+ const out=invoke('')
+ assert.ok(out.includes(hash.slice(0,10)))
+ assert.ok(out.includes('linked'))
+ assert.ok(!out.includes(secret))
+ assert.match(invoke('m'),/stop-2/)
+ assert.match(invoke('q'),/stop-1/)
+})

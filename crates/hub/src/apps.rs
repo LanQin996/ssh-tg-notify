@@ -16,6 +16,7 @@ pub fn init(c: &Connection) -> Result<()> {
     c.execute_batch("
  CREATE TABLE IF NOT EXISTS cert_app(id TEXT PRIMARY KEY, digest TEXT NOT NULL, origin TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS cert_scope(node INTEGER PRIMARY KEY REFERENCES nodes(id), total INTEGER, expiring INTEGER, failed INTEGER, seen INTEGER, updated INTEGER);
+ CREATE TABLE IF NOT EXISTS cert_requests(node INTEGER PRIMARY KEY REFERENCES cert_scope(node) ON DELETE CASCADE, challenge TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS cert_queue(id TEXT PRIMARY KEY,node INTEGER NOT NULL REFERENCES cert_scope(node) ON DELETE CASCADE,kind TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS cert_due ON cert_queue(sent,due);
  CREATE INDEX IF NOT EXISTS cert_cool ON cert_queue(node,kind,created);")?;
@@ -43,6 +44,7 @@ pub fn change(c: &mut Connection, a: Change) -> Result<Value> {
             t.execute_batch("DELETE FROM cert_queue;DELETE FROM cert_scope;DELETE FROM cert_app;")?;
         }
         "rotate" if exists => {
+            t.execute("DELETE FROM cert_requests", [])?;
             let token = random()?;
             t.execute("UPDATE cert_app SET digest=?", [sha256(&token)])?;
             out = json!({"token":token});
@@ -95,6 +97,8 @@ pub fn routes() -> Router<Db> {
     Router::new()
         .route("/api/v1/apps/info", get(info))
         .route("/api/v1/apps/nodes", get(nodes))
+        .route("/api/v1/cert-pair", post(request_pair))
+        .route("/api/v1/apps/pair-claim", post(claim_pair))
         .route("/api/v1/apps/cert-status", post(summary))
         .route("/api/v1/apps/alerts", post(alert))
 }
@@ -117,8 +121,52 @@ async fn info(State(db): State<Db>, h: HeaderMap) -> Reply {
 }
 async fn nodes(State(db): State<Db>, h: HeaderMap) -> Reply {
     run(db,h,None,|c,_|{
- let mut st=c.prepare("SELECT id,name,coalesce(os,''),coalesce(nodes.seen,0) FROM nodes JOIN cert_scope ON id=node WHERE revoked=0 AND secret_hash IS NOT NULL ORDER BY id")?;
- let rows=st.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"os":r.get::<_,String>(2)?,"online":r.get::<_,i64>(3)?>=now()-180})))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(json!(rows))}).await
+        let mut st=c.prepare("SELECT n.id,n.name,coalesce(n.os,''),coalesce(n.seen,0),p.challenge,p.expires
+            FROM nodes n JOIN cert_scope s ON n.id=s.node
+            LEFT JOIN cert_requests p ON p.node=n.id AND p.expires>?1
+            WHERE n.revoked=0 AND n.secret_hash IS NOT NULL ORDER BY n.id")?;
+        let rows=st.query_map([now()],|r|{
+            let mut row=json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"os":r.get::<_,String>(2)?,"online":r.get::<_,i64>(3)?>=now()-180});
+            if let Some(hash)=r.get::<_,Option<String>>(4)?{row["pairing"]=json!(hash);row["expires"]=json!(r.get::<_,i64>(5)?);}
+            Ok(row)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!(rows))
+    }).await
+}
+
+// Only the node knows the random verifier. The SSH credential authenticates
+// this one request to its own Hub, never to the DNS application.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairRequest {
+    challenge: String,
+}
+async fn request_pair(State(db): State<Db>, h: HeaderMap, Json(req): Json<PairRequest>) -> Reply {
+    let hash = crate::api::digest(&h)?;
+    if !ssh_tg_common::hex_id(&req.challenge)
+        || req.challenge.bytes().any(|v| v.is_ascii_uppercase())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    db.run(move|c|{
+        let (node,url):(i64,String)=c.query_row("SELECT n.id,a.origin FROM nodes n JOIN cert_scope s ON s.node=n.id CROSS JOIN cert_app a WHERE n.secret_hash=? AND n.revoked=0",[hash],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        c.execute("INSERT INTO cert_requests(node,challenge,expires) VALUES(?,?,?) ON CONFLICT(node) DO UPDATE SET challenge=excluded.challenge,expires=excluded.expires",params![node,req.challenge,now()+600])?;
+        Ok(json!({"node":node,"url":url}))
+    }).await.map(Json).map_err(|_|StatusCode::FORBIDDEN)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    node: i64,
+    challenge: String,
+    app: String,
+    origin: String,
+}
+async fn claim_pair(State(db): State<Db>, h: HeaderMap, Json(q): Json<Claim>) -> Reply {
+    run(db,h,Some(q.node),move |c,id|{
+        ensure!(q.app==id && c.execute("DELETE FROM cert_requests WHERE node=?1 AND challenge=?2 AND expires>?3 AND EXISTS(SELECT 1 FROM cert_app WHERE id=?4 AND origin=?5)",params![q.node,q.challenge,now(),id,q.origin])?==1,"invalid or expired request");
+        Ok(json!({"accepted":true}))
+    }).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +259,87 @@ pub async fn deliver(db: Db, bot: Telegram, chat: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pairing_is_scoped_expiring_and_single_use() -> Result<()> {
+        let mut conn = crate::database::open(std::path::Path::new(":memory:"))?;
+        let ssh = "a".repeat(64);
+        let other = "b".repeat(64);
+        conn.execute(
+            "INSERT INTO nodes(id,name,secret_hash) VALUES(1,'one',?1),(2,'two',?2)",
+            params![sha256(&ssh), sha256(&other)],
+        )?;
+        let host = "https://dns.example.test";
+        let grant = change(
+            &mut conn,
+            Change {
+                code: String::new(),
+                action: "create".into(),
+                origin: host.into(),
+                nodes: vec![1],
+            },
+        )?;
+        let headers = |key: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {key}").parse().unwrap());
+            h
+        };
+        let app = headers(grant["token"].as_str().unwrap());
+        let db = Db::new(conn);
+        let id = info(State(db.clone()), app.clone()).await.unwrap().0["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ask = |key: &str, proof: &str| {
+            request_pair(
+                State(db.clone()),
+                headers(key),
+                Json(PairRequest {
+                    challenge: sha256(proof),
+                }),
+            )
+        };
+        let claim = |proof: &str, origin: &str| {
+            claim_pair(
+                State(db.clone()),
+                app.clone(),
+                Json(Claim {
+                    node: 1,
+                    app: id.clone(),
+                    challenge: sha256(proof),
+                    origin: origin.into(),
+                }),
+            )
+        };
+        assert!(ask(&other, "wrong").await.is_err());
+        assert_eq!(
+            ask(&ssh, "old").await.unwrap().0,
+            json!({"node":1,"url":host})
+        );
+        assert!(ask(&ssh, "fresh").await.is_ok());
+        let rows = nodes(State(db.clone()), app.clone()).await.unwrap().0;
+        assert_eq!(rows[0]["pairing"], sha256("fresh"));
+        assert!(!rows.to_string().contains("fresh"));
+        assert!(claim("old", host).await.is_err());
+        assert!(claim("fresh", "https://other.example.test").await.is_err());
+        assert!(claim("fresh", host).await.is_ok());
+        assert!(claim("fresh", host).await.is_err());
+        assert!(ask(&ssh, "expired").await.is_ok());
+        db.run(|db| {
+            db.execute("UPDATE cert_requests SET expires=0", [])?;
+            Ok(())
+        })
+        .await?;
+        assert!(claim("expired", host).await.is_err());
+        assert!(ask(&ssh, "revoked").await.is_ok());
+        db.run(|db| {
+            crate::nodes::revoke(db, 1)?;
+            Ok(())
+        })
+        .await?;
+        assert!(claim("revoked", host).await.is_err());
+        assert!(ask(&ssh, "again").await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn scope_and_fixed_events() -> Result<()> {
         let mut c = crate::database::open(std::path::Path::new(":memory:"))?;

@@ -1,7 +1,10 @@
 //! Local operator interface. No daemon, remote commands or shell prompts.
+mod components;
 mod maintenance;
 mod menu;
+mod pairing;
 mod sources;
+mod uninstall;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
@@ -32,6 +35,9 @@ struct Cli {
 }
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Internal: runs as the existing SSH Agent account, not as root.
+    #[command(hide = true)]
+    PairRequest,
     /// 查看本机运行状态
     Status,
     /// 查看管理工具版本
@@ -45,6 +51,9 @@ enum Action {
     },
     /// 检查服务、SSH 配置与本机证书，不执行同步
     Doctor,
+    /// 本机组件管理：查看、补装、修复或校验
+    #[command(subcommand)]
+    Components(components::Operation),
     /// SSH 登录监控（不会重启 sshd）
     #[command(subcommand)]
     Ssh(Ssh),
@@ -83,9 +92,9 @@ enum Action {
         #[arg(long)]
         check: bool,
     },
-    /// 卸载单个组件，保留业务数据和线上证书
+    /// 卸载分机组件；all --purge 同时清除本地配对和配置
     Uninstall {
-        #[arg(value_enum)]
+        #[command(subcommand)]
         module: Option<Remove>,
     },
 }
@@ -95,11 +104,20 @@ enum Module {
     Ssh,
     Cert,
 }
-#[derive(Debug, Copy, Clone, ValueEnum)]
+#[derive(Debug, Copy, Clone, Subcommand)]
 enum Remove {
+    /// 仅卸载 SSH 监控
     Ssh,
+    /// 仅卸载证书组件
     Cert,
+    /// 仅卸载本地管理工具和验签缓存
     Cli,
+    /// 卸载所有分机程序和服务，不卸载主控或 Fail2ban
+    All {
+        /// 同时清理分机身份、队列、下载源和站点授权；保留线上证书和回滚备份
+        #[arg(long)]
+        purge: bool,
+    },
 }
 #[derive(Debug, Subcommand)]
 enum Ssh {
@@ -198,7 +216,7 @@ fn installed(unit: &str) -> bool {
 fn require_unit(unit: &str) -> Result<()> {
     ensure!(
         installed(unit),
-        "未安装 {unit}，请使用独立验签包安装对应组件"
+        "未安装 {unit}，请在 sudo lanqin-node 的「组件管理」中补装"
     );
     Ok(())
 }
@@ -274,6 +292,7 @@ fn doctor() -> Result<()> {
 }
 fn execute(action: Action, yes: bool) -> Result<()> {
     match action {
+        Action::PairRequest => return pairing::request(),
         Action::Version => {
             println!("LanQin Node {VERSION}");
             return Ok(());
@@ -292,6 +311,7 @@ fn execute(action: Action, yes: bool) -> Result<()> {
     }
     match action {
         Action::Doctor => doctor(),
+        Action::Components(op) => components::execute(op, yes),
         Action::Logs { module, lines } => {
             let mut c = fixed("/usr/bin/journalctl");
             c.args(["--no-pager", "-n", &lines.to_string()]);
@@ -390,7 +410,11 @@ mod tests {
             "cert revoke ../site",
             "cert sync --force",
             "logs -n 1001",
-            "uninstall all",
+            "uninstall --purge",
+            "uninstall ssh --purge",
+            "uninstall cert --purge",
+            "uninstall cli --purge",
+            "uninstall all --force",
             "update --url https://example.org",
         ] {
             assert!(

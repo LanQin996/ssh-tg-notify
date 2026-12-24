@@ -104,8 +104,8 @@ function navigate(event: KeyboardEvent) {
       <svg width="100%" height="210" aria-hidden="true">
         <defs>
           <linearGradient :id="fillId" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#14b8a6" stop-opacity=".22" />
-            <stop offset="1" stop-color="#5eead4" stop-opacity=".018" />
+            <stop offset="0" stop-color="currentColor" stop-opacity=".16" />
+            <stop offset="1" stop-color="currentColor" stop-opacity=".018" />
           </linearGradient>
         </defs>
         <g v-for="tick in scale.ticks" :key="tick.label">
@@ -133,8 +133,8 @@ function navigate(event: KeyboardEvent) {
 
 <style scoped>
 .trend-chart { width: 100%; min-width: 0; height: 210px; font-variant-numeric: tabular-nums; }
-.plot { position: relative; height: 100%; color: #0d9488; cursor: crosshair; touch-action: pan-y; user-select: none; }
-.plot:focus-visible { outline: 2px solid #0d9488; outline-offset: 2px; border-radius: 6px; }
+.plot { position: relative; height: 100%; color: var(--primary); cursor: crosshair; touch-action: pan-y; user-select: none; }
+.plot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 6px; }
 svg { display: block; overflow: hidden; }
 text, .empty { fill: var(--muted-foreground); color: var(--muted-foreground); font-size: 11px; }
 .empty { display: grid; place-items: center; height: 100%; font-size: 13px; }
@@ -144,10 +144,10 @@ text, .empty { fill: var(--muted-foreground); color: var(--muted-foreground); fo
   position: absolute; pointer-events: none; box-sizing: border-box; width: min(166px, 100%);
   padding: 9px 11px; color: var(--foreground); background: var(--popover);
   border: 1px solid var(--border); border-radius: 9px; font-size: 12px; line-height: 18px;
-  box-shadow: 0 4px 14px #0f172a12, 0 1px 3px #0f172a08;
+  box-shadow: 0 4px 14px #00000012, 0 1px 3px #00000008;
 }
 .tip span { color: var(--muted-foreground); font-size: 11px; }
 .tip div { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
-.tip div::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #0d9488; }
+.tip div::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .tip strong { margin-left: auto; font-size: 14px; font-weight: 600; }
 </style>

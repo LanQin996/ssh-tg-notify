@@ -113,12 +113,12 @@ async function submit() {
         <details v-if="command" ref="commandDetails" class="min-w-0 border-t pt-3 text-sm">
           <summary class="cursor-pointer font-medium text-muted-foreground hover:text-foreground">查看完整命令</summary>
           <textarea ref="commandText" :value="command" aria-label="安装命令" readonly spellcheck="false"
-            class="mt-3 block h-60 min-w-0 w-full resize-none rounded-lg border border-slate-800 bg-[#101c20] p-3.5 font-mono text-xs leading-5 break-all text-teal-100 focus-visible:outline-2 focus-visible:outline-ring"
+            class="mt-3 block h-60 min-w-0 w-full resize-none rounded-lg border border-zinc-800 bg-zinc-950 p-3.5 font-mono text-xs leading-5 break-all text-zinc-100 focus-visible:outline-2 focus-visible:outline-ring"
             @click="commandText?.select()" @focus="commandText?.select()" />
         </details>
         <details class="min-w-0 border-t pt-3 text-sm" open>
           <summary class="cursor-pointer font-medium text-muted-foreground hover:text-foreground">独立验签安装 · 推荐</summary>
-          <p class="mt-3 text-xs leading-relaxed text-muted-foreground">在线安装请使用上方验签命令。以下信息用于手动配对。DNS 配对码另行生成。</p>
+          <p class="mt-3 text-xs leading-relaxed text-muted-foreground">已授权的分机可在 DNS「服务器管理」一键配对。未关联时请使用手动配对。</p>
           <div v-for="field in [{ key: '总控地址', value: pairing.public_url },{ key: '一次性配对码', value: pairing.code }]" :key="field.key" class="mt-3">
             <div class="mb-1.5 font-medium">{{ field.key }}</div>
             <div class="flex items-center gap-2 rounded-lg border bg-muted/60 px-3 py-1.5">

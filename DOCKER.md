@@ -35,7 +35,7 @@ curl -fsSLO "$base/compose.yml" && curl -fsSLO "$base/docker-hub.sh" &&
 sudo bash docker-hub.sh
 ```
 
-如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.9.0`。私有包需要先执行 `sudo docker login ghcr.io`。
+如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.10.0`。私有包需要先执行 `sudo docker login ghcr.io`。
 
 **选择终端向导时请先运行脚本**。脚本将创建配置和数据目录，在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。**Token 处直接回车**可跳过机器人和两个 ID。分机照常接入、上报心跳和登录；此时的登录仅记录，不会在绑定后补发。附加配置选择：
 

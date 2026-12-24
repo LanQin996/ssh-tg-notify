@@ -1,65 +1,75 @@
 <template>
-  <svg viewBox="0 0 624 440" fill="none" aria-hidden="true" class="network-art">
+  <svg class="absolute inset-0 size-full" viewBox="0 0 800 680" fill="none" aria-hidden="true">
     <defs>
-      <linearGradient id="plate" x1="0" x2="0.85" y1="0" y2="1">
-        <stop stop-color="#fff"/><stop offset="1" stop-color="#e4f5f1"/>
+      <radialGradient id="signal-halo">
+        <stop stop-color="white" stop-opacity=".24"/>
+        <stop offset="1" stop-color="white" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="rack-top" x2=".8" y2="1">
+        <stop stop-color="#636367"/><stop offset=".48" stop-color="#343437"/><stop offset="1" stop-color="#17171a"/>
       </linearGradient>
-      <linearGradient id="edge" x1="0" x2="1">
-        <stop stop-color="#c2e3dc"/><stop offset=".5" stop-color="#ebf8f6"/><stop offset=".51" stop-color="#b4d9d2"/><stop offset="1" stop-color="#9fccc3"/>
+      <linearGradient id="rack-front">
+        <stop stop-color="#252528"/><stop offset=".49" stop-color="#111113"/>
+        <stop offset=".5" stop-color="#38383b"/><stop offset="1" stop-color="#141416"/>
       </linearGradient>
-      <linearGradient id="darkplate" x1="0" x2="1" y1="0" y2="1">
-        <stop stop-color="#164843"/><stop offset="1" stop-color="#071f21"/>
+      <linearGradient id="wing" x1="0" y1=".8" x2=".9" y2="0">
+        <stop stop-color="#a1a1aa"/><stop offset=".45" stop-color="#fafafa"/><stop offset="1" stop-color="#d4d4d8"/>
       </linearGradient>
-      <linearGradient id="lamp" x1="0" x2="1" y1="0" y2="1">
-        <stop stop-color="#99ffed"/><stop offset="1" stop-color="#20deb3"/>
+      <linearGradient id="fold" x1=".25" y1="1" x2=".75" y2="0">
+        <stop stop-color="#52525b"/><stop offset="1" stop-color="#e4e4e7"/>
       </linearGradient>
-      <filter id="soft" x="-55%" y="-100%" width="210%" height="350%"><feGaussianBlur stdDeviation="12"/></filter>
-      <path id="cap" d="M-63 5 Q-73 0-63-5 L-10-33 Q0-38 10-33 L63-5 Q73 0 63 5 L10 33 Q0 38-10 33Z"/>
-      <g id="unit">
-        <path d="M-68 0 V19 Q-68 22-63 25 L-10 53 Q0 58 10 53 L63 25 Q68 22 68 19V0" fill="url(#edge)" stroke="#9dc9c2"/>
-        <use href="#cap" fill="url(#plate)" stroke="#aad2cb"/>
-        <path d="M-56 16l18 9" stroke="#5d908c" stroke-width="3.4" stroke-linecap="round"/>
-        <path d="M17 36l3-1.6 M26 31.5l3-1.6 M35 27l3-1.6" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
-        <ellipse cx="55" cy="17" rx="3.2" ry="4" fill="#04957d"/>
+      <pattern id="floor" width="100" height="50" patternUnits="userSpaceOnUse">
+        <path d="M0 0 100 50 M100 0 0 50" stroke="#fff" stroke-opacity=".16"/>
+        <circle cx="50" cy="25" r="1.7" fill="#fff" fill-opacity=".55"/>
+      </pattern>
+      <radialGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+      <mask id="floor-mask"><ellipse cx="400" cy="432" rx="540" ry="247" fill="url(#fade)"/></mask>
+      <path id="lid" d="M-66 5Q-76 0-66-5L-10-33Q0-38 10-33L66-5Q76 0 66 5L10 33Q0 38-10 33Z"/>
+      <g id="rack">
+        <path d="M-71 0V22Q-71 25-66 27L-10 55Q0 60 10 55L66 27Q71 25 71 22V0" fill="url(#rack-front)" stroke="#71717a"/>
+        <use href="#lid" fill="url(#rack-top)" stroke="#a1a1aa"/>
+        <path d="M-57 17l27 13.5" stroke="#09090b" stroke-width="4" stroke-linecap="round"/>
+        <path d="M20 39l3-1.5m6-3 3-1.5m6-3 3-1.5" stroke="white" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="56" cy="21" r="3.1" fill="white"/>
+        <circle cx="56" cy="21" r="14" fill="url(#signal-halo)"/>
       </g>
-      <g id="server">
-        <use href="#cap" y="75" fill="#218f7c" opacity=".25" filter="url(#soft)"/>
-        <use href="#unit" y="47"/><use href="#unit" y="23.5"/><use href="#unit"/>
-        <g transform="matrix(1 .52 -1 .52 0 0)" stroke="#7eafa6" stroke-width="2.6" stroke-linecap="round">
-          <path d="M-9 -6V8 M-3 -6V8 M3 -6V8 M9 -6V8"/>
-        </g>
+      <g id="agent">
+        <use href="#rack" y="27"/><use href="#rack"/>
+        <path d="M-17-1l16 8M-10-5 6 3M-3-9l16 8" stroke="#18181b" stroke-width="3" stroke-linecap="round"/>
       </g>
-      <path id="lines" d="M311 232 140 143 M313 232 484 143 M312 234 127 332 M312 234 497 332 M312 236V79"/>
+      <path id="routes" d="M132 313l268 134 268-134M144 575l256-128 256 128"/>
     </defs>
-    <g stroke="#72bcae" opacity=".22">
-      <path v-for="n in 13" :key="n" :d="'M'+(n*50-270)+' 420l760-400 M'+(n*50-20)+' 420l-760-400'"/>
+
+    <!-- The four agents report to a central SSH hub. -->
+    <ellipse cx="400" cy="354" rx="377" ry="303" fill="url(#signal-halo)" opacity=".52"/>
+    <path d="M0 150H800V680H0Z" fill="url(#floor)" mask="url(#floor-mask)"/>
+    <use href="#routes" stroke="#52525b" stroke-width="5"/>
+    <use href="#routes" stroke="#d4d4d8" stroke-width="1.5"/>
+    <use href="#routes" stroke="white" stroke-width="3" stroke-dasharray="16 120" stroke-linecap="round"/>
+    <use href="#agent" transform="translate(132 266) scale(.85)"/>
+    <use href="#agent" transform="translate(668 266) scale(.85)"/>
+    <use href="#agent" transform="translate(144 513)"/>
+    <use href="#agent" transform="translate(656 513)"/>
+    <g transform="translate(400 360) scale(1.85)">
+      <ellipse cy="47" rx="112" ry="57" fill="url(#signal-halo)"/>
+      <use href="#lid" y="62" stroke="white" stroke-opacity=".23" stroke-dasharray="1 3"/>
+      <use href="#rack" y="28"/>
+      <use href="#lid" y="25" fill="white"/>
+      <use href="#rack"/>
+      <use href="#lid" transform="scale(.89)" fill="#18181b" stroke="#71717a" stroke-width=".6"/>
+      <path d="m-24-7 19 4-6 11m12 1 19-9" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
-    <use href="#lines" stroke="#e7fffa" stroke-width="7"/>
-    <use href="#lines" stroke="#3ebba2" stroke-width="2.5" stroke-dasharray="5 6" class="pulse-wire"/>
-    <g fill="#0eae91" stroke="#eafffa" stroke-width="3.5">
-      <circle cx="192" cy="170" r="6"/><circle cx="394" cy="190" r="6"/>
-      <circle cx="211" cy="288" r="6"/><circle cx="450" cy="307" r="6"/>
-    </g>
-    <use href="#server" transform="translate(312 37) scale(.73)"/>
-    <use href="#server" transform="translate(108 93) scale(.86)"/>
-    <use href="#server" transform="translate(516 93) scale(.86)"/>
-    <use href="#server" transform="translate(127 313) scale(.9)"/>
-    <use href="#server" transform="translate(497 313) scale(.9)"/>
-    <g transform="translate(312 182) scale(1.68)">
-      <use href="#cap" fill="#107966" opacity=".4" y="48" filter="url(#soft)"/>
-      <use href="#unit" y="23"/>
-      <path d="M-68 2 V16 Q-68 19-63 21 L-10 49 Q0 54 10 49 L63 21 Q68 19 68 16V2" fill="#12b99a"/>
-      <path d="M-68 0 V11 Q-68 14-63 16 L-10 44 Q0 49 10 44 L63 16 Q68 14 68 11V0" fill="#073d39"/>
-      <use href="#cap" fill="url(#darkplate)" stroke="#28665d"/>
-      <use href="#cap" transform="scale(.89)" stroke="#43786f" stroke-width=".65"/>
-      <path d="m-24-7 19 5-4 13m13-3 19-10" stroke="url(#lamp)" stroke-linecap="round" stroke-linejoin="round" stroke-width="5"/>
+
+    <!-- A folded notification lifts off from the terminal prompt. -->
+    <path d="M400 322C257 291 230 233 279 214S359 244 312 257 276 193 352 169" stroke="white" stroke-opacity=".75" stroke-width="2" stroke-dasharray="5 7" stroke-linecap="round"/>
+    <circle cx="400" cy="322" r="4" fill="white"/>
+    <circle cx="400" cy="322" r="29" fill="url(#signal-halo)"/>
+    <g stroke-linejoin="round">
+      <ellipse cx="415" cy="164" rx="211" ry="146" fill="url(#signal-halo)" opacity=".55"/>
+      <path d="M243 115 561 54 350 166Z" fill="url(#wing)" stroke="white"/>
+      <path d="M350 166 561 54 372 229Z" fill="url(#fold)"/>
+      <path d="M372 229 389 175 561 54Z" fill="#52525b"/>
+      <path d="M389 175 561 54 478 254Z" fill="url(#wing)" stroke="white"/>
     </g>
   </svg>
 </template>
-<style scoped>
-.network-art { width: 100%; mask-image: radial-gradient(ellipse at center, #000 61%, transparent 77%); }
-@media (prefers-reduced-motion: no-preference) {
-  .pulse-wire { animation: travel 8s linear infinite; }
-  @keyframes travel { to { stroke-dashoffset: -66; } }
-}
-</style>

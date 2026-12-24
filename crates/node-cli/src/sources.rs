@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-const CONFIG: &str = "/etc/lanqin-sources.json";
+pub(super) const CONFIG: &str = "/etc/lanqin-sources.json";
 const OFFICIAL: &str = "https://github.com/LanQin996/ssh-tg-notify/releases/latest/download";
 const HINT: &str = "lanqin-node-version.txt";
 #[derive(Subcommand, Debug)]
@@ -417,6 +417,9 @@ pub fn install(
     yes: bool,
 ) -> Result<()> {
     ensure!(io::stdin().is_terminal(), "请在本机终端完成配对和授权");
+    if matches!(module, Module::Ssh) {
+        maintenance::guard_ssh_host()?;
+    }
     let mut cfg = Config::load()?;
     if let Some(url) = hub {
         cfg.add("hub", &url)?

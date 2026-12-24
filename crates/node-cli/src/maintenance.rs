@@ -2,7 +2,7 @@
 use super::*;
 use std::fs;
 use tempfile::TempDir;
-const HOME: &str = "/usr/local/lib/lanqin-node";
+pub(super) const HOME: &str = "/usr/local/lib/lanqin-node";
 pub const CACHE: &str = "/usr/local/lib/lanqin-node/release";
 pub const PACKAGE: &str = "lanqin-node-linux-x86_64.tar.gz";
 const KEY: &str = "/etc/lanqin-release.pem";
@@ -82,13 +82,16 @@ pub fn script(dir: &TempDir, file: &str, args: &[&str]) -> Result<()> {
         .arg(file)
         .args(args))
 }
-fn ssh_standalone() -> Result<()> {
-    require_unit(SSH)?;
+pub fn guard_ssh_host() -> Result<()> {
     ensure!(
         !Path::new("/etc/ssh-tg/hub.json").try_exists()? && !installed("ssh-tg-hub.service"),
         "同机有原生 SSH-TG Hub，禁止通过分机工具更换或卸载主控组件"
     );
     Ok(())
+}
+fn ssh_standalone() -> Result<()> {
+    require_unit(SSH)?;
+    guard_ssh_host()
 }
 pub fn repair(ssh: bool, yes: bool) -> Result<()> {
     ensure!(
@@ -178,13 +181,15 @@ pub fn uninstall(target: Option<Remove>, yes: bool) -> Result<()> {
         None => {
             ensure!(
                 !yes && io::stdin().is_terminal(),
-                "请明确指定 ssh、cert 或 cli"
+                "请明确指定 ssh、cert、cli 或 all"
             );
-            match ask("卸载：1. SSH 监控  2. 证书组件  3. 本地管理工具  0. 取消：")?.as_str()
+            match ask("卸载：1. SSH 监控  2. 证书组件  3. 本地管理工具  4. 全部卸载  5. 全部卸载并清理配置  0. 取消：")?.as_str()
             {
                 "1" => Remove::Ssh,
                 "2" => Remove::Cert,
                 "3" => Remove::Cli,
+                "4" => Remove::All { purge: false },
+                "5" => Remove::All { purge: true },
                 "" | "0" => return Ok(()),
                 _ => bail!("选项无效"),
             }
@@ -200,37 +205,20 @@ pub fn uninstall(target: Option<Remove>, yes: bool) -> Result<()> {
             "证书组件"
         }
         Remove::Cli => "本地管理工具及验签缓存",
+        Remove::All { purge } => return super::uninstall::all(purge, yes),
     };
     if !confirm(yes, &format!("确认卸载{label}？线上证书和配对配置将保留。"))? {
         return Ok(());
     }
     match target {
+        Remove::All { .. } => unreachable!(),
         Remove::Ssh => script(&verified(Path::new(CACHE))?, "install.sh", &["--uninstall"]),
         Remove::Cert => script(
             &verified(Path::new(CACHE))?,
             "node-install.sh",
             &["--cert-uninstall"],
         ),
-        Remove::Cli => {
-            let binary = Path::new(HOME).join("lanqin-node");
-            ensure!(
-                std::env::current_exe()? == binary,
-                "只能从已安装的本地管理入口卸载"
-            );
-            for alias in ["/usr/local/bin/lanqin", "/usr/local/bin/lanqin-node"] {
-                if fs::read_link(alias).is_ok_and(|v| v == binary) {
-                    fs::remove_file(alias)?;
-                }
-            }
-            for name in [PACKAGE, "lanqin-node-linux-x86_64.tar.gz.sig", "version"] {
-                let p = Path::new(CACHE).join(name);
-                if p.try_exists()? {
-                    fs::remove_file(p)?;
-                }
-            }
-            fs::remove_file(binary)?;
-            Ok(())
-        }
+        Remove::Cli => super::uninstall::cli(),
     }
 }
 #[cfg(test)]

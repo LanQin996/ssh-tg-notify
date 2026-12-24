@@ -211,6 +211,6 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
 .switch { flex-shrink:0; width:36px; height:21px; border-radius:20px; background:var(--input); padding:3px; }
 .switch[data-state=checked] { background:var(--primary); }
 .thumb { display:block; background:white; width:15px; height:15px; border-radius:100%; box-shadow:0 1px 3px #0002; transition:transform .15s; }
-.switch[data-state=checked] .thumb { transform:translateX(15px); }
+.switch[data-state=checked] .thumb { background:var(--primary-fg); transform:translateX(15px); }
 @media(max-width:640px){ .setting-row,.welcome-field{margin-inline:15px;padding:14px 0;} .setting-row{gap:10px;} }
 </style>
