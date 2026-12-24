@@ -5,7 +5,29 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf '错误：%s\n' "$1" >&2; exit 1; }
+case ${1:-} in
+    --cli|--cert|--both|--cert-update|--cert-uninstall|--cert-sites|--cert-repair|--signed-ssh|--signed-ssh-update)
+        bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+        archive=lanqin-node-linux-x86_64.tar.gz
+        (( EUID == 0 )) || fail '请使用 sudo 执行'
+        [[ -f /etc/lanqin-release.pem && ! -L /etc/lanqin-release.pem ]] || fail '缺少独立发布公钥'
+        trust_mode=$(stat -c %a /etc/lanqin-release.pem)
+        if [[ $(stat -c %u /etc/lanqin-release.pem) != 0 ]] || (( (8#$trust_mode & 022) != 0 )); then
+            fail '发布公钥必须由 root 持有，且不能允许组或其他用户修改'
+        fi
+        temp=$(mktemp -d /var/tmp/lanqin-node.XXXXXXXX)
+        trap 'rm -rf -- "$temp"' EXIT
+        cp -- "$bundle/$archive" "$temp/package"
+        cp -- "$bundle/$archive.sig" "$temp/signature"
+        openssl dgst -sha256 -verify /etc/lanqin-release.pem -signature "$temp/signature" "$temp/package" || fail '发行签名不可信'
+        tar -xzf "$temp/package" -C "$temp" --no-same-owner
+        cmp -s "$0" "$temp/install.sh" || fail '安装器版本与签名包不符'
+        bash "$temp/node-install.sh" "$@"
+        exit 0 ;;
+esac
 usage() {
+    printf '%s\n' '本地管理：--cli 仅增装本机管理工具；已安装后使用 sudo lanqin-node'
+    printf '%s\n' '独立验签安装：--cert | --both | --signed-ssh；维护：--cert-sites | --cert-repair | --cert-update | --cert-uninstall | --signed-ssh-update'
     printf '%s\n' '用法：sudo bash install.sh --hub|--agent [--reconfigure] [--no-hardening]' \
         '      sudo bash install.sh --update|--setup-bot|--setup-admin|--setup-visitor|--uninstall' \
         '      sudo bash install.sh --harden|--hardening-status|--undo-hardening' \

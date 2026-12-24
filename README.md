@@ -1,4 +1,8 @@
-# SSH-TG Notify · Rust Edition 1.6.0
+# SSH-TG Notify · Rust Edition 1.7.0
+
+**本机管理菜单**：新版验签安装包安装后，在分机执行 `sudo lanqin` 或 `sudo lanqin-node`。若已有 DNS 主控同名命令，安装器保留原命令，只使用 `lanqin-node`。[菜单、直接命令与旧分机升级](CERTIFICATES.md#local-cli)。
+
+**LanQin-DNS 联动**：使用[证书分机安装与恢复指南](CERTIFICATES.md)中的独立签名包。新机可同时配对，已有 SSH 分机可单独增装；旧版在线安装命令仅用于信任 Hub 的 SSH 模式。
 
 多台 Linux 服务器共用一个 Telegram 机器人。每台机器运行 **Agent** 读取 OpenSSH 认证成功日志；一台机器运行 **Hub**，负责分机配对、30 天登录记录、通知投递和双向私聊。只有 Hub 持有 Bot Token。可用本地 CLI 管理，也可按需启用内嵌的 Vue 公网面板。Telegram 里的管理员按钮只处理访客私聊，不提供远程 Shell 或服务器管理命令。
 
@@ -295,7 +299,7 @@ bash deploy/package-docker.sh    # 构建机 Python 3.11+，生成主控容器�
 
 ### GitHub 容器镜像（GHCR）
 
-- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.6.0 && git push origin v1.6.0`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.6.0`、`:v1.6.0` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后再发布包含 `compose.yml` 和 `docker-hub.sh` 的 Release。
+- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.7.0 && git push origin v1.7.0`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.7.0`、`:v1.7.0` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后发布 Release。统一分机包由独立发布方按 [CERTIFICATES.md](CERTIFICATES.md) 签名，不能用 SHA256SUMS 代替签名。
 - **手动预览**：在 GitHub 的 **Actions → Publish Hub image to GHCR → Run workflow** 选择分支。使用 `Dockerfile` 构建 `linux/amd64`，只发布 `:preview-<12 位提交号>`，默认分支还会更新 `:edge`。不创建 Release，不覆盖正式版。
 - **权限与拉取**：工作流使用内置 `GITHUB_TOKEN`，需要允许 `packages: write`，不需要配置 Docker Hub 密钥。包名为小写的 GitHub 仓库路径。首次发布后如需匿名拉取，在 GitHub Packages 中将该包设为 Public。实际拉取命令见工作流运行摘要和 [GHCR 部署说明](DOCKER.md#从-ghcr-拉取主控镜像)。分机不拉镜像。
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Local certificate policy socket
+
+[Socket]
+ListenStream=/run/lanqin-cert.sock
+SocketUser=root
+SocketGroup=lanqin-cert
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=4
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=256
+
+[Install]
+WantedBy=sockets.target

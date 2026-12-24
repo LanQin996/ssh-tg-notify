@@ -1,0 +1,188 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use ssh_tg_common::{
+    cert::{Reply, Request, Site, Task},
+    http_client, origin, read_json, write_json,
+};
+use std::path::Path;
+#[cfg(unix)]
+use std::time::Duration;
+const CFG: &str = "/var/lib/lanqin-cert/agent.json";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    url: String,
+    credential: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    credential: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Schedule {
+    tasks: Vec<Task>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Order {
+    state: String,
+    chain: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ack {
+    accepted: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    state: String,
+}
+#[cfg(unix)]
+fn local(req: Request) -> Result<Reply> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let mut socket = UnixStream::connect("/run/lanqin-cert.sock")?;
+    socket.set_read_timeout(Some(Duration::from_secs(95)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    serde_json::to_writer(&socket, &req)?;
+    socket.flush()?;
+    socket.shutdown(std::net::Shutdown::Write)?;
+    Ok(serde_json::from_reader(socket.take(524288))?)
+}
+#[cfg(not(unix))]
+fn local(_: Request) -> Result<Reply> {
+    anyhow::bail!("Linux required")
+}
+struct Client {
+    http: reqwest::Client,
+    cfg: Config,
+}
+impl Client {
+    async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T> {
+        let url = format!("{}/api/v1/cert-agent/{path}", self.cfg.url);
+        let mut q = match body {
+            Some(v) => self.http.post(url).json(&v),
+            None => self.http.get(url),
+        };
+        if !self.cfg.credential.is_empty() {
+            q = q.bearer_auth(&self.cfg.credential)
+        }
+        let mut res = q.header("X-LanQin-Request", "1").send().await?;
+        ensure!(res.status() == 200, "DNS HTTP {}", res.status());
+        let mut buf = Vec::new();
+        while let Some(b) = res.chunk().await? {
+            ensure!(buf.len() + b.len() <= 131072, "response too large");
+            buf.extend_from_slice(&b)
+        }
+        Ok(serde_json::from_slice(&buf)?)
+    }
+    async fn task(&self, task: Task, sites: &[Site]) -> Result<()> {
+        ensure!(
+            sites.iter().any(|s| s.id == task.site)
+                && valid_order(&task.order)
+                && (7..=30).contains(&task.days),
+            "invalid plan"
+        );
+        match task.state.as_str() {
+            "csr" => match local(Request::Prepare { task: task.clone() })? {
+                Reply::Csr { csr } => {
+                    let r: Receipt = self
+                        .call(
+                            "csr",
+                            Some(json!({"site":task.site,"order":task.order,"csr":csr})),
+                        )
+                        .await?;
+                    ensure!(
+                        matches!(r.state.as_str(), "queued" | "issuing" | "ready"),
+                        "order rejected"
+                    )
+                }
+                Reply::Wait => (),
+                _ => anyhow::bail!("local policy"),
+            },
+            "ready" if !task.stage => {
+                let order: Order = self.call(&format!("orders/{}", task.order), None).await?;
+                ensure!(
+                    order.state == "ready" && order.chain.len() <= 65536,
+                    "order not ready"
+                );
+                let (state, fp) = match local(Request::Install {
+                    task: task.clone(),
+                    chain: order.chain,
+                })? {
+                    Reply::Done { state, fingerprint } => (state, fingerprint),
+                    Reply::Wait => return Ok(()),
+                    Reply::Denied => ("rejected".into(), String::new()),
+                    _ => anyhow::bail!("IPC"),
+                };
+                let ack:Ack=self.call("results",Some(json!({"site":task.site,"order":task.order,"state":state,"fingerprint":fp}))).await?;
+                ensure!(ack.accepted, "result not acknowledged")
+            }
+            "queued" | "issuing" | "failed" => (),
+            _ => anyhow::bail!("unknown state"),
+        };
+        Ok(())
+    }
+}
+fn valid_order(s: &str) -> bool {
+    (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let path = Path::new(CFG);
+    let http = http_client()?;
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().context("expected sync, enroll or repair")?;
+    if mode == "enroll" || mode == "repair" {
+        ensure!(mode == "repair" || !path.exists(), "already enrolled");
+        let url = origin(&args.next().context("HTTPS origin")?, false)?;
+        let mut code = String::new();
+        std::io::stdin().read_line(&mut code)?;
+        let mut c = Client {
+            http,
+            cfg: Config {
+                url,
+                credential: String::new(),
+            },
+        };
+        let g: Grant = c.call("enroll", Some(json!({"code":code.trim()}))).await?;
+        ensure!(
+            g.credential.len() <= 128
+                && g.credential
+                    .split_once('.')
+                    .is_some_and(|(id, key)| valid_order(id) && valid_order(key)),
+            "invalid grant"
+        );
+        c.cfg.credential = g.credential;
+        return write_json(path, &c.cfg);
+    }
+    ensure!(mode == "sync", "unknown mode");
+    let mut cfg: Config = read_json(path)?;
+    cfg.url = origin(&cfg.url, false)?;
+    let c = Client { http, cfg };
+    let Reply::Sites { sites } = local(Request::List)? else {
+        anyhow::bail!("site policy unavailable")
+    };
+    let schedule: Schedule = c.call("sync", Some(json!({"sites":sites}))).await?;
+    let mut seen = std::collections::HashSet::new();
+    ensure!(schedule.tasks.len() <= sites.len(), "invalid schedule");
+    let mut errors = 0;
+    for task in schedule.tasks {
+        if !seen.insert(task.site.clone()) || c.task(task, &sites).await.is_err() {
+            errors += 1
+        }
+    }
+    ensure!(errors == 0, "{errors} certificate tasks incomplete");
+    Ok(())
+}
+#[test]
+fn order_is_one_segment() {
+    assert!(!valid_order("../orders/1234567890"));
+    assert!(valid_order("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+}

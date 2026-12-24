@@ -1,0 +1,378 @@
+//! Local operator interface. No daemon, remote commands or shell prompts.
+mod maintenance;
+mod menu;
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const SSH: &str = "ssh-tg-agent.service";
+const CERT: &str = "lanqin-cert.service";
+const TIMER: &str = "lanqin-cert.timer";
+const SOCKET: &str = "lanqin-cert-helper.socket";
+const HELPER: &str = "/usr/local/bin/lanqin-cert-helper";
+const CTL: &str = "/usr/bin/systemctl";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[derive(Parser, Debug)]
+#[command(
+    name = "lanqin",
+    version,
+    about = "LanQin 分机 · 不传参数打开本机菜单。管理操作需 sudo。"
+)]
+struct Cli {
+    /// 跳过已指定目标的二次确认，不能跳过配对或站点授权
+    #[arg(short = 'y', long, global = true)]
+    yes: bool,
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// 查看本机运行状态
+    Status,
+    /// 查看管理工具版本
+    Version,
+    /// 查看分机日志
+    Logs {
+        #[arg(value_enum, default_value = "all")]
+        module: Module,
+        #[arg(short='n',long,default_value_t=80,value_parser=clap::value_parser!(u16).range(1..=1000))]
+        lines: u16,
+    },
+    /// 检查服务、SSH 配置与本机证书，不执行同步
+    Doctor,
+    /// SSH 登录监控（不会重启 sshd）
+    #[command(subcommand)]
+    Ssh(Ssh),
+    /// SSL 证书与本地授权
+    #[command(subcommand)]
+    Cert(Cert),
+    /// 管理 SSH 防护
+    #[command(subcommand)]
+    Fail2ban(Protection),
+    /// 从本地独立签名发行包检查或升级，不从主控下载
+    Update {
+        #[arg(value_enum, default_value = "all")]
+        module: Module,
+        #[arg(long, default_value = ".")]
+        from: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    /// 卸载单个组件，保留业务数据和线上证书
+    Uninstall {
+        #[arg(value_enum)]
+        module: Option<Remove>,
+    },
+}
+#[derive(Debug, Copy, Clone, ValueEnum)]
+enum Module {
+    All,
+    Ssh,
+    Cert,
+}
+#[derive(Debug, Copy, Clone, ValueEnum)]
+enum Remove {
+    Ssh,
+    Cert,
+    Cli,
+}
+#[derive(Debug, Subcommand)]
+enum Ssh {
+    /// 服务状态
+    Status,
+    /// 仅重启 SSH 监控组件
+    Restart,
+    /// 更换 SSH Hub 并重新配对
+    Repair,
+}
+#[derive(Debug, Subcommand)]
+enum Cert {
+    /// 查看证书定时器、最近执行结果及本地套接字
+    Status,
+    /// 查看已授权站点、指纹、剩余天数
+    List,
+    /// 检查有效期、证书链、指纹和本地 HTTPS 入口
+    Check,
+    /// 立即触发一次同步，不强制签发
+    Sync,
+    /// 交互追加站点授权
+    Authorize,
+    /// 仅撤销指定站点的本地管理授权，不吊销 CA 证书
+    Revoke {
+        #[arg(value_parser=parse_id)]
+        id: Option<String>,
+    },
+    /// 更换 DNS 主控并重新配对
+    Repair,
+}
+#[derive(Debug, Subcommand)]
+enum Protection {
+    /// 查看 SSH 防护
+    Status,
+    /// 启用受管防护
+    Enable,
+    /// 撤回本安装器管理的规则
+    Disable,
+}
+fn parse_id(s: &str) -> Result<String, String> {
+    if s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        Ok(s.to_owned())
+    } else {
+        Err("请使用 cert list 显示的完整站点 ID".into())
+    }
+}
+fn ask(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut s = String::new();
+    if io::stdin().read_line(&mut s)? == 0 {
+        return Ok("0".into());
+    }
+    Ok(s.trim().to_owned())
+}
+fn confirm(yes: bool, what: &str) -> Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    ensure!(io::stdin().is_terminal(), "非交互操作需明确目标并加 --yes");
+    Ok(ask(&format!("{what} [y/N] "))?.eq_ignore_ascii_case("y"))
+}
+fn require_root() -> Result<()> {
+    // SAFETY: geteuid only reads this process's effective identity.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    bail!("请在 Linux 分机上使用 sudo lanqin-node 执行此操作")
+}
+fn fixed(program: &str) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LANG", "C.UTF-8")
+        .env("SYSTEMD_PAGER", "cat");
+    c
+}
+fn run(c: &mut Command) -> Result<()> {
+    let result = c
+        .status()
+        .with_context(|| format!("无法启动 {}", c.get_program().to_string_lossy()))?;
+    ensure!(
+        result.success(),
+        "{} 执行失败 ({result})",
+        c.get_program().to_string_lossy()
+    );
+    Ok(())
+}
+fn installed(unit: &str) -> bool {
+    Path::new("/etc/systemd/system").join(unit).is_file()
+}
+fn require_unit(unit: &str) -> Result<()> {
+    ensure!(
+        installed(unit),
+        "未安装 {unit}，请使用独立验签包安装对应组件"
+    );
+    Ok(())
+}
+fn state(unit: &str) -> String {
+    if !installed(unit) {
+        return "未安装".into();
+    }
+    match fixed(CTL).args(["is-active", unit]).output() {
+        Ok(out) if !out.stdout.is_empty() => String::from_utf8_lossy(&out.stdout).trim().into(),
+        _ => "未知".into(),
+    }
+}
+fn status() {
+    println!("LanQin 分机  v{VERSION}");
+    if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
+        let host = host.trim();
+        if !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            println!("  本机名称：{host}");
+        }
+    }
+    println!("  SSH 监控：{}", state(SSH));
+    println!(
+        "  证书定时器：{}　Helper 套接字：{}",
+        state(TIMER),
+        state(SOCKET)
+    )
+}
+fn show(unit: &str) -> Result<()> {
+    require_unit(unit)?;
+    run(fixed(CTL).args(["show","--no-pager","--property=Id,ActiveState,SubState,Result,ExecMainStatus,ExecMainExitTimestamp,NextElapseUSecMonotonic",unit]))
+}
+fn doctor() -> Result<()> {
+    let mut failed = false;
+    let mut test = |name: &str, ok: bool| {
+        println!("{}  {name}", if ok { "[通过]" } else { "[异常]" });
+        failed |= !ok;
+    };
+    test("分机组件已安装", installed(SSH) || installed(TIMER));
+    if installed(SSH) {
+        test("SSH 监控服务", state(SSH) == "active");
+        test(
+            "SSH 监控配置",
+            run(fixed("/usr/local/bin/ssh-tg-agent").arg("check")).is_ok(),
+        )
+    }
+    if installed(TIMER) {
+        test("证书定时器", state(TIMER) == "active");
+        test("Helper 套接字", state(SOCKET) == "active");
+        test(
+            "证书配对配置",
+            Path::new("/var/lib/lanqin-cert/agent.json").is_file(),
+        );
+        test(
+            "同步服务无失败记录",
+            matches!(state(CERT).as_str(), "active" | "inactive" | "activating"),
+        );
+        test(
+            "证书与本地 HTTPS 入口",
+            run(fixed(HELPER).arg("check")).is_ok(),
+        )
+    }
+    test(
+        "独立发行签名",
+        maintenance::verified(Path::new(maintenance::CACHE)).is_ok(),
+    );
+    ensure!(!failed, "请检查异常项");
+    Ok(())
+}
+fn execute(action: Action, yes: bool) -> Result<()> {
+    match action {
+        Action::Version => {
+            println!("LanQin Node {VERSION}");
+            return Ok(());
+        }
+        Action::Status => {
+            status();
+            return Ok(());
+        }
+        Action::Ssh(Ssh::Status) => return show(SSH),
+        Action::Cert(Cert::Status) => {
+            show(TIMER)?;
+            show(SOCKET)?;
+            return show(CERT);
+        }
+        _ => require_root()?,
+    }
+    match action {
+        Action::Doctor => doctor(),
+        Action::Logs { module, lines } => {
+            let mut c = fixed("/usr/bin/journalctl");
+            c.args(["--no-pager", "-n", &lines.to_string()]);
+            if matches!(module, Module::Ssh | Module::All) {
+                c.args(["-u", SSH]);
+            }
+            if matches!(module, Module::Cert | Module::All) {
+                c.args([
+                    "-u",
+                    CERT,
+                    "-u",
+                    "lanqin-cert-helper@*.service",
+                    "-u",
+                    "lanqin-cert-recover.service",
+                ]);
+            }
+            run(&mut c)
+        }
+        Action::Ssh(Ssh::Restart) => {
+            require_unit(SSH)?;
+            run(fixed(CTL).args(["restart", SSH]))
+        }
+        Action::Cert(Cert::Sync) => {
+            require_unit(CERT)?;
+            run(fixed(CTL).args(["start", CERT]))?;
+            println!("同步完成。签发结果可能需下次同步才能部署。");
+            Ok(())
+        }
+        Action::Cert(Cert::List | Cert::Check | Cert::Authorize) => {
+            require_unit(CERT)?;
+            let op = match action {
+                Action::Cert(Cert::List) => "list",
+                Action::Cert(Cert::Check) => "check",
+                _ => "authorize",
+            };
+            if op == "authorize" {
+                ensure!(io::stdin().is_terminal(), "新增授权必须在本机终端逐项确认")
+            }
+            run(fixed(HELPER).arg(op))
+        }
+        Action::Cert(Cert::Revoke { id }) => {
+            require_unit(CERT)?;
+            ensure!(id.is_some() || !yes, "--yes 必须同时指定完整站点 ID");
+            ensure!(
+                yes || io::stdin().is_terminal(),
+                "请在本机确认，或指定站点 ID 和 --yes"
+            );
+            let mut c = fixed(HELPER);
+            c.arg("revoke");
+            if let Some(id) = id {
+                c.arg(id);
+            }
+            if yes {
+                c.arg("--yes");
+            }
+            run(&mut c)
+        }
+        Action::Ssh(Ssh::Repair) | Action::Cert(Cert::Repair) => {
+            maintenance::repair(matches!(action, Action::Ssh(_)), yes)
+        }
+        Action::Fail2ban(mode) => maintenance::protect(mode, yes),
+        Action::Update {
+            module,
+            from,
+            check,
+        } => maintenance::update(module, &from, check, yes),
+        Action::Uninstall { module } => maintenance::uninstall(module, yes),
+        _ => unreachable!(),
+    }
+}
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.action {
+        Some(action) => execute(action, cli.yes),
+        None => menu::open(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_commands() {
+        for args in [
+            "exec date",
+            "ssh restart sshd",
+            "cert revoke ../site",
+            "cert sync --force",
+            "logs -n 1001",
+            "uninstall all",
+            "update --url https://example.org",
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("lanqin").chain(args.split_ascii_whitespace()))
+                    .is_err()
+            )
+        }
+        assert!(parse_id(&"a".repeat(64)).is_ok());
+        assert!(
+            Cli::try_parse_from(["lanqin", "cert", "revoke", &"a".repeat(64), "--yes"])
+                .unwrap()
+                .yes
+        );
+    }
+}

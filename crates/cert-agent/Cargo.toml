@@ -1,0 +1,18 @@
+[package]
+name = "lanqin-cert-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ssh-tg-common.workspace = true
+base64 = "0.22"
+reqwest.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "lanqin-cert-agent"
+path = "src/main.rs"

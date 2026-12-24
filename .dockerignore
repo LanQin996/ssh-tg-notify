@@ -18,10 +18,13 @@
 !web/vite.config.ts
 !deploy/
 !deploy/package.sh
+!deploy/node-install.sh
 !deploy/nginx.conf
 !deploy/Caddyfile
 !deploy/systemd/
 !deploy/systemd/*.service
+!deploy/systemd/lanqin-cert.timer
+!deploy/systemd/lanqin-cert-helper.socket
 web/node_modules/
 web/dist/
 **/__pycache__/

@@ -1,4 +1,5 @@
-//! The only contract shared between the journal reader and the Hub.
+//! Shared types and secure I/O helpers. Certificate IPC is independent of SSH events.
+pub mod cert;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, FixedOffset, Utc};
 use reqwest::{Client, Url, redirect::Policy};

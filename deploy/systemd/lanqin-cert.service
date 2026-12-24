@@ -1,0 +1,22 @@
+[Unit]
+Description=LanQin HTTPS certificate client
+After=network-online.target lanqin-cert-helper.socket lanqin-cert-recover.service
+Wants=network-online.target lanqin-cert-recover.service
+Requires=lanqin-cert-helper.socket
+
+[Service]
+Type=oneshot
+User=lanqin-cert
+Group=lanqin-cert
+ExecStart=/usr/local/bin/lanqin-cert-agent sync
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/lanqin-cert
+InaccessiblePaths=/var/lib/lanqin-helper /etc/lanqin-cert /www/server/panel/vhost/cert
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077

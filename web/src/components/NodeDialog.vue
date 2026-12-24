@@ -93,7 +93,7 @@ async function submit() {
       <DialogHeader class="text-left">
         <DialogTitle class="flex items-center gap-2 pr-6"><Terminal v-if="command" class="size-5 text-primary"/><KeyRound v-else-if="pairing" class="size-5 text-primary"/><ShieldAlert v-else-if="action==='revoke'" class="size-5 text-destructive"/>{{ title }}</DialogTitle>
         <DialogDescription class="pt-1 leading-relaxed">
-          <template v-if="command">复制后，在 <strong class="break-all text-foreground">{{ name.trim() }}</strong> 的终端粘贴并回车，即可自动安装、配对并启动服务。请勿分享此命令。</template>
+          <template v-if="command">为 <strong class="break-all text-foreground">{{ name.trim() }}</strong> 配对。推荐独立验签安装，双平台接入请勿使用旧版总控下载命令。</template>
           <template v-else-if="pairing">当前总控未提供安装命令，请使用下方信息手动配对。</template>
           <template v-else>{{ descriptions[action] }}</template>
         </DialogDescription>
@@ -105,8 +105,8 @@ async function submit() {
         <p v-if="pairing.hardening !== undefined" class="-mt-1 text-xs text-muted-foreground">
           SSH 防护：{{ pairing.hardening ? '新装时尝试启用 Fail2ban' : '跳过 Fail2ban' }}
         </p>
-        <Button v-if="command" class="h-10 w-full" aria-label="复制安装命令" @click="copy(command, 'command')">
-          <template v-if="copied === 'command'"><Check/>已复制安装命令</template><template v-else><Copy/>复制安装命令</template>
+        <Button v-if="command" variant="outline" class="h-10 w-full" aria-label="复制安装命令" @click="copy(command, 'command')">
+          <template v-if="copied === 'command'"><Check/>已复制安装命令</template><template v-else><Copy/>旧版仅 SSH · 信任总控下载</template>
         </Button>
         <details v-if="command" ref="commandDetails" class="min-w-0 border-t pt-3 text-sm">
           <summary class="cursor-pointer font-medium text-muted-foreground hover:text-foreground">查看完整命令</summary>
@@ -114,9 +114,9 @@ async function submit() {
             class="mt-3 block h-60 min-w-0 w-full resize-none rounded-lg border border-slate-800 bg-[#101c20] p-3.5 font-mono text-xs leading-5 break-all text-teal-100 focus-visible:outline-2 focus-visible:outline-ring"
             @click="commandText?.select()" @focus="commandText?.select()" />
         </details>
-        <details class="min-w-0 border-t pt-3 text-sm" :open="!command">
-          <summary class="cursor-pointer font-medium text-muted-foreground hover:text-foreground">手动配对</summary>
-          <p class="mt-3 text-xs leading-relaxed text-muted-foreground">在目标分机执行 <code>sudo bash install.sh --agent{{ pairing.hardening === false ? ' --no-hardening' : '' }}</code>，按提示输入以下信息。</p>
+        <details class="min-w-0 border-t pt-3 text-sm" open>
+          <summary class="cursor-pointer font-medium text-muted-foreground hover:text-foreground">独立验签安装 · 推荐</summary>
+          <p class="mt-3 text-xs leading-relaxed text-muted-foreground">先在本地验证独立发布签名。双平台使用 <code>--both</code>，仅 SSH 用 <code>--signed-ssh</code>{{ pairing.hardening === false ? '，附加 --no-hardening' : '' }}。DNS 配对码另行生成。</p>
           <div v-for="field in [{ key: '总控地址', value: pairing.public_url },{ key: '一次性配对码', value: pairing.code }]" :key="field.key" class="mt-3">
             <div class="mb-1.5 font-medium">{{ field.key }}</div>
             <div class="flex items-center gap-2 rounded-lg border bg-muted/60 px-3 py-1.5">

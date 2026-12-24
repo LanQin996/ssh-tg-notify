@@ -8,6 +8,7 @@ use serde_json::Value;
 pub(super) fn routes(p: Shared) -> Router {
     Router::new()
         .route("/ui-api/bot", get(bot_info).post(bot_action))
+        .route("/ui-api/apps", get(app_info).post(app_change))
         .route("/ui-api/system", get(system).post(change))
         .route("/ui-api/nodes/{id}/policy", post(policy))
         .layer(DefaultBodyLimit::max(4096))
@@ -24,6 +25,18 @@ async fn step(p: &Panel, code: &str) -> bool {
 }
 fn invalid(msg: &str) -> Response {
     error(StatusCode::BAD_REQUEST, msg)
+}
+async fn app_info(State(p): State<Shared>) -> Response {
+    response(p.db.run(|c| crate::apps::status(c)).await)
+}
+async fn app_change(State(p): State<Shared>, Json(req): Json<crate::apps::Change>) -> Response {
+    if !step(&p, &req.code).await {
+        return otp_error();
+    }
+    match p.db.run(move |c| crate::apps::change(c, req)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => invalid("请选择已配对的分机并检查 DNS HTTPS 地址和操作类型"),
+    }
 }
 fn otp_error() -> Response {
     error(

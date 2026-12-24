@@ -1,0 +1,22 @@
+[Unit]
+Description=LanQin restricted certificate installer
+
+[Service]
+ExecStart=/usr/local/bin/lanqin-cert-helper serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=90
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lanqin-helper /www/server/panel/vhost/cert -/www/wwwlogs -/www/server/nginx/logs
+InaccessiblePaths=/var/lib/lanqin-cert -/etc/ssh-tg
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost

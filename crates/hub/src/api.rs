@@ -23,11 +23,12 @@ pub fn router(db: Db) -> Router {
         )
         .route("/api/v1/heartbeat", post(heartbeat))
         .route("/api/v1/events", post(event))
+        .merge(crate::apps::routes())
         .layer(DefaultBodyLimit::max(8192))
         .with_state(db)
 }
 
-fn digest(headers: &HeaderMap) -> Result<String, StatusCode> {
+pub(crate) fn digest(headers: &HeaderMap) -> Result<String, StatusCode> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

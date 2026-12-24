@@ -49,6 +49,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     crate::settings::init(&db)?;
     crate::presence::init(&db)?;
     crate::control::init(&db)?;
+    crate::apps::init(&db)?;
     Ok(db)
 }
 

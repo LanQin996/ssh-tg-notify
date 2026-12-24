@@ -44,6 +44,8 @@ jobs:
           cargo test --locked --workspace
           bash -n install.sh
           bash -n deploy/package.sh
+          bash -n deploy/node-install.sh
+          shellcheck deploy/node-install.sh
           bash -n docker-hub.sh
           bash -n deploy/package-docker.sh
           shellcheck install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
@@ -52,8 +54,8 @@ jobs:
       - name: Build static x86_64 binaries
         run: |
           cargo build --release --locked --workspace --target x86_64-unknown-linux-musl
-          for role in agent hub; do
-            binary="target/x86_64-unknown-linux-musl/release/ssh-tg-$role"
+          for role in ssh-tg-agent ssh-tg-hub lanqin-node; do
+            binary="target/x86_64-unknown-linux-musl/release/$role"
             [[ $(readelf -l "$binary") != *INTERP* ]]
             "$binary" --version
           done
@@ -70,6 +72,7 @@ jobs:
           docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
           cp compose.yml docker-hub.sh dist/ssh-tg-notify-{linux,docker}-x86_64.tar.gz dist/rust/
           cd dist/rust
+          sha256sum lanqin-node-linux-x86_64.tar.gz >> SHA256SUMS
           sha256sum compose.yml docker-hub.sh ssh-tg-notify-{linux,docker}-x86_64.tar.gz >> SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
@@ -102,5 +105,6 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
+            --notes '新增 LanQin-DNS 关联、节点本地 CSR、宝塔 Nginx 证书组件和 lanqin 本机菜单。统一分机包 lanqin-node-linux-x86_64.tar.gz 是待独立签名的构建产物，SHA256SUMS 不能代替签名。请按仓库 CERTIFICATES.md 在独立发布环境签名，在分机验签后再安装。请先在非生产节点验收。' \
+            lanqin-node-linux-x86_64.tar.gz compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
             ssh-tg-notify-{linux,docker}-x86_64.tar.gz

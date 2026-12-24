@@ -109,7 +109,8 @@ pub fn restore(c: &mut Connection, name: &str) -> Result<String> {
         );
         crate::channels::configure(&tx, &prefs)?;
         tx.execute_batch(
-            "UPDATE main.logins SET sent=0 WHERE sent IS NULL;DELETE FROM main.channel_queue;",
+            "UPDATE main.logins SET sent=0 WHERE sent IS NULL;DELETE FROM main.channel_queue;
+             DELETE FROM main.cert_queue; DELETE FROM main.cert_scope; DELETE FROM main.cert_app;",
         )?;
         crate::presence::set_enabled(&tx, prefs.status_alerts)?;
         control::audit(&tx, "恢复业务数据", None)?;

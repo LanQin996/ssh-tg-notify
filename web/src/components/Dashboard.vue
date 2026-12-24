@@ -16,6 +16,7 @@ import VisitorTable from './VisitorTable.vue'
 import FeatureSettings from './FeatureSettings.vue'
 import NotificationCenter from './NotificationCenter.vue'
 import SystemPanel from './SystemPanel.vue'
+import Applications from './Applications.vue'
 
 const emit = defineEmits<{ logout: [] }>()
 const nav = [
@@ -25,10 +26,11 @@ const nav = [
   { key:'bot', text:'通知中心', icon:BellRing },
   { key:'visitors', text:'访客管理', icon:Users },
   { key:'settings', text:'功能设置', icon:Settings2 },
+  { key:'apps', text:'关联应用', icon:ShieldCheck },
   { key:'system', text:'系统设置', icon:ShieldCheck },
 ] as const
 type Page = typeof nav[number]['key']
-const page = ref<Page>(sessionStorage.getItem('ssh-tg-open-bot') ? 'bot' : 'overview')
+const page = ref<Page>(sessionStorage.getItem('ssh-tg-open-bot') ? 'bot' : location.hash==='#apps' ? 'apps' : 'overview')
 sessionStorage.removeItem('ssh-tg-open-bot')
 const title = computed(()=>nav.find(n=>n.key===page.value)!.text)
 const dark = ref(document.documentElement.classList.contains('dark'))
@@ -47,6 +49,7 @@ const descriptions = {
   logs: '查询 SSH 认证成功事件与 Telegram 投递状态',
   visitors: '查看 Telegram 访客、验证状态和私聊限制',
   settings: '配置机器人私聊、消息过滤与分机通知',
+  apps: '配置 LanQin-DNS 授权，查看分机的证书状态',
   bot: '管理 Telegram、扩展渠道与最近的投递记录',
   system: '账户安全、数据保留、备份恢复与操作审计',
 }
@@ -155,6 +158,7 @@ onBeforeUnmount(() => {
         <KeepAlive><FeatureSettings v-if="page==='settings'" ref="settings"/></KeepAlive>
         <NotificationCenter v-if="page==='bot'" :revision="revision" @updated="refresh" @rules="go('settings')"/>
         <SystemPanel v-else-if="page==='system'" :revision="revision" @updated="refresh"/>
+        <Applications v-else-if="page==='apps' && data" :nodes="data.nodes" :revision="revision"/>
         <VisitorTable v-else-if="page==='visitors'" ref="visitors" :revision="revision" :now="data?.now ?? Math.floor(Date.now()/1000)"/>
         <template v-else-if="page!=='settings' && !data && !error"><div class="metrics"><Skeleton v-for="i in 4" :key="i" class="h-[124px]"/></div><Skeleton class="h-80"/></template>
         <template v-else-if="page!=='settings' && data">

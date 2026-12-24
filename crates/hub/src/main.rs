@@ -1,6 +1,7 @@
 //! Central SSH notification hub.
 mod admin;
 mod api;
+mod apps;
 mod bootstrap;
 mod bot;
 mod channels;
@@ -126,6 +127,10 @@ async fn notifications(
     let telegram = bot::Telegram::new(&cfg)?;
     let (tx, rx) = mpsc::channel(8);
     let mut relay_task = JoinSet::new();
+    let (app_db, app_bot, chat) = (db.clone(), telegram.clone(), cfg.chat_id.clone());
+    relay_task.spawn(supervise("证书提醒", move || {
+        apps::deliver(app_db.clone(), app_bot.clone(), chat.clone())
+    }));
     if let Some(gate) = gate {
         let bot = telegram.clone();
         let sender = tx.clone();

@@ -1,0 +1,119 @@
+# LanQin 证书分机：发布、安装与恢复
+
+SSH Agent、证书 Agent 各自配对并使用不同账户。证书 Agent 通过 systemd Timer 运行，不开网络监听端口；本机 Helper 由 Unix Socket 按需启动，核对调用身份及本地授权。证书站点私钥不上传。DNS 主控的设置见 [节点托管部署](https://github.com/LanQin996/LanQin-Dns/blob/main/docs/node-deployment.md)。
+
+## 1. 独立签名发行
+
+在可信 Linux 构建环境从审核过的版本生成安装包，准备 Node、Rust、musl、GNU tar 和 gzip：
+
+```bash
+set -euo pipefail
+npm ci --prefix web
+npm run build --prefix web
+rustup target add x86_64-unknown-linux-musl
+cargo build --locked --release --workspace --target x86_64-unknown-linux-musl
+bash deploy/package.sh
+```
+
+将 `dist/rust/lanqin-node-linux-x86_64.tar.gz` 交给与两个主控隔离的发布方。仅打包或发布 SHA256SUMS 不代表已签名。核对构建来源、版本和包内容后，在独立签名机使用发布方已有的签名密钥（支持 OpenSSL SHA-256 签名，例如 RSA）生成同名 `.sig` 文件。下列变量指向受保护的发布密钥，不是站点 TLS 密钥：
+
+```bash
+set -euo pipefail
+pkg=lanqin-node-linux-x86_64.tar.gz
+openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
+```
+
+只分发归档和分离签名，勿将发布私钥放到 Hub、DNS、分机或构建产物。通过独立可信渠道向分机预置 `/etc/lanqin-release.pem` 公钥，核对指纹，确保为 root 拥有的常规文件，不允许其他用户修改。版本选择由本机管理员核对，签名本身不能阻止回放旧的已签名包。
+
+## 2. 本机验签和安装
+
+仅支持 x86_64 Linux、systemd、Bash、OpenSSL、GNU tar、util-linux、受信任的公网 HTTPS 来源及正确时钟。站点需已启用宝塔 Nginx HTTPS。先将归档与签名复制到全新、仅 root 可写的目录，用可信本机终端在该目录执行以下操作。**不能先运行从主控复制的脚本再依赖它自检。**
+
+```bash
+# 在 root 自有目录中的 root Bash 执行；每次升级也先完成这一步。
+set -euo pipefail
+umask 077
+pkg=lanqin-node-linux-x86_64.tar.gz
+openssl dgst -sha256 -verify /etc/lanqin-release.pem -signature "$pkg.sig" "$pkg"
+# 仅在 Verified OK 后，从刚刚验证的同一归档提取安装器。
+tar -xzf "$pkg" --no-same-owner install.sh
+bash ./install.sh --cert
+```
+
+切勿把未验签脚本交给 root。安装器会再次核对归档签名和脚本一致性；无公钥、签名缺失、签名错误或版本不符应停止。归档离线验签不需要网络；配对、同步、可选系统包安装仍需联网。旧版 SSH 一键命令信任 Hub 的安装脚本，不用于双平台安全接入。
+
+| 已验签安装器参数 | 作用 |
+| --- | --- |
+| `--cert` | 仅安装证书模块，也用于已有 SSH 分机增装 |
+| `--cli` | 仅增装或更新本地管理工具和验签缓存，不配对、不改变运行中的服务 |
+| `--both` | 安装两个模块；已有 SSH 配置时保留原配对和队列 |
+| `--signed-ssh` | 仅安装 SSH；新装可追加 `--no-hardening` 跳过 Fail2ban |
+| `--signed-ssh-update` | 通过本地发行包升级独立 SSH 分机，不适用于同机原生 Hub |
+| `--cert-sites` | 本地重新选择站点，替换整个授权清单，提交后同步 |
+| `--cert-repair` | 输入新来源和单次码，重新绑定证书身份；旧节点仍须由管理员撤销 |
+| `--cert-update` | 从新验签包更新已安装的证书组件，不从主控拉取程序 |
+| `--cert-uninstall` | 停用并移除证书程序和服务，保留证书、备份与身份数据 |
+
+需要 SSH 时在 Hub「分机管理」获取单次码，新装可用 `--both --no-hardening`。证书码由 LanQin-DNS「服务器管理」另行生成，有效 10 分钟，按提示输入，不经命令行参数、聊天或日志传递。SSH 分机撤销与证书节点撤销相互独立。
+
+### 哪些站点可以选
+
+- 读取 `/www/server/panel/vhost/nginx/*.conf`，适配明确、单独成行的 `server_name`、`ssl_certificate`、`ssl_certificate_key`，证书和私钥须分别指向 `/www/server/panel/vhost/cert/<站点>/fullchain.pem`、`privkey.pem`。不处理变量、动态路径、多套证书、只给通配符而无具体 SNI 的配置。私钥仅限 root 访问，相关文件和父目录不得为符号链接或对组、其他用户可写；不要为了通过检查而放宽权限。
+- 依赖 `/www/server/nginx/sbin/nginx` 及本地 `127.0.0.1:443` 对所选 SNI 返回实际文件对应的有效、受信任证书。使用内置 WebPKI 公共根，私有 CA、自签证书或已过期站点可能无法接管。一次最多 64 个站点，每站 1–25 个纯 DNS SAN。
+- 先在本地排查并停止同站点的宝塔、cron 或其他自动写入任务。程序不接管宝塔续签设置。逐项核对授权，默认不选；可确认一次窗口外初始接管。注意同一目录的其他虚拟主机也会受到证书切换影响。
+- 只有本地管理员能改站点清单。重选会使未完成的本地请求失效；先暂停对应 DNS 计划，核对 SAN 和指纹后重建。切勿共享分机身份、私钥、备份或复用主控已有私钥。
+
+<a id="local-cli"></a>
+
+### 本地菜单与命令行
+
+在分机终端输入 `sudo lanqin` 打开中文菜单，`0` 返回或退出。安装器不会覆盖已有的同名 DNS 主控程序。若有冲突，统一使用 `sudo lanqin-node`，也可以指定绝对路径 `/usr/local/bin/lanqin-node`。菜单没有监听端口，不接受主控下发的命令。
+
+**升级旧分机**：先按第 2 节验签并提取本次发行包内的 `install.sh`。仅有 SSH 监控时执行 `sudo bash ./install.sh --cli` 即可保留原配对；已有旧证书组件时执行 `sudo bash ./install.sh --cert-update`，同时更新 Helper 支持的本地操作。新安装 `--signed-ssh`、`--cert`、`--both` 均自动带上菜单。旧版 Hub 下载的 SSH 单行命令不含该 CLI。
+
+| 命令（以下用不会与 DNS 冲突的入口） | 用途 |
+| --- | --- |
+| `lanqin-node status`、`lanqin-node version` | 查看本机名称、组件状态或工具版本，不需要 root |
+| `sudo lanqin-node doctor` | 检查已安装模块、HTTPS 入口和发行签名，不发起证书同步 |
+| `sudo lanqin-node logs cert -n 80` | 按组件查看 systemd 日志；可选 `ssh`、`cert`、`all`，行数 1–1000 |
+| `sudo lanqin-node ssh status`、`sudo lanqin-node ssh restart` | 查询或重启 SSH 监控，不是重启 sshd |
+| `sudo lanqin-node cert status`、`sudo lanqin-node cert sync` | 定时器、Helper 套接字、最近执行结果；触发一次同步，仍受本地策略限制 |
+| `sudo lanqin-node cert list`、`sudo lanqin-node cert check` | 列出站点 ID、SAN、到期时间及指纹，或验证本地 HTTPS、证书链和指纹 |
+| `sudo lanqin-node cert authorize` | 逐项追加新授权，保留已授权站点及在途请求；不同于 `--cert-sites` 全量重选 |
+| `sudo lanqin-node cert revoke` | 选择一个站点并确认，只撤销本地授权，不吊销 CA 证书或删除文件。也可指定完整站点 ID |
+| `sudo lanqin-node fail2ban status`、`enable`、`disable` | 查看、启用或撤回本安装器管理的 SSH 防护规则 |
+| `sudo lanqin-node ssh repair`、`sudo lanqin-node cert repair` | 在本机输入新地址与单次码，分别换绑。旧身份需在原主控撤销 |
+| `sudo lanqin-node update --check --from /路径/发行目录` | 核验目录内的归档与同名 `.sig`，显示 SHA-256，不更新、不联网发现版本 |
+| `sudo lanqin-node update cert --from /路径/发行目录` | 可选 `ssh`、`cert`、`all`；默认更新已安装组件，随包更新 CLI。目录默认为当前目录 |
+| `sudo lanqin-node uninstall` | 选择 `ssh`、`cert` 或 `cli` 并确认。移除 CLI 只删除本工具的入口、二进制及缓存，不影响服务 |
+
+授权变更在本机立即生效，下一次同步反映到 DNS。若希望立即刷新，可另执行 `sudo lanqin-node cert sync`。菜单不使用 `--yes`；批处理可以在明确指定目标后使用该参数确认，不能代替站点授权、配对码或发行验签。自动化脚本可使用 `--help` 查询参数和非零退出码判断失败。原生 Hub 同机时，CLI 禁止换绑、更新或卸载其 SSH 组件。
+
+安装器在 `/usr/local/lib/lanqin-node/release/` 保存仅 root 可访问的签名包及签名，后续维护由本地 CLI 在私有临时目录重新验签。请保留独立公钥，不把签名私钥放到分机。缺失缓存时通过已验签发行包的 `--cli` 补装。
+
+## 3. Hub 联动（可选）
+
+Hub 可用 [Docker](DOCKER.md) 或原生模式，需使用包含新代码的构建并启用管理面板。升级反向代理规则：[Nginx](deploy/nginx.conf) / [Caddy](deploy/Caddyfile)。机器接口保留 Bearer，禁止缓存及注入 Cookie 或浏览器挑战。原有分机路由保留，增加：
+
+- `GET /api/v1/apps/info` 和 `GET /api/v1/apps/nodes`；
+- `POST /api/v1/apps/cert-status` 和 `POST /api/v1/apps/alerts`；
+- `GET/POST /ui-api/apps` 只给管理员同源浏览器，保留管理 Cookie、Origin 和 Host，变更要求动态码。
+
+在 Hub「关联应用」填写独立 DNS HTTPS 来源并勾选已配对分机。把一次性显示的凭据交给 DNS 管理员，在 DNS 的 `LANQIN_NOTIFY_ORIGINS` 加入 Hub 公网 HTTPS 来源，重启或重建，再从 DNS「关联应用」保存凭据。在 DNS 面板按本机核对的 Hub 节点编号显式绑定；不按 IP 或主机名猜测。两端保持独立登录。
+
+Hub 只读取授权分机的证书摘要，不收站点域名和证书内容。Telegram 启用时按 Hub 本地别名和固定模板提醒；不要在别名中放入 IP、域名或敏感值。应用队列与登录提醒分开。轮换后立即在 DNS 更新凭据；修改范围会重置摘要及待发提醒。解除联动时先在 DNS 解绑并在 Hub 吊销。Hub 在线恢复业务快照后重新确认应用授权，不使用旧快照恢复联动凭据。
+
+## 4. 运维与验收
+
+```bash
+systemctl status lanqin-cert.timer lanqin-cert-helper.socket
+systemctl list-timers lanqin-cert.timer
+journalctl -u lanqin-cert.service -u 'lanqin-cert-helper@*' --since today
+# 在本机主动检查一次，不绕过安全策略
+sudo systemctl start lanqin-cert.service
+```
+
+- DNS 先做预演，确认 TXT 已清理；预演不下发证书。暂停旧面板部署计划后再建正式计划。轮询约 15 分钟并有随机延迟，签发和部署可能跨多个周期。每站每滚动 24 小时最多三次新请求，全机正常重载间隔至少 10 分钟，失败时回滚另行重载。确认新指纹及业务入口后才逐步移除旧宝塔 API 权限。
+- 本机 Helper 的状态及恢复材料在 `/var/lib/lanqin-helper`，包含敏感私钥。使用 root 受控加密备份，部署历史保留最近两份成功切换前的快照。不要分享目录或覆盖现场。若出现检查失败、站点路径漂移或回滚失败，暂停 DNS 计划与节点定时器，核对本地文件及日志。确认无其他工具写入后，在本机运行 `sudo /usr/local/bin/lanqin-cert-helper recover` 处理未完成的事务；若仍失败，由管理员恢复原有匹配文件对，先检查 Nginx 配置再平滑重载，并验证 SNI。重新启用定时器前先解决冲突。
+- DNS 备份不含节点私钥。恢复 DNS 后使用新的证书配对码和 `--cert-repair`，重新确认每个计划及映射。停管需分别吊销主控身份、本地取消授权并按需卸载。
+- 生产前以隔离试点验收验签失败、未授权站点不可用、拒绝不匹配证书、重载失败回滚、服务中断恢复、撤销与双平台分别离线等情形。本文是部署流程，不代表已完成实际 Linux、Telegram、公开 CA 或线上站点验证。
