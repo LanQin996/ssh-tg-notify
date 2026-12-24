@@ -1,13 +1,14 @@
 name: Rust CI and release
 on:
+  workflow_dispatch:
   push:
-    branches: ['**']
     tags: ['v*']
   pull_request:
 permissions:
   contents: read
 jobs:
   build:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
