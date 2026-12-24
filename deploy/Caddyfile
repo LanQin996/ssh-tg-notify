@@ -7,7 +7,7 @@ notify.example.com {
 	}
 
 	# 机器接口不参与 Cloudflare 浏览器挑战。默认保留 Authorization。
-	@agent path /api/v1/enroll /api/v1/heartbeat /api/v1/events /health /api/v1/apps/info /api/v1/apps/nodes /api/v1/apps/cert-status /api/v1/apps/alerts /api/v1/node-files/lanqin-node-version.txt /api/v1/node-files/lanqin-node-linux-x86_64.tar.gz /api/v1/node-files/lanqin-node-linux-x86_64.tar.gz.sig
+	@agent path /api/v1/enroll /api/v1/heartbeat /api/v1/events /health /api/v1/apps/info /api/v1/apps/nodes /api/v1/apps/cert-status /api/v1/apps/alerts /api/v1/node-files/lanqin-bootstrap.sh /api/v1/node-files/lanqin-node-version.txt /api/v1/node-files/lanqin-node-linux-x86_64.tar.gz /api/v1/node-files/lanqin-node-linux-x86_64.tar.gz.sig
 	handle @agent {
 		reverse_proxy 127.0.0.1:8787 {
 			header_up Host {http.request.hostport}

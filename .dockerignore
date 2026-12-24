@@ -19,6 +19,7 @@
 !deploy/
 !deploy/package.sh
 !deploy/node-install.sh
+!deploy/lanqin-bootstrap.sh
 !deploy/nginx.conf
 !deploy/Caddyfile
 !deploy/systemd/

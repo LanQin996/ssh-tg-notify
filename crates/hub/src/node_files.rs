@@ -75,7 +75,14 @@ pub fn routes() -> Router<Db> {
         .with_state(files)
 }
 async fn download(State(files): State<Option<Files>>, Path(name): Path<String>) -> Response {
-    let Some(body) = files.and_then(|f| f.get(&name)) else {
+    let payload = if name == "lanqin-bootstrap.sh" {
+        Some(Bytes::from_static(include_bytes!(
+            "../../../deploy/lanqin-bootstrap.sh"
+        )))
+    } else {
+        files.and_then(|f| f.get(&name))
+    };
+    let Some(body) = payload else {
         return StatusCode::NOT_FOUND.into_response();
     };
     (

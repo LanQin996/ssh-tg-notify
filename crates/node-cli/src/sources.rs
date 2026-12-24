@@ -71,7 +71,7 @@ fn base(raw: &str) -> Result<String> {
     Ok(u.as_str().trim_end_matches('/').to_owned())
 }
 fn member(name: &str) -> bool {
-    !matches!(name, "github" | "auto" | "priority")
+    !matches!(name, "github" | "ghfast" | "auto" | "priority")
         && (1..=32).contains(&name.len())
         && name
             .bytes()
@@ -142,6 +142,10 @@ impl Config {
         entries.push(Source {
             name: "github".into(),
             url: OFFICIAL.into(),
+        });
+        entries.push(Source {
+            name: "ghfast".into(),
+            url: format!("https://ghfast.top/{OFFICIAL}"),
         });
         entries
     }
@@ -354,7 +358,26 @@ fn first_valid<T>(
 }
 fn fetch(cfg: &Config, source: Option<&str>) -> Result<TempDir> {
     maintenance::trust()?;
-    let rows = probe(cfg.selected(source)?, source.unwrap_or(&cfg.mode) == "auto")?;
+    let mode = source.unwrap_or(&cfg.mode);
+    let sources = cfg.selected(source)?;
+    with_fallback(sources, mode, |group| fetch_group(group, mode == "auto"))
+}
+fn with_fallback<T>(
+    sources: Vec<Source>,
+    mode: &str,
+    mut fetch: impl FnMut(Vec<Source>) -> Result<T>,
+) -> Result<T> {
+    if !matches!(mode, "auto" | "priority") {
+        return fetch(sources);
+    }
+    let (last, normal) = sources.into_iter().partition(|s| s.name == "ghfast");
+    fetch(normal).or_else(|_| {
+        eprintln!("常规源不可用，尝试 ghfast.top 公开发行包镜像…");
+        fetch(last)
+    })
+}
+fn fetch_group(sources: Vec<Source>, auto: bool) -> Result<TempDir> {
+    let rows = probe(sources, auto)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -449,6 +472,36 @@ mod tests {
         assert_eq!(cfg.all()[0].url, "https://dns.test:8443/api/v1/node-files");
         assert_eq!(cfg.selected(Some("cdn")).unwrap().len(), 1);
         assert!(cfg.selected(Some("unknown")).is_err())
+    }
+    #[test]
+    fn github_proxy_is_last_resort_only() {
+        let mut cfg = Config::default();
+        cfg.add("hub", "https://hub.test").unwrap();
+        assert!(cfg.add("ghfast", "https://example.test").is_err());
+        for (mode, fail, expected) in [
+            ("auto", false, vec!["hub,github"]),
+            ("priority", true, vec!["hub,github", "ghfast"]),
+            ("hub", true, vec!["hub"]),
+            ("github", true, vec!["github"]),
+            ("ghfast", false, vec!["ghfast"]),
+        ] {
+            let mut groups = vec![];
+            let result = with_fallback(cfg.selected(Some(mode)).unwrap(), mode, |batch| {
+                groups.push(
+                    batch
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                if fail && groups.len() == 1 {
+                    bail!("primary failed")
+                }
+                Ok(())
+            });
+            assert_eq!(groups, expected);
+            assert_eq!(result.is_err(), fail && expected.len() == 1);
+        }
     }
     #[test]
     fn ranking_and_fallback() {

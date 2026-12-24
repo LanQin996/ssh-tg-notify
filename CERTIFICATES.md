@@ -25,15 +25,24 @@ openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
 
 只分发归档和分离签名，勿将发布私钥放到 Hub、DNS、分机或构建产物。通过独立可信渠道向分机预置 `/etc/lanqin-release.pem` 公钥，核对指纹，确保为 root 拥有的常规文件，不允许其他用户修改。版本选择由本机管理员核对，签名本身不能阻止回放旧的已签名包。
 
-### 受保护的自动签名（可选）
+### 受保护的自动签名（正式发布必需）
 
-默认不签名，保留离线独立签名方式。使用 GitHub Actions 时，先保护发布标签、限制签名环境只能从授权正式标签运行，并为 `node-release` 环境设置独立审批人。在该环境设置秘密 `LANQIN_NODE_RELEASE_KEY`（专用 PEM 签名密钥，仅签名任务可见），设置变量 `LANQIN_NODE_RELEASE_PUB` 为相应 PEM 公钥，最后开启仓库变量 `LANQIN_SIGN_NODE=true`。签名任务使用独立 runner，不检出源码，不执行构建产物；签名失败会阻止后续发布。只配置一次编译，后续复用原归档。不要将私钥写入仓库、普通变量、主控或分机。
+使用 GitHub Actions 时，先保护发布标签、限制签名环境只能从授权正式标签运行，建议为 `node-release` 环境设置独立审批人。在该环境设置秘密 `LANQIN_NODE_RELEASE_KEY`（专用 PEM 签名密钥，仅签名任务可见），设置变量 `LANQIN_NODE_RELEASE_PUB` 为相应 PEM 公钥，最后开启仓库变量 `LANQIN_SIGN_NODE=true`。签名任务使用独立 runner，不检出源码，不执行构建产物；未配置、签名或核验失败时不发布。只编译一次，后续复用原归档。不要将私钥写入仓库、普通变量、主控或分机。
 
 ### 国内下载与镜像加速
 
 镜像目录保持以下三个固定文件名：`lanqin-node-version.txt`（纯版本号如 `1.8.0`）、`lanqin-node-linux-x86_64.tar.gz`、`lanqin-node-linux-x86_64.tar.gz.sig`。版本文件由新版打包脚本生成，必须匹配签名压缩包内版本。发布工作流构建的 Hub 镜像在启用签名后自带三件套。原生 Hub 或自建镜像可以把三件套放入 `/usr/local/share/lanqin-node/`（容器可只读映射），然后重启。两端代理允许 `GET /api/v1/node-files/` 下这三个文件。面板只显示文件齐备状态，并不代替分机验签。
 
-本机先通过可信渠道预置 `/etc/lanqin-release.pem` 和新版管理入口（可用下文已验签包的 `--cli`）。再在任一面板选择来源并复制安装命令。命令只包含下载地址和功能选项，不含配对码。配对时再次核对真实主控地址，输入单次码。没有公钥或签名就停止，不能用在线管道脚本替代。
+**首次安装**：在任一 HTTPS 面板选择「复制验签安装命令」，在 Linux x86_64 的交互式 Bash 终端执行。需要 systemd、curl、OpenSSL、GNU tar、coreutils 和 sudo 或 root，不要求预装 CLI 或公钥。更新反代规则，额外允许 `GET /api/v1/node-files/lanqin-bootstrap.sh`，固定 CDN 时也要同步该文件。引导摘要与版本绑定，升级主控时同步更新。旧版仅 SSH 下载命令不属于此流程。
+
+命令默认包含当前面板 10 分钟单次配对码，可能留在剪贴板或历史记录中。可关闭自动配对并在本机单独输入。安装器通过标准输入传递配对码，不向下载源发送。双平台的另一端必须单独配对；已有身份不覆盖。证书站点由管理员在本机逐项确认。
+
+首装先核对命令来源和引导摘要，后检查引导内的公钥、包签名及版本。已有不同公钥时停止，不静默换钥。若主控不可信，不要执行其提供的任何命令；请在独立可信环境核验下列指纹并使用离线安装。更换签名密钥时需同步更新两端引导和指纹。
+
+- v1.9.0 引导 SHA-256：`e9e315b591ca5e9fad34333d045889950a4bdb1cf79716634e922823c476aa3e`
+- 发行公钥 SHA-256（DER SPKI）：`725b882cb66814f0973e0a89e86dd5700f427eb7bfb60a7bc09daf5c87e55342`
+
+自动和优先级模式仅在常规源全部失败时访问 `https://ghfast.top/https://github.com/…`，不会把第三方镜像参与正常竞速。固定源模式不回退。`source test` 主动检查所有来源，包括 ghfast；单次 `update --source ghfast` 可直接指定。镜像不接收分机身份或主控凭据，不能跳过验签。
 
 ```bash
 sudo lanqin-node install cert --hub https://dns.example.com --mirror https://cdn.example.com/lanqin --source auto

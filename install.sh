@@ -539,15 +539,15 @@ if [[ -z $join && -z $source_dir ]]; then
     fi
 fi
 fetch() {
-    if [[ -n $join ]]; then
+    if [[ -n $source_dir ]]; then
+        cp -- "$source_dir/$1" "$work/$1"
+    elif [[ -n $join ]]; then
         local url="$join/api/v1/enroll?file=$1"
         if command -v curl >/dev/null; then
             curl -qfsS --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 "$url" -o "$work/$1"
         else
             wget --max-redirect=0 -T 60 -t 3 -O "$work/$1" "$url"
         fi
-    elif [[ -n $source_dir ]]; then
-        cp -- "$source_dir/$1" "$work/$1"
     else
         curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 180 "$base/$1" -o "$work/$1"
     fi

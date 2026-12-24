@@ -106,7 +106,7 @@ async function submit() {
         <p v-if="pairing.hardening !== undefined" class="-mt-1 text-xs text-muted-foreground">
           SSH 防护：{{ pairing.hardening ? '新装时尝试启用 Fail2ban' : '跳过 Fail2ban' }}
         </p>
-        <NodeSources kind="ssh" :skip-hardening="pairing.hardening === false" />
+        <NodeSources kind="ssh" :pair="pairing.code" :skip-hardening="pairing.hardening === false" />
         <Button v-if="command" variant="outline" class="h-10 w-full" aria-label="复制安装命令" @click="copy(command, 'command')">
           <template v-if="copied === 'command'"><Check/>已复制安装命令</template><template v-else><Copy/>旧版仅 SSH · 信任总控下载</template>
         </Button>
@@ -118,7 +118,7 @@ async function submit() {
         </details>
         <details class="min-w-0 border-t pt-3 text-sm" open>
           <summary class="cursor-pointer font-medium text-muted-foreground hover:text-foreground">独立验签安装 · 推荐</summary>
-          <p class="mt-3 text-xs leading-relaxed text-muted-foreground">先在本地验证独立发布签名。双平台使用 <code>--both</code>，仅 SSH 用 <code>--signed-ssh</code>{{ pairing.hardening === false ? '，附加 --no-hardening' : '' }}。DNS 配对码另行生成。</p>
+          <p class="mt-3 text-xs leading-relaxed text-muted-foreground">在线安装请使用上方验签命令。以下信息用于手动配对。DNS 配对码另行生成。</p>
           <div v-for="field in [{ key: '总控地址', value: pairing.public_url },{ key: '一次性配对码', value: pairing.code }]" :key="field.key" class="mt-3">
             <div class="mb-1.5 font-medium">{{ field.key }}</div>
             <div class="flex items-center gap-2 rounded-lg border bg-muted/60 px-3 py-1.5">

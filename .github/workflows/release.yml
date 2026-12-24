@@ -47,6 +47,8 @@ jobs:
           bash -n deploy/package.sh
           bash -n deploy/node-install.sh
           shellcheck deploy/node-install.sh
+          shellcheck deploy/lanqin-bootstrap.sh
+          node --test web/tests/bootstrap.test.mjs
           bash -n docker-hub.sh
           bash -n deploy/package-docker.sh
           shellcheck install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
@@ -72,7 +74,7 @@ jobs:
   # Fresh runner, no checkout and no execution of code from the artifact.
   sign:
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.LANQIN_SIGN_NODE == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     environment: node-release
     runs-on: ubuntu-latest
     permissions: {}
@@ -85,28 +87,34 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.LANQIN_NODE_RELEASE_KEY }}
           VERIFY_KEY: ${{ vars.LANQIN_NODE_RELEASE_PUB }}
+          SIGN_ENABLED: ${{ vars.LANQIN_SIGN_NODE }}
         run: |
           set -euo pipefail
-          [[ -n "$SIGNING_KEY" && -n "$VERIFY_KEY" ]]
+          [[ "$SIGN_ENABLED" == true && -n "$SIGNING_KEY" && -n "$VERIFY_KEY" ]] || { echo 'Node signing is mandatory'; exit 1; }
+          umask 077
           cd dist/rust
           pkg=lanqin-node-linux-x86_64.tar.gz
           [[ -f "$pkg" && ! -L "$pkg" && ! -e "$pkg.sig" ]]
           sha256sum "$pkg"
+          printf '%s\n' "$VERIFY_KEY" | openssl pkey -pubin -out lanqin-release.pem
+          pin=$(openssl pkey -pubin -in lanqin-release.pem -outform DER | sha256sum)
+          [[ "$pin" == 725b882cb66814f0973e0a89e86dd5700f427eb7bfb60a7bc09daf5c87e55342* ]]
           printf '%s\n' "$SIGNING_KEY" | openssl dgst -sha256 -sign /dev/stdin -out "$pkg.sig" "$pkg"
           unset SIGNING_KEY
-          openssl dgst -sha256 -verify <(printf '%s\n' "$VERIFY_KEY") -signature "$pkg.sig" "$pkg"
+          openssl dgst -sha256 -verify lanqin-release.pem -signature "$pkg.sig" "$pkg"
       - uses: actions/upload-artifact@v4
         with:
           name: node-signature
-          path: dist/rust/lanqin-node-linux-x86_64.tar.gz.sig
+          path: |
+            dist/rust/lanqin-node-linux-x86_64.tar.gz.sig
+            dist/rust/lanqin-release.pem
           if-no-files-found: error
 
   package:
     needs: [build, sign]
     if: >-
       always() && !cancelled() && needs.build.result == 'success' &&
-      (needs.sign.result == 'success' || (needs.sign.result == 'skipped' &&
-      (github.event_name != 'push' || vars.LANQIN_SIGN_NODE != 'true')))
+      (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && github.event_name != 'push'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -123,7 +131,10 @@ jobs:
           path: dist/rust
       - name: Include detached node signature in the release inventory
         if: needs.sign.result == 'success'
-        run: cd dist/rust && sha256sum lanqin-node-linux-x86_64.tar.gz.sig >> SHA256SUMS
+        run: |
+          cd dist/rust
+          openssl dgst -sha256 -verify lanqin-release.pem -signature lanqin-node-linux-x86_64.tar.gz.sig lanqin-node-linux-x86_64.tar.gz
+          sha256sum lanqin-node-linux-x86_64.tar.gz.sig lanqin-release.pem >> SHA256SUMS
       - name: Package and verify the Hub image with native Agent downloads
         run: |
           bash deploy/package-docker.sh
@@ -167,12 +178,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          extra=(lanqin-node-version.txt)
-          notes='统一分机包尚未签名；需独立签署后才能安装。'
-          if test -s lanqin-node-linux-x86_64.tar.gz.sig; then
-            extra+=(lanqin-node-linux-x86_64.tar.gz.sig)
-            notes='已附分机包签名。请使用通过独立渠道核对的公钥验签。'
-          fi
+          extra=(lanqin-node-version.txt lanqin-node-linux-x86_64.tar.gz.sig lanqin-release.pem lanqin-bootstrap.sh)
+          notes="已附签名、公钥和首装引导。ghfast.top 仅作为第三方兜底。引导 SHA-256: $(sha256sum lanqin-bootstrap.sh | cut -d ' ' -f1)。"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --notes "$notes 下载源、加速缓存及安装说明见 CERTIFICATES.md。" "${extra[@]}" \
             lanqin-node-linux-x86_64.tar.gz compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \

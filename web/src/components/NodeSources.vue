@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Button } from '@/components/ui/button'
+import { launcherHash, nodeCommand } from '@/lib/nodeCommand'
 
-const props = defineProps<{ kind: 'ssh' | 'cert'; skipHardening?: boolean }>()
+const props = defineProps<{ kind: 'ssh' | 'cert'; skipHardening?: boolean; pair?: string }>()
+const autoPair = ref(true)
 const cache = ref('正在检查主控缓存…')
 const both = ref(false)
 const mode = ref('auto')
@@ -15,15 +17,8 @@ const valid = (s: string) => {
   if (!/^https:\/\/[A-Za-z0-9.:_-]+(?:\/[A-Za-z0-9_~.-]+)*\/?$/.test(s) || s.length > 500 || s.split('/').some(p => p === '..' || p === '.')) return false
   try { const u = new URL(s); return !!u.hostname && u.hostname !== 'github.com' && u.port !== '0' } catch { return false }
 }
-const command = computed(() => {
-  const cdn = mirror.value.trim()
-  if (!valid(origin) || (cdn && !valid(cdn)) || (mode.value === 'cdn1' && !cdn)) return ''
-  const args = ['sudo lanqin-node install', both.value ? 'all' : props.kind, '--hub', origin]
-  if (cdn) args.push('--mirror', cdn)
-  args.push('--source', mode.value)
-  if (props.skipHardening) args.push('--no-hardening')
-  return args.join(' ')
-})
+const command = computed(() => nodeCommand(origin, props.kind, both.value, mode.value,
+  mirror.value, !!props.skipHardening, autoPair.value ? props.pair : ''))
 async function inspect() {
   cache.value = '正在检查主控缓存…'
   try {
@@ -38,14 +33,14 @@ onMounted(() => {
   try {
     const saved = JSON.parse(localStorage.getItem(key) || '{}')
     if (typeof saved.mirror === 'string' && valid(saved.mirror)) mirror.value = saved.mirror
-    if (['auto','priority','hub','github','cdn1'].includes(saved.mode)) mode.value = saved.mode
+    if (['auto','priority','hub','github','cdn1','ghfast'].includes(saved.mode)) mode.value = saved.mode
   } catch { /* Preferences are optional. */ }
   void inspect()
 })
 async function copy() {
   if (!command.value) return
   try { localStorage.setItem(key, JSON.stringify({ mode: mode.value, mirror: mirror.value })) } catch { /* Private browser */ }
-  try { await navigator.clipboard.writeText(command.value); feedback.value = '命令已复制，不包含配对码' }
+  try { await navigator.clipboard.writeText(command.value); feedback.value = props.pair && autoPair.value ? '已复制，请在配对码过期前执行，勿分享命令' : '已复制，配对码请在终端单独输入' }
   catch { output.value?.select(); feedback.value = '请手动复制已选中的命令' }
 }
 </script>
@@ -57,11 +52,14 @@ async function copy() {
       <select v-model="mode" class="rounded-md border bg-background p-2">
         <option value="auto">自动测速 · 优先新版</option><option value="priority">同版本优先主控，其次镜像、GitHub</option>
         <option value="hub">仅本主控缓存</option><option value="cdn1">仅自定义镜像</option><option value="github">仅 GitHub 官方</option>
+        <option value="ghfast">仅 ghfast.top（第三方）</option>
       </select>
     </label>
     <label class="grid gap-1">自建 CDN 或镜像目录（可选）<input v-model.trim="mirror" type="url" maxlength="500" class="w-full rounded-md border bg-background p-2" placeholder="https://cdn.example.com/lanqin"></label>
     <label><input v-model="both" type="checkbox"> 同时安装 SSH 监控与证书组件</label>
-    <p class="text-xs leading-relaxed text-muted-foreground">需在本机预置可信新版 lanqin-node 和独立发行公钥。复制时将来源偏好保存在此浏览器。实际测速、验签和授权都在分机执行，配对码在终端单独输入。</p>
+    <label v-if="pair"><input v-model="autoPair" type="checkbox"> 自动配对当前面板（命令含一次性码，可能留在终端历史）</label>
+    <p class="text-xs leading-relaxed text-muted-foreground">无需预装 CLI。分机先校验引导文件和发行签名，再安装。{{ both ? '另一平台需独立配对。' : '' }}{{ ['auto','priority'].includes(mode) ? '常规源均失败时使用 ghfast.top 兜底。' : '' }}镜像不接收配对码。仅在本机确认站点授权。</p>
+    <details class="text-xs text-muted-foreground"><summary>首次安装信任核对</summary><p class="break-all">请与独立渠道发布的引导 SHA-256 对照：{{launcherHash}}。如不信任当前面板，请使用独立验签的离线包。</p></details>
     <template v-if="command"><textarea ref="output" class="w-full resize-none rounded-md border bg-muted p-2 font-mono text-xs" :value="command" aria-label="在线安装命令" readonly rows="4" @focus="output?.select()"/><Button type="button" @click="copy">复制验签安装命令</Button></template>
     <p v-else class="text-xs text-destructive">请使用 HTTPS 域名访问面板，镜像目录不能含凭据、查询参数或特殊字符。</p>
     <span v-if="feedback" role="status">{{feedback}}</span>

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Executed only from the independently signed, locally unpacked bundle.
+set +x
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"
@@ -8,6 +9,20 @@ exec 8>/run/lanqin-cert-installer.lock
 flock -n 8 || exit 1
 mode=$1
 shift
+pair='' origin='' kind='' strategy='' mirror=''
+if [[ $mode == --bootstrap ]]; then
+    [[ $# == 6 ]] || exit 2
+    origin=$1 kind=$2 strategy=$4 mirror=$5
+    case "$kind:$3" in
+        ssh:ssh) mode=--signed-ssh ;;
+        cert:cert) mode=--cert ;;
+        ssh:all|cert:all) mode=--both ;;
+        *) exit 2 ;;
+    esac
+    IFS= read -r pair
+    exec </dev/tty
+    if [[ $6 == skip ]]; then set -- --no-hardening; else set --; fi
+fi
 
 # Called only from the verified snapshot in install.sh or the local CLI. Never
 # shadow a DNS installation or replace a foreign binary or symlink.
@@ -49,6 +64,12 @@ case $mode in
     --cli) install_cli; exit 0 ;;
     --cert|--both|--cert-update|--signed-ssh|--signed-ssh-update) install_cli ;;
 esac
+if [[ -n $origin ]]; then
+    cli=/usr/local/bin/lanqin-node
+    "$cli" source add hub "$origin"
+    if [[ -n $mirror ]]; then "$cli" source add cdn1 "$mirror"; fi
+    "$cli" source set "$strategy"
+fi
 if [[ $mode == --signed-ssh-update ]]; then
     [[ -s /etc/ssh-tg/agent.json && ! -s /etc/ssh-tg/hub.json ]]
     SSH_TG_RELEASE_DIR=$PWD bash ./install.sh --update
@@ -56,7 +77,13 @@ if [[ $mode == --signed-ssh-update ]]; then
 fi
 if [[ $mode == --both || $mode == --signed-ssh ]]; then
     if [[ ! -s /etc/ssh-tg/agent.json ]]; then
-        SSH_TG_RELEASE_DIR=$PWD bash ./install.sh --agent "$@"
+        if [[ $kind == ssh && -n $pair ]]; then
+            # Pair with this Hub, but only install the SSH files in the signed bundle.
+            printf '%s\n' "$pair" | SSH_TG_RELEASE_DIR=$PWD bash ./install.sh --join="$origin" "$@"
+            unset pair
+        else
+            SSH_TG_RELEASE_DIR=$PWD bash ./install.sh --agent "$@"
+        fi
     else
         printf '%s\n' '已有 SSH 分机，保留原凭据、队列与防护设置。'
     fi
@@ -115,11 +142,18 @@ install -o root -g root -m 0644 "${units[@]}" /etc/systemd/system/
 systemctl daemon-reload
 if [[ ! -s $conf/sites.json ]]; then "$helper" configure; fi
 if [[ ! -s $state/agent.json ]]; then
-    read -rp 'LanQin-DNS HTTPS 地址: ' url
-    read -rsp '证书节点一次性配对码: ' code
-    printf '\n'
+    if [[ $kind == cert && -n ${pair:-} ]]; then
+        url=$origin code=$pair
+        unset pair
+    else
+        read -rp 'LanQin-DNS HTTPS 地址: ' url
+        read -rsp '证书节点一次性配对码: ' code
+        printf '\n'
+    fi
     printf '%s\n' "$code" | runuser -u "$account" -- "$agent" enroll "$url"
     unset code
+else
+    printf '已有证书身份，保留原配对。换绑请使用 sudo lanqin-node cert repair。\n'
 fi
 systemctl enable "${active[@]}"
 systemctl start lanqin-cert-helper.socket lanqin-cert.timer
