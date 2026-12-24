@@ -31,6 +31,7 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::{Mutex, Semaphore};
+mod manage;
 
 const CHALLENGE: i64 = 300;
 const WINDOW: i64 = 60;
@@ -54,6 +55,7 @@ pub struct Gate {
     pub db: Db,
     pub scope: String,
     pub admin: i64,
+    pub feedback: tokio::sync::Notify,
     origin: String,
     hostname: String,
     login_enabled: bool,
@@ -104,6 +106,7 @@ impl Gate {
             db,
             scope: cfg.scope(),
             admin: cfg.admin_id,
+            feedback: tokio::sync::Notify::new(),
             origin,
             hostname,
             login_enabled,
@@ -119,7 +122,7 @@ impl Gate {
 
     /// The signature covers every decoded field except hash, including signature
     /// when present. No untrusted initDataUnsafe, usernames or chat IDs are used.
-    fn visitor_id(&self, raw: &str, at: i64) -> Option<i64> {
+    fn launch(&self, raw: &str, at: i64) -> Option<(i64, Option<String>)> {
         if raw.is_empty() || raw.len() > 8192 {
             return None;
         }
@@ -160,7 +163,17 @@ impl Gate {
             is_bot: bool,
         }
         let user: User = serde_json::from_str(fields.get("user")?).ok()?;
-        (!user.is_bot && user.id > 0 && user.id != self.admin).then_some(user.id)
+        (!user.is_bot && user.id > 0).then(|| {
+            (
+                user.id,
+                fields.remove("start_param").map(|p| p.into_owned()),
+            )
+        })
+    }
+
+    fn visitor_id(&self, raw: &str, at: i64) -> Option<i64> {
+        let (uid, _) = self.launch(raw, at)?;
+        (uid != self.admin).then_some(uid)
     }
 
     #[cfg(test)]
@@ -463,8 +476,18 @@ async fn web_origin(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> 
 fn is_verification(query: Option<&str>) -> bool {
     query.is_some_and(|q| url::form_urlencoded::parse(q.as_bytes()).any(|(key, _)| key == "verify"))
 }
+fn is_management(query: Option<&str>) -> bool {
+    query.is_some_and(|q| url::form_urlencoded::parse(q.as_bytes()).any(|(key, _)| key == "manage"))
+}
 
 async fn page(State(gate): State<Arc<Gate>>, RawQuery(query): RawQuery) -> Response {
+    if is_management(query.as_deref()) {
+        return if gate.db.telegram_enabled && gate.keys.is_some() {
+            panel::index(true)
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
+    }
     let visitor = is_verification(query.as_deref());
     if (visitor && gate.keys.is_some()) || (!visitor && gate.login_enabled) {
         panel::index(visitor)
@@ -495,11 +518,25 @@ fn unavailable() -> Response {
         .into_response()
 }
 
+fn success(expires: i64, hours: i64, allow_media: bool) -> Response {
+    Json(json!({"verified":true,"expires":expires,"verify_hours":hours,"allow_media":allow_media}))
+        .into_response()
+}
+
 async fn verify(
     State(gate): State<Arc<Gate>>,
     RawQuery(query): RawQuery,
-    body: Result<Json<Proof>, JsonRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
+    if is_management(query.as_deref()) {
+        if !gate.db.telegram_enabled || gate.keys.is_none() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Ok(Json(value)) = body else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return manage::handle(&gate, value).await;
+    }
     let Some(keys) = gate
         .keys
         .as_ref()
@@ -507,7 +544,10 @@ async fn verify(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(Json(input)) = body else {
+    let Some(input) = body
+        .ok()
+        .and_then(|Json(value)| serde_json::from_value::<Proof>(value).ok())
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Some(uid) = gate.visitor_id(&input.init_data, now()) else {
@@ -518,22 +558,32 @@ async fn verify(
             .into_response();
     };
     let scope = gate.scope.clone();
-    let ticket =
+    let reading = input.turnstile.is_none();
+    let state =
         gate.db
             .run(move |db| {
-                if !settings::load(db)?.chat_enabled || settings::restricted(db, &scope, uid)? {
+                let prefs=settings::load(db)?;
+                if !prefs.chat_enabled || settings::restricted(db, &scope, uid)? {
                     return Ok(None);
                 }
                 Ok(db.query_row(
-                    "SELECT challenge FROM visitor_access WHERE scope=? AND visitor=? AND expires>?
-                     AND verified=0 AND challenge IS NOT NULL AND messages<5",
-                    params![scope,uid,now()], |r|r.get::<_,String>(0),
+                    "SELECT challenge,verified,expires FROM visitor_access WHERE scope=? AND visitor=? AND expires>?
+                     AND ((verified=0 AND challenge IS NOT NULL AND messages<5) OR (verified>0 AND ?))",
+                    params![scope,uid,now(),reading],
+                    |r| Ok((
+                        r.get::<_,Option<String>>(0)?, r.get::<_,i64>(1)?,
+                        r.get::<_,i64>(2)?, prefs.allow_media,
+                    )),
                 ).optional()?)
             })
             .await;
-    let ticket = match ticket {
-        Ok(Some(t)) => t,
-        Ok(None) => return expired(),
+    // Reopening a solved prompt is read-only. Never accept a second proof or extend its lifetime.
+    let ticket = match state {
+        Ok(Some((Some(t), 0, _, _))) => t,
+        Ok(Some((_, verified, expires, media))) if reading && verified > 0 => {
+            return success(expires, (expires - verified) / 3600, media);
+        }
+        Ok(_) => return expired(),
         Err(_) => return unavailable(),
     };
     let Some(token) = input.turnstile else {
@@ -590,16 +640,20 @@ async fn verify(
             let prefs=settings::load(db)?;
             // Recheck after the network roundtrip: moderation may have changed.
             if !prefs.chat_enabled || settings::restricted(db,&scope,uid)? {return Ok(None);}
+            let expires = at + prefs.verify_hours * 3600;
             let changed=db.execute(
                 "UPDATE visitor_access SET verified=?1,expires=?2,window=?1,messages=0,challenge=NULL,last_update=NULL
                  WHERE scope=?3 AND visitor=?4 AND challenge=?5 AND verified=0 AND expires>?1",
-                params![at,at+prefs.verify_hours*3600,scope,uid,ticket],
+                params![at,expires,scope,uid,ticket],
             )?;
-            Ok((changed==1).then_some(prefs.verify_hours))
+            Ok((changed==1).then_some((expires,prefs.verify_hours,prefs.allow_media)))
         })
         .await;
     match updated {
-        Ok(Some(hours)) => Json(json!({"verified":true,"verify_hours":hours})).into_response(),
+        Ok(Some((expires, hours, media))) => {
+            gate.feedback.notify_one();
+            success(expires, hours, media)
+        }
         Ok(None) => expired(),
         Err(_) => unavailable(),
     }

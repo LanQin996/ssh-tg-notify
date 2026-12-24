@@ -4,35 +4,19 @@ import { Check, LoaderCircle, MessageCircle, RotateCcw, ShieldAlert, ShieldCheck
 import { Button } from '@/components/ui/button'
 import TurnstileWidget from './TurnstileWidget.vue'
 
-// Telegram provides signed Mini App initData in the launch fragment. Strip it
-// before loading third-party scripts; never persist it or pass it to Turnstile.
-interface TelegramWebApp { initData: string; ready(): void; close(): void }
-declare global { interface Window { Telegram?: { WebApp?: TelegramWebApp } } }
-let initData = window.Telegram?.WebApp?.initData || new URLSearchParams(location.hash.slice(1)).get('tgWebAppData') || ''
-if (location.hash) history.replaceState(null, '', location.pathname + location.search)
+import { takeInitData, telegramEvent } from '@/lib/telegram'
+let initData = takeInitData()
 document.title = '私聊验证 · Telegram'
 const challenge = ref<{site_key:string; cdata:string}>()
 const busy = ref(false)
 const passed = ref(false)
-const validHours = ref(24)
+const validUntil = ref('')
+const allowMedia = ref(false)
 const error = ref('')
 const retry = ref(false)
 const manualClose = ref(false)
 function bridge(event: 'web_app_ready' | 'web_app_close') {
-  if (window.Telegram?.WebApp) {
-    if (event === 'web_app_ready') window.Telegram.WebApp.ready()
-    else window.Telegram.WebApp.close()
-    return
-  }
-  const host = window as Window & {
-    TelegramWebviewProxy?: { postEvent: (name: string, data: string) => void }
-    external: External & { notify?: (message: string) => void }
-  }
-  const message = JSON.stringify({ eventType: event, eventData: {} })
-  if (host.TelegramWebviewProxy?.postEvent) host.TelegramWebviewProxy.postEvent(event, '{}')
-  else if (host.external?.notify) host.external.notify(message)
-  else if (window.parent !== window) window.parent.postMessage(message, 'https://web.telegram.org')
-  else if (event === 'web_app_close') manualClose.value = true
+  if (!telegramEvent(event) && event === 'web_app_close') manualClose.value=true
 }
 async function request(turnstile?: string) {
   if (busy.value || passed.value) return
@@ -59,8 +43,11 @@ async function request(turnstile?: string) {
       challenge.value = undefined
     } else if (!turnstile && data?.site_key && data?.cdata) {
       challenge.value = data
-    } else if (turnstile && data?.verified === true) {
-      validHours.value = data.verify_hours ?? 24
+    } else if (data?.verified === true) {
+      validUntil.value = new Date(data.expires * 1000).toLocaleString('zh-CN', {
+        timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+      })
+      allowMedia.value = data.allow_media === true
       passed.value = true
       initData = ''
       challenge.value = undefined
@@ -80,13 +67,20 @@ onMounted(() => { bridge('web_app_ready'); void request() })
       <div class="mx-auto mb-5 grid size-14 place-items-center rounded-2xl bg-[var(--active)] text-primary">
         <Check v-if="passed" class="size-7"/><ShieldAlert v-else-if="error" class="size-7"/><ShieldCheck v-else class="size-7"/>
       </div>
-      <h1 class="text-[22px] font-semibold">{{ passed ? '验证成功' : '私聊人机验证' }}</h1>
-      <p v-if="passed" class="mt-3 text-sm leading-6 text-muted-foreground">请返回 Telegram，重新发送你的消息。<br>接下来 {{ validHours }} 小时内无需重复验证。</p>
+      <h1 class="text-[22px] font-semibold">{{ passed ? '验证已通过' : '私聊人机验证' }}</h1>
+      <div v-if="passed" class="mt-3 text-sm leading-6 text-muted-foreground">
+        <p>有效至 {{ validUntil }}（北京时间）</p>
+        <div class="mt-5 rounded-xl bg-muted p-4 text-left">
+          <strong class="text-foreground">下一步：返回聊天，发送你的问题</strong>
+          <p class="mt-2">验证前的消息没有转发，请重新发送。{{allowMedia?'可以发送文字、图片、语音或文件。':'当前仅支持文字。'}}</p>
+          <p class="mt-2">首次转发成功后，机器人会提示「消息已转交管理员」。管理员的回复也会出现在同一对话里。</p>
+        </div>
+      </div>
       <p v-else-if="error" class="mt-3 text-sm leading-6 text-muted-foreground" role="alert">{{ error }}</p>
-      <p v-else class="mt-3 text-sm leading-6 text-muted-foreground">完成验证后即可联系管理员。<br>无需输入密码或 Telegram 验证码。</p>
+      <p v-else class="mt-3 text-sm leading-6 text-muted-foreground">请完成下方验证，看到「验证已通过」后返回聊天发送消息。<br>无需输入密码或 Telegram 登录码。</p>
       <div class="mt-6">
         <Button v-if="retry" class="h-10 w-full" @click="request()"><RotateCcw/>重试</Button>
-        <Button v-else-if="passed || error" class="h-10 w-full" @click="bridge('web_app_close')"><MessageCircle/>返回聊天</Button>
+        <Button v-else-if="passed || error" class="h-10 w-full" @click="bridge('web_app_close')"><MessageCircle/>{{passed?'返回聊天，发送消息':'返回聊天'}}</Button>
         <TurnstileWidget v-else-if="challenge" v-show="!busy" :site-key="challenge.site_key" :cdata="challenge.cdata" action="tg_chat" @proof="value => value && request(value)"/>
         <p v-if="busy" class="flex h-[65px] items-center justify-center gap-2 text-sm text-muted-foreground" role="status"><LoaderCircle class="size-4 animate-spin"/>正在验证…</p>
       </div>

@@ -91,13 +91,19 @@ pub fn enroll(db: &Connection, code: &str, host: &Host) -> Result<Option<Grant>>
     }))
 }
 
-pub fn heartbeat(db: &Connection, digest: &str, host: &Host) -> Result<bool> {
-    crate::presence::heartbeat(db, digest, host)
+pub fn heartbeat(db: &Connection, digest: &str, host: &Host, notify: bool) -> Result<bool> {
+    crate::presence::heartbeat_at(db, digest, host, now(), notify)
 }
 
 /// A login row is also the persistent Telegram outbox entry. Both are acknowledged
 /// only after commit; retries from the same node cannot make a second entry.
-pub fn ingest(db: &mut Connection, digest: &str, event: &Event) -> Result<Option<bool>> {
+/// sent is NULL for pending, zero for record-only, or the delivery timestamp.
+pub fn ingest(
+    db: &mut Connection,
+    digest: &str,
+    event: &Event,
+    notify: bool,
+) -> Result<Option<bool>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id: Option<i64> = tx
         .query_row(
@@ -107,9 +113,18 @@ pub fn ingest(db: &mut Connection, digest: &str, event: &Event) -> Result<Option
         )
         .optional()?;
     let Some(id) = id else { return Ok(None) };
+    let enabled = crate::settings::load(&tx).unwrap_or_default().login_alerts
+        && tx.query_row(
+            "SELECT COALESCE((SELECT login FROM node_policy WHERE node=?),1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if event.occurred_at < now() - crate::control::days(&tx)? * ssh_tg_common::DAY {
+        return Ok(Some(false));
+    }
     let inserted = tx.execute(
-        "INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method)
-        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(node,event_id) DO NOTHING",
+        "INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent)
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(node,event_id) DO NOTHING",
         params![
             id,
             event.id,
@@ -118,9 +133,15 @@ pub fn ingest(db: &mut Connection, digest: &str, event: &Event) -> Result<Option
             event.user,
             event.ip.to_string(),
             event.port,
-            event.method
+            event.method,
+            (!(notify && enabled)).then_some(0)
         ],
     )?;
+    if enabled && inserted == 1 {
+        tx.execute("INSERT INTO channel_queue(channel,node,kind,at,body)
+            SELECT channel,id,'登录',?,name||' · SSH 登录：'||?||' · '||?||' · '||? FROM nodes CROSS JOIN active_channels WHERE id=?",
+            params![event.occurred_at,event.user,event.ip.to_string(),event.method,id])?;
+    }
     tx.commit()?;
     Ok(Some(inserted == 1))
 }

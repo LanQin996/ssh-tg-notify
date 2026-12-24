@@ -36,10 +36,19 @@ pub fn open(path: &Path) -> Result<Connection> {
             expires INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0,
             window INTEGER NOT NULL, messages INTEGER NOT NULL, last_update INTEGER,
             PRIMARY KEY(scope,visitor)
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS visitor_prompts (
+            scope TEXT NOT NULL, visitor INTEGER NOT NULL, mid INTEGER NOT NULL,
+            due INTEGER DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+            acknowledged INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(scope,visitor,mid),
+            FOREIGN KEY(scope,visitor) REFERENCES visitor_access(scope,visitor) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS prompt_updates ON visitor_prompts(scope,due) WHERE due IS NOT NULL;",
     )?;
     crate::settings::init(&db)?;
     crate::presence::init(&db)?;
+    crate::control::init(&db)?;
     Ok(db)
 }
 
@@ -48,13 +57,29 @@ pub fn open(path: &Path) -> Result<Connection> {
 pub struct Db {
     inner: Arc<Mutex<Connection>>,
     pub ready: Arc<Notify>,
+    pub telegram_enabled: bool,
+    pub profile: Option<Arc<crate::config::Config>>,
+    pub reload: Arc<Notify>,
+    pub control_lock: Arc<Mutex<()>>,
+    pub sessions: crate::panel::Sessions,
+    pub extra: bool,
 }
 
 impl Db {
+    #[cfg(test)]
     pub fn new(db: Connection) -> Self {
+        Self::for_hub(db, true)
+    }
+    pub fn for_hub(db: Connection, telegram_enabled: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(db)),
             ready: Arc::new(Notify::new()),
+            telegram_enabled,
+            profile: None,
+            reload: Arc::default(),
+            control_lock: Arc::default(),
+            sessions: Default::default(),
+            extra: false,
         }
     }
     pub async fn run<T, F>(&self, op: F) -> Result<T>
@@ -71,7 +96,18 @@ impl Db {
 
 pub fn cleanup(db: &Connection) -> Result<()> {
     let cutoff = now() - RETENTION;
-    db.execute("DELETE FROM logins WHERE occurred < ?", [cutoff])?;
+    let logs_cutoff = now() - crate::control::days(db)? * DAY;
+    db.execute("DELETE FROM logins WHERE occurred < ?", [logs_cutoff])?;
+    db.execute(
+        "UPDATE logins SET sent=0 WHERE sent IS NULL AND occurred<?",
+        [cutoff],
+    )?;
+    db.execute("DELETE FROM delivery_history WHERE at < ?", [logs_cutoff])?;
+    db.execute("DELETE FROM audit WHERE at < ?", [cutoff])?;
+    db.execute(
+        "DELETE FROM channel_queue WHERE at < ?",
+        [logs_cutoff.max(cutoff)],
+    )?;
     db.execute("DELETE FROM routes WHERE created < ?", [cutoff])?;
     db.execute("DELETE FROM visitor_access WHERE expires <= ?", [now()])?;
     crate::settings::cleanup(db)?;
@@ -167,6 +203,17 @@ pub fn commit_update(
     route: Option<(i64, i64)>,
 ) -> Result<()> {
     let tx = db.transaction()?;
+    record_update(&tx, scope, next_id, route)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn record_update(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    next_id: i64,
+    route: Option<(i64, i64)>,
+) -> Result<()> {
     if let Some((mid, visitor)) = route {
         tx.execute(
             "INSERT OR REPLACE INTO routes VALUES(?,?,?,?)",
@@ -177,7 +224,6 @@ pub fn commit_update(
         "INSERT OR REPLACE INTO progress VALUES(?,?,?)",
         params![scope, next_id, now()],
     )?;
-    tx.commit()?;
     Ok(())
 }
 

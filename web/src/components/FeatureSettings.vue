@@ -15,6 +15,16 @@ const chatOptions = [
   { key: 'allow_media', title: '允许媒体消息', hint: '允许访客发送图片、语音、视频和文件。' },
   { key: 'protect_content', title: '内容保护', hint: '限制在 Telegram 中转发和保存私聊内容。' },
 ] as const
+const notifications = [
+  {key:'login_alerts',title:'SSH 登录通知',hint:'关闭后仍保存登录记录。'},
+  {key:'offline_alerts',title:'分机离线',hint:'超过 3 分钟没有收到心跳时通知。'},
+  {key:'recovery_alerts',title:'恢复在线',hint:'离线分机再次上报心跳时通知。'},
+] as const
+const available = ref<string[]>([])
+const botUsername=ref('')
+const manageUrl=location.origin+'/?manage'
+const fields=[{key:'nickname',title:'昵称'},{key:'username',title:'@用户名'},{key:'tgid',title:'数字 ID'},{key:'reply_hint',title:'回复提示'}] as const
+const clone=(s:Settings):Settings=>({...s,channels:[...s.channels],display:{...s.display}})
 const periods = [ { value: 1, label: '1 小时' }, { value: 24, label: '24 小时' }, { value: 168, label: '7 天' } ] as const
 const draft = ref<Settings>()
 const saved = ref<Settings>()
@@ -27,6 +37,10 @@ const length = computed(() => Array.from(draft.value?.welcome ?? '').length)
 const validation = computed(() => {
   const s = draft.value
   if (!s) return ''
+  const d=s.display
+  if(!d.nickname&&!d.username&&!d.tgid)return '请至少显示一项访客身份信息。'
+  if(d.mini_app && !/^[a-zA-Z0-9_]{3,30}$/.test(d.short_name))return '请输入 BotFather 中注册的短名称（3–30 个字母、数字或下划线），不要填写网址。'
+  if(!Number.isInteger(d.minutes)||d.minutes<1||d.minutes>60)return '连续消息间隔应为 1 至 60 分钟。'
   if (length.value > 500) return '欢迎语最多 500 个字符。'
   if (!Number.isInteger(s.max_per_minute) || s.max_per_minute < 1 || s.max_per_minute > 60) return '每分钟消息上限应为 1 至 60 的整数。'
   if (!Number.isInteger(s.dedup_seconds) || s.dedup_seconds < 0 || s.dedup_seconds > 300) return '重复消息过滤时间应为 0 至 300 的整数。'
@@ -36,7 +50,7 @@ const canSave = computed(() => dirty.value && !validation.value && !saving.value
 defineExpose({ canSave, saving })
 
 function restore() {
-  if (saved.value) draft.value = { ...saved.value }
+  if (saved.value) draft.value = clone(saved.value)
   success.value = false
   error.value = ''
 }
@@ -44,7 +58,10 @@ async function load() {
   if (dirty.value || saving.value || loading.value) return
   loading.value = true
   try {
-    const data = await api<Settings>('settings')
+    const [data, info] = await Promise.all([api<Settings>('settings'),api<{channels:string[];username:string|null}>('bot')])
+    botUsername.value=info.username||''
+    available.value = info.channels
+    if (!data.status_alerts) data.offline_alerts = data.recovery_alerts = false
     // Reopening the page can start a fetch while the previous values are editable.
     if (dirty.value) return
     saved.value = data
@@ -54,7 +71,9 @@ async function load() {
 }
 async function save() {
   if (!draft.value || !canSave.value) return
-  const submission = { ...draft.value }
+  const submission = clone(draft.value)
+  if (!submission.display.mini_app && !/^[a-zA-Z0-9_]{3,30}$/.test(submission.display.short_name)) submission.display.short_name=draft.value.display.short_name=''
+  submission.status_alerts = draft.value.status_alerts = submission.offline_alerts || submission.recovery_alerts
   saving.value = true
   success.value = false
   error.value = ''
@@ -62,7 +81,7 @@ async function save() {
     const data = await api<Settings>('settings', submission)
     saved.value = data
     if (JSON.stringify(draft.value) === JSON.stringify(submission)) {
-      draft.value = { ...data }
+      draft.value = clone(data)
       success.value = true
     }
   } catch (e) { error.value = errorText(e) }
@@ -90,6 +109,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
     <p v-else-if="success" class="flex items-center gap-2 text-sm text-primary" role="status"><Check class="size-4"/>设置已保存</p>
     <Skeleton v-if="!draft && loading" class="h-64"/>
     <div v-if="draft" class="settings-grid">
+      <div class="grid min-w-0 content-start gap-4">
       <Card class="surface settings-card">
         <div class="section-title"><h2><MessagesSquare/>私聊接待</h2></div>
         <div v-for="option in chatOptions" :key="option.key" class="setting-row">
@@ -107,6 +127,40 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
             class="w-full resize-y rounded-lg border border-input bg-transparent px-3 py-2 text-sm leading-relaxed shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/40" />
         </div>
       </Card>
+      <Card class="surface settings-card">
+        <div class="section-title"><h2><MessagesSquare/>访客消息显示</h2></div>
+        <div class="setting-row">
+          <div><Label for="use-mini">点击 TGID 打开 Mini App</Label><p>关闭时只在每位访客最新一条消息下显示「管理访客」。</p></div>
+          <SwitchRoot id="use-mini" v-model="draft.display.mini_app" class="switch" aria-label="使用 Mini App 管理访客" :disabled="saving"><SwitchThumb class="thumb"/></SwitchRoot>
+        </div>
+        <div v-if="draft.display.mini_app" class="welcome-field grid gap-3">
+          <div class="grid gap-2 rounded-lg bg-muted p-3 text-xs leading-5">
+            <span>在 @BotFather 发送 /newapp，选择 {{botUsername?'@'+botUsername:'当前机器人'}}，把下方地址填入 Web App URL：</span>
+            <code class="select-all break-all text-primary">{{manageUrl}}</code>
+            <span>将注册的 Short Name 填在下方。机器人用户名未就绪时使用折叠按钮；若链接打不开，回复访客消息发送 /manage。</span>
+          </div>
+          <Label for="app-short">Mini App 短名称</Label>
+          <Input id="app-short" v-model.trim="draft.display.short_name" maxlength="30" placeholder="例如 visitors" :disabled="saving"/>
+        </div>
+        <div class="setting-row"><div><Label for="smart-display">智能精简</Label><p>同一访客连续发言时显示简短身份，切换访客后恢复完整信息。</p></div>
+          <SwitchRoot id="smart-display" v-model="draft.display.smart" class="switch" aria-label="智能精简" :disabled="saving"><SwitchThumb class="thumb"/></SwitchRoot>
+        </div>
+        <div v-if="draft.display.smart" class="setting-row"><Label for="interval">连续消息间隔</Label><div class="numeric"><Input id="interval" v-model.number="draft.display.minutes" type="number" min="1" max="60" required :disabled="saving"/><span class="whitespace-nowrap">分钟</span></div></div>
+        <div class="welcome-field grid gap-3">
+          <div class="flex flex-wrap gap-4"><label v-for="item in fields" :key="item.key" class="flex items-center gap-2 text-sm"><input v-model="draft.display[item.key]" type="checkbox" :disabled="saving"/>{{item.title}}</label></div>
+          <div class="rounded-lg bg-muted p-3 text-xs leading-6">
+            <div class="mb-1 text-muted-foreground">消息预览 · 仅影响新消息</div>
+            <div class="rounded-lg border bg-card px-3 py-2">
+              <div class="flex flex-wrap gap-x-2 text-primary"><span v-if="draft.display.nickname">小蓝</span><span v-if="draft.display.username">@blue_example</span><span v-if="draft.display.tgid" :class="draft.display.mini_app?'underline':'text-foreground'">123456789</span><span v-else-if="draft.display.mini_app" class="underline">管理</span></div>
+              <div v-if="draft.display.reply_hint" class="text-muted-foreground">长按或右键此消息，选择「回复」即可转达。</div>
+              <div>你好，请问现在方便吗？</div>
+            </div>
+            <div v-if="draft.display.smart" class="mt-1 rounded-lg border bg-card px-3 py-2"><span class="text-primary">{{draft.display.nickname?'小蓝':draft.display.username?'@blue_example':'123456789'}}{{draft.display.mini_app && (draft.display.nickname||draft.display.username)?' · 管理':''}}</span><br/>我想咨询一个问题。</div>
+            <div v-if="!draft.display.mini_app" class="mt-1 rounded-md bg-[var(--active)] p-1 text-center text-primary">管理访客</div>
+          </div>
+        </div>
+      </Card>
+      </div>
       <div class="grid min-w-0 content-start gap-4">
         <Card class="surface settings-card">
           <div class="section-title"><h2><ShieldCheck/>验证与消息过滤</h2></div>
@@ -128,10 +182,13 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
         </Card>
         <Card class="surface settings-card">
           <div class="section-title"><h2><BellRing/>分机通知</h2></div>
-          <div class="setting-row">
-            <div><Label for="status_alerts">分机上下线提醒</Label><p>分机离线或恢复在线时，发送 Telegram 通知。</p></div>
-            <SwitchRoot id="status_alerts" v-model="draft.status_alerts" class="switch" aria-label="分机上下线提醒" :disabled="saving"><SwitchThumb class="thumb"/></SwitchRoot>
+          <div v-for="option in notifications" :key="option.key" class="setting-row">
+            <div><Label :for="option.key">{{option.title}}</Label><p>{{option.hint}}</p></div>
+            <SwitchRoot :id="option.key" v-model="draft[option.key]" class="switch" :aria-label="option.title" :disabled="saving"><SwitchThumb class="thumb"/></SwitchRoot>
           </div>
+          <div class="setting-row"><div><Label>扩展渠道</Label><p>按分机规则同步投递，关闭规则将取消对应的待发消息。{{available.length?'':'请先在主控配置 channels.json。'}}</p>
+            <div class="mt-3 flex flex-wrap gap-4"><label v-for="channel in ['Webhook','Bark','Email']" :key="channel" class="flex items-center gap-2 text-sm" :class="{'opacity-50':!available.includes(channel)}"><input v-model="draft.channels" type="checkbox" :value="channel" :disabled="saving||!available.includes(channel)"/>{{channel}}</label></div>
+          </div></div>
         </Card>
       </div>
     </div>

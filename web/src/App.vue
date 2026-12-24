@@ -4,10 +4,13 @@ import { LoaderCircle, ShieldAlert } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import SignIn from '@/components/SignIn.vue'
 import Dashboard from '@/components/Dashboard.vue'
+import FirstRun from '@/components/FirstRun.vue'
 import VisitorCheck from '@/components/VisitorCheck.vue'
+import VisitorManage from '@/components/VisitorManage.vue'
 import { api, errorText, type Session } from '@/lib/api'
 
 const visitor = new URLSearchParams(location.search).has('verify')
+const manage = new URLSearchParams(location.search).has('manage')
 const session = ref<Session>()
 const issue = ref('')
 const notice = ref('')
@@ -36,15 +39,17 @@ function signedIn() {
   notice.value = ''
   setSession({site_key:session.value!.site_key,authenticated:true})
 }
-onMounted(() => { if (!visitor) { window.addEventListener('session-ended',expired); void init() } })
+onMounted(() => { if (!visitor && !manage) { window.addEventListener('session-ended',expired); void init() } })
 onBeforeUnmount(() => window.removeEventListener('session-ended',expired))
 </script>
 <template>
-  <VisitorCheck v-if="visitor" />
+  <VisitorManage v-if="manage" />
+  <VisitorCheck v-else-if="visitor" />
   <main v-else-if="issue || !session" class="grid min-h-dvh place-items-center">
     <div v-if="issue" class="flex max-w-md flex-col items-center gap-5 p-6 text-center"><ShieldAlert/>{{ issue }}<Button @click="session?.authenticated?signOut():init()">重试</Button></div>
     <LoaderCircle v-else class="animate-spin text-primary" aria-label="正在连接总控"/>
   </main>
+  <FirstRun v-else-if="session.setup" @done="init"/>
   <SignIn v-else-if="!session.authenticated" :site-key="session.site_key" :notice="notice" @signed-in="signedIn"/>
   <Dashboard v-else @logout="signOut"/>
 </template>

@@ -9,10 +9,11 @@ import { Select, SelectContent, SelectTrigger, SelectItem, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { api, clock, errorText, methods, type Login, type Logs, type Server } from '@/lib/api'
 
-const props = defineProps<{ compact: boolean; servers: Server[]; revision: number; serverId: string; delivery: string }>()
+const props = defineProps<{ days: number; compact: boolean; servers: Server[]; revision: number; serverId: string; delivery: string }>()
 const emit = defineEmits<{ more: [] }>()
 const limit = computed(() => props.compact ? 5 : 12)
-const defaults = () => ({ node: 'all', user: '', ip: '', days: '30', delivery: 'all' })
+const defaults = () => ({ node: 'all', user: '', ip: '', days: String(props.days), delivery: 'all' })
+const exporting=ref(false)
 const filters = reactive(defaults())
 const applied = ref(defaults())
 const page = ref(1)
@@ -21,15 +22,36 @@ const pages = computed(() => Math.max(1, Math.ceil(records.value.total / limit.v
 const busy = ref(false)
 const error = ref('')
 const selected = ref<Login>()
+const deliveryLabel = (row: Login) => row.skipped ? '仅记录' : row.sent ? '已发送' : '待发送'
 let seq = 0
 function reset() { Object.assign(filters, defaults()); apply() }
 function apply() { page.value=1; applied.value = { ...filters }; void load() }
-async function load() {
-  const id = ++seq
+function query() {
   const params = new URLSearchParams({ page: String(page.value), limit: String(limit.value) })
   for (const [field, val] of Object.entries(applied.value)) {
     if (val.trim() && (val !== 'all' || field==='user')) params.set(field, val.trim())
   }
+  return params
+}
+function csv(value:string|number) {
+  const text=String(value)
+  const safe=/^[=+@-]/.test(text.trimStart()) ? "'"+text : text
+  return '"'+safe.replaceAll('"','""')+'"'
+}
+async function download(){
+  exporting.value=true;error.value=''
+  try{
+    const snapshot=await api<Logs>('logs?export=true&'+query())
+    if(snapshot.total>10000)throw Error('单次最多导出 10,000 条，请缩小筛选范围。')
+    const lines=snapshot.items.map(row=>[row.name,row.user,row.ip,row.port,row.method,clock(row.occurred),deliveryLabel(row)].map(csv).join(','))
+    const url=URL.createObjectURL(new Blob(['\ufeff分机,用户,IP,端口,认证方式,北京时间,Telegram 投递\r\n', lines.join('\r\n')],{type:'text/csv;charset=utf-8'}))
+    const link=document.createElement('a'); link.href=url;link.download='ssh-logins.csv';link.click()
+    setTimeout(()=>URL.revokeObjectURL(url),1000)
+  }catch(e){error.value=errorText(e)}finally{exporting.value=false}
+}
+async function load() {
+  const id = ++seq
+  const params=query()
   busy.value = true
   try {
     const data = await api<Logs>('logs?' + params)
@@ -40,7 +62,7 @@ async function load() {
   } catch (e) { if (id === seq) error.value = errorText(e) }
   finally { if (id === seq) busy.value = false }
 }
-watch(() => [props.serverId,props.delivery,props.compact], () => {
+watch(() => [props.serverId,props.delivery,props.compact,props.days], () => {
   Object.assign(filters, defaults(), { node:props.serverId, delivery:props.delivery }); apply()
 }, { immediate: true })
 watch(() => props.revision, load)
@@ -56,7 +78,7 @@ function zone(seconds: number) {
     <div class="section-title">
       <h2>{{ compact ? '最近登录' : '登录明细' }}</h2>
       <Button v-if="compact" variant="ghost" class="view-all" size="sm" @click="emit('more')">查看全部 <ArrowRight /></Button>
-      <span v-else class="text-xs text-muted-foreground">保留最近 30 天 · 北京时间</span>
+      <div v-else class="flex items-center gap-3"><span class="hidden text-xs text-muted-foreground sm:block">保留最近 {{days}} 天 · 北京时间</span><Button variant="outline" size="sm" :disabled="busy||exporting||!records.total" @click="download">{{exporting?'导出中…':'导出 CSV'}}</Button></div>
     </div>
     <form v-if="!compact" class="filter-form" @submit.prevent="apply">
       <Select v-model="filters.node"><SelectTrigger aria-label="筛选分机" class="w-full min-w-0"><SelectValue/></SelectTrigger>
@@ -65,10 +87,10 @@ function zone(seconds: number) {
       <Input v-model="filters.user" placeholder="登录用户" aria-label="登录用户"/>
       <Input v-model="filters.ip" placeholder="来源 IP" aria-label="来源 IP"/>
       <Select v-model="filters.days"><SelectTrigger aria-label="时间范围" class="w-full"><SelectValue/></SelectTrigger>
-        <SelectContent><SelectItem v-for="n in [1,3,7,14,30]" :key="n" :value="String(n)">最近 {{ n }} 天</SelectItem></SelectContent>
+        <SelectContent><SelectItem v-for="n in [1,3,7,14,30,90,180].filter(n=>n<=days)" :key="n" :value="String(n)">最近 {{ n }} 天</SelectItem></SelectContent>
       </Select>
       <Select v-model="filters.delivery"><SelectTrigger aria-label="投递状态" class="w-full"><SelectValue/></SelectTrigger>
-        <SelectContent><SelectItem value="all">全部投递</SelectItem><SelectItem value="sent">已发送</SelectItem><SelectItem value="pending">待发送</SelectItem></SelectContent>
+        <SelectContent><SelectItem value="all">全部投递</SelectItem><SelectItem value="sent">已发送</SelectItem><SelectItem value="pending">待发送</SelectItem><SelectItem value="skipped">仅记录</SelectItem></SelectContent>
       </Select>
       <div class="flex gap-2"><Button :disabled="busy"><Search />查询</Button><Button type="button" aria-label="重置筛选" title="重置筛选" variant="outline" size="icon" @click="reset"><RotateCcw /></Button></div>
     </form>
@@ -76,7 +98,7 @@ function zone(seconds: number) {
     <Table :aria-busy="busy" class="log-table">
       <TableHeader><TableRow>
         <TableHead>分机名称</TableHead><TableHead class="hidden sm:table-cell">登录用户</TableHead><TableHead>来源 IP</TableHead>
-        <TableHead class="hidden lg:table-cell">认证方式</TableHead><TableHead class="hidden md:table-cell">登录时间</TableHead><TableHead>通知状态</TableHead>
+        <TableHead class="hidden lg:table-cell">认证方式</TableHead><TableHead class="hidden md:table-cell">登录时间</TableHead><TableHead>Telegram</TableHead>
       </TableRow></TableHeader>
       <TableBody>
         <TableRow v-for="row in records.items" :key="row.id" class="click-row" tabindex="0" @click="selected=row" @keydown.enter="selected=row">
@@ -85,7 +107,7 @@ function zone(seconds: number) {
           <TableCell><span class="ip-address" :title="row.ip">{{ row.ip }}</span><small class="cell-sub md:hidden">{{ clock(row.occurred).slice(5) }}</small></TableCell>
           <TableCell class="hidden lg:table-cell"><span class="flex items-center gap-1.5 text-muted-foreground"><component :is="row.method==='publickey'?KeyRound:LockKeyhole" class="size-[14px]"/>{{ methods[row.method] ?? row.method }}</span></TableCell>
           <TableCell class="hidden text-muted-foreground tabular-nums md:table-cell">{{ clock(row.occurred).slice(compact?5:0) }}</TableCell>
-          <TableCell><span class="delivery" :class="{ pending:!row.sent }"><CheckCheck v-if="row.sent"/><Clock3 v-else/>{{ row.sent?'已发送':'待发送' }}</span></TableCell>
+          <TableCell><span class="delivery" :class="{ pending:!row.sent && !row.skipped }"><FileClock v-if="row.skipped"/><CheckCheck v-else-if="row.sent"/><Clock3 v-else/>{{ deliveryLabel(row) }}</span></TableCell>
         </TableRow>
       </TableBody>
     </Table>
@@ -103,7 +125,7 @@ function zone(seconds: number) {
         <dt>登录用户</dt><dd>{{ selected.user }}</dd><dt>来源 IP</dt><dd>{{ selected.ip }}</dd><dt>来源端口</dt><dd>{{ selected.port }}</dd>
         <dt>认证方式</dt><dd>{{ methods[selected.method] ?? selected.method }}</dd>
         <dt>服务器时间</dt><dd>{{ clock(selected.occurred, selected.offset) }}<br>{{ zone(selected.offset) }}</dd>
-        <dt>通知状态</dt><dd>{{ selected.sent?'已发送':'待发送' }}</dd>
+        <dt>通知状态</dt><dd>{{ deliveryLabel(selected) }}</dd>
       </dl>
     </DialogContent>
   </Dialog>

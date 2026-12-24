@@ -22,6 +22,8 @@ use tokio::sync::{Mutex, Semaphore};
 const INDEX: &str = include_str!("../../../web/dist/index.html");
 const COOKIE: &str = "__Host-ssh_tg";
 const SESSION_LIFE: u64 = 8 * 3600;
+pub type Sessions = Arc<Mutex<HashMap<String, Instant>>>;
+mod management;
 
 struct Panel {
     admin: Admin,
@@ -29,15 +31,21 @@ struct Panel {
     origin: String,
     hostname: String,
     client: reqwest::Client,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Sessions,
     attempts: Mutex<VecDeque<Instant>>,
     // Bound memory for Argon2 and concurrent requests to Siteverify independently.
     site_slots: Semaphore,
     hash_slot: Arc<Semaphore>,
     verify_url: String,
+    #[cfg(test)]
+    mock_bot: Option<crate::bot::Telegram>,
 }
 
 impl Panel {
+    async fn current_admin(&self) -> Result<Admin> {
+        let base = self.admin.clone();
+        self.db.run(move |c| base.current(c)).await
+    }
     fn new(admin: Admin, db: Db, public_url: &str) -> Result<Self> {
         admin.validate()?;
         let origin = origin(public_url, false)?;
@@ -47,15 +55,17 @@ impl Panel {
             .to_owned();
         Ok(Self {
             admin,
+            sessions: db.sessions.clone(),
             db,
             origin,
             hostname,
             client: http_client()?,
-            sessions: Mutex::default(),
             attempts: Mutex::default(),
             site_slots: Semaphore::new(4),
             hash_slot: Arc::new(Semaphore::new(1)),
             verify_url: turnstile::SITEVERIFY.into(),
+            #[cfg(test)]
+            mock_bot: None,
         })
     }
 
@@ -130,6 +140,7 @@ pub fn router(admin: Admin, db: Db, cfg: &crate::config::Config) -> Result<Route
 fn routes(state: Shared, scope: String, admin_id: i64) -> Router {
     let protected = ui::router(state.db.clone(), state.origin.clone())
         .merge(crate::settings::router(state.db.clone(), scope, admin_id))
+        .merge(management::routes(state.clone()))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticated));
     Router::new()
         .route("/ui-api/session", get(session))
@@ -157,7 +168,7 @@ fn session_key(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-fn random_hex() -> Result<String> {
+pub(crate) fn random_hex() -> Result<String> {
     let mut data = [0; 32];
     getrandom::fill(&mut data)?;
     Ok(data.iter().map(|b| format!("{b:02x}")).collect())
@@ -281,10 +292,12 @@ async fn login(
     let Ok(permit) = p.hash_slot.clone().try_acquire_owned() else {
         return limited();
     };
-    let state = p.clone();
+    let Ok(admin) = p.current_admin().await else {
+        return internal();
+    };
     let step = tokio::task::spawn_blocking(move || {
         let _guard = permit;
-        state.admin.verify(&input.password, &input.code, now())
+        admin.verify(&input.password, &input.code, now())
     })
     .await;
     let step = match step {
@@ -315,6 +328,10 @@ async fn login(
         sessions.remove(&old);
     }
     sessions.insert(sha256(&value), at + Duration::from_secs(SESSION_LIFE));
+    drop(sessions);
+    let _ =
+        p.db.run(|c| crate::control::audit(c, "面板登录", None))
+            .await;
     cookie_response(&value, SESSION_LIFE)
 }
 

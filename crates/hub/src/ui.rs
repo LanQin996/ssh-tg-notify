@@ -79,20 +79,26 @@ async fn check_request(req: Request, next: Next) -> Response {
 
 async fn overview(State(ui): State<Ui>) -> Reply {
     ui.db
-        .run(move |db| snapshot(db, &ui.public_url, now()))
+        .run(move |db| snapshot(db, &ui.public_url, now(), ui.db.telegram_enabled))
         .await
         .map(Json)
         .map_err(db_error)
 }
 
-fn snapshot(db: &mut Connection, public_url: &str, at: i64) -> Result<Value> {
+fn snapshot(
+    db: &mut Connection,
+    public_url: &str,
+    at: i64,
+    telegram_enabled: bool,
+) -> Result<Value> {
     let tx = db.transaction()?;
     let mut online = 0;
     let mut total = 0;
     let mut list = Vec::new();
     let mut stmt = tx.prepare(
-        "SELECT id,name,hostname,os,seen,revoked,secret_hash IS NOT NULL,expires
-         FROM nodes ORDER BY id",
+        "SELECT id,name,hostname,os,seen,revoked,secret_hash IS NOT NULL,expires,
+         COALESCE(p.team,''),COALESCE(p.login,1),COALESCE(p.offline,1),COALESCE(p.recovery,1),p.version
+         FROM nodes LEFT JOIN node_policy p ON p.node=nodes.id ORDER BY id",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -117,7 +123,8 @@ fn snapshot(db: &mut Connection, public_url: &str, at: i64) -> Result<Value> {
         list.push(json!({
             "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
             "hostname": r.get::<_, Option<String>>(2)?, "os": r.get::<_, Option<String>>(3)?,
-            "seen": seen, "status": status
+            "seen": seen, "status": status, "team":r.get::<_,String>(8)?,
+            "login":r.get::<_,bool>(9)?,"offline":r.get::<_,bool>(10)?,"recovery":r.get::<_,bool>(11)?,"version":r.get::<_,Option<String>>(12)?
         }));
     }
     let midnight = at - (at + 8 * 3600).rem_euclid(DAY);
@@ -125,10 +132,10 @@ fn snapshot(db: &mut Connection, public_url: &str, at: i64) -> Result<Value> {
         r.get(0)
     })?;
     let status_waiting = crate::presence::pending_count(&tx).ok();
-    let today: i64 = tx.query_row(
-        "SELECT count(*) FROM logins WHERE occurred BETWEEN ? AND ?",
+    let (today,ips,active): (i64,i64,i64) = tx.query_row(
+        "SELECT count(*),count(DISTINCT ip),count(DISTINCT node) FROM logins WHERE occurred BETWEEN ? AND ?",
         [midnight, at],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     )?;
     let start = at - at.rem_euclid(3600) - 23 * 3600;
     let mut trend = [0_i64; 24];
@@ -142,6 +149,8 @@ fn snapshot(db: &mut Connection, public_url: &str, at: i64) -> Result<Value> {
     }
     Ok(json!({
         "now": at, "public_url": public_url, "online": online, "total": total,
+        "telegram_enabled": telegram_enabled,
+        "ips":ips,"active":active,"days":crate::control::days(&tx)?,"version":env!("CARGO_PKG_VERSION"),
         "waiting": waiting, "status_waiting":status_waiting, "today": today, "trend": trend, "nodes": list
     }))
 }
@@ -151,6 +160,7 @@ fn snapshot(db: &mut Connection, public_url: &str, at: i64) -> Result<Value> {
 enum Delivery {
     Sent,
     Pending,
+    Skipped,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +173,7 @@ struct Filters {
     page: Option<u32>,
     limit: Option<u16>,
     delivery: Option<Delivery>,
+    export: Option<bool>,
 }
 
 async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection>) -> Reply {
@@ -172,7 +183,7 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
         f.page.unwrap_or(1),
         f.limit.unwrap_or(10),
     );
-    if !(1..=30).contains(&days)
+    if !(1..=180).contains(&days)
         || page == 0
         || !(1..=100).contains(&limit)
         || f.node.is_some_and(|id| id < 1)
@@ -180,37 +191,61 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
     {
         return Err(bad("筛选条件超出范围"));
     }
-    let skip = i64::from(page - 1) * i64::from(limit);
+    let exporting = f.export.unwrap_or(false);
+    let limit = if exporting { 10000 } else { limit };
+    let skip = if exporting {
+        0
+    } else {
+        i64::from(page - 1) * i64::from(limit)
+    };
     let ip = f.ip.map(|v| v.to_string());
-    let sent = f.delivery.map(|d| matches!(d, Delivery::Sent));
+    let delivery = match f.delivery {
+        Some(Delivery::Sent) => "l.sent > 0",
+        Some(Delivery::Pending) => "l.sent IS NULL",
+        Some(Delivery::Skipped) => "l.sent = 0",
+        None => "1",
+    };
     ui.db
         .run(move |db| {
             let tx = db.transaction()?;
             let after = now() - i64::from(days) * DAY;
-            let filter = "FROM logins l JOIN nodes n ON n.id=l.node WHERE l.occurred>=?1
+            let filter = format!(
+                "FROM logins l JOIN nodes n ON n.id=l.node WHERE l.occurred>=?1
             AND (?2 IS NULL OR l.node=?2) AND (?3 IS NULL OR l.username=?3)
-            AND (?4 IS NULL OR l.ip=?4) AND (?5 IS NULL OR (l.sent IS NOT NULL)=?5)";
+            AND (?4 IS NULL OR l.ip=?4) AND {delivery}"
+            );
             let total: i64 = tx.query_row(
                 &format!("SELECT count(*) {filter}"),
-                params![after, f.node, f.user, ip, sent],
+                params![after, f.node, f.user, ip],
                 |r| r.get(0),
             )?;
+            if exporting && total > 10000 {
+                return Ok(json!({"total":total,"items":[]}));
+            }
+            if exporting {
+                crate::control::audit(&tx, "导出登录记录", None)?;
+            }
             let mut stmt = tx.prepare(&format!(
                 "SELECT l.seq,l.node,n.name,l.username,l.ip,l.port,l.method,l.occurred,
-             l.utc_offset,l.sent IS NOT NULL {filter}
-             ORDER BY l.occurred DESC,l.seq DESC LIMIT ?6 OFFSET ?7"
+             l.utc_offset,l.sent {filter}
+             ORDER BY l.occurred DESC,l.seq DESC LIMIT ?5 OFFSET ?6"
             ))?;
-            let mut rows = stmt.query(params![after, f.node, f.user, ip, sent, limit, skip])?;
+            let mut rows = stmt.query(params![after, f.node, f.user, ip, limit, skip])?;
             let mut items = Vec::new();
             while let Some(r) = rows.next()? {
+                let sent = r.get::<_, Option<i64>>(9)?;
                 items.push(json!({
                     "id": r.get::<_, i64>(0)?, "node": r.get::<_, i64>(1)?,
                     "name": r.get::<_, String>(2)?, "user": r.get::<_, String>(3)?,
                     "ip": r.get::<_, String>(4)?, "port": r.get::<_, u16>(5)?,
                     "method": r.get::<_, String>(6)?, "occurred": r.get::<_, i64>(7)?,
-                    "offset": r.get::<_, i32>(8)?, "sent": r.get::<_, bool>(9)?
+                    "offset": r.get::<_, i32>(8)?, "sent": sent.is_some_and(|t| t > 0),
+                    "skipped": sent == Some(0)
                 }));
             }
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
             Ok(json!({"total":total,"items":items}))
         })
         .await
@@ -401,7 +436,7 @@ mod tests {
             )
             .unwrap();
         }
-        let data = snapshot(&mut db, "https://notify.example.org", at).unwrap();
+        let data = snapshot(&mut db, "https://notify.example.org", at, true).unwrap();
         assert_eq!(data["online"], 1);
         assert_eq!(data["total"], 4);
         assert_eq!(data["today"], 2);
@@ -507,6 +542,7 @@ mod tests {
         db.execute("INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent) VALUES
             (1,'e1',?1,28800,'alice','2001:db8::1',123,'publickey',NULL),
             (1,'e2',?1,28800,'bob','::1',456,'password',?1),
+            (1,'e4',?2,0,'skipped','::1',789,'password',0),
             (1,'e3',?2,0,'alice','::1',789,'password',NULL)",params![now(),now()-8*DAY]).unwrap();
         let base = app(Db::new(db)).await;
         let client = http_client().unwrap();
@@ -517,8 +553,15 @@ mod tests {
         )
         .await;
         assert_eq!(filtered["total"], 1);
+        let exported = response(logs("export=true&limit=1&page=2&delivery=pending"), 200).await;
+        assert_eq!(exported["items"].as_array().unwrap().len(), 2);
         assert_eq!(filtered["items"][0]["sent"], false);
         assert_eq!(filtered["items"][0]["offset"], 28800);
+        let skipped = response(logs("delivery=skipped"), 200).await;
+        assert_eq!(skipped["total"], 1);
+        assert_eq!(skipped["items"][0]["skipped"], true);
+        assert_eq!(skipped["items"][0]["sent"], false);
+        assert_eq!(response(logs("delivery=pending"), 200).await["total"], 2);
         let page = response(logs("days=7&page=2&limit=1"), 200).await;
         assert_eq!(page["total"], 2);
         assert_eq!(page["items"][0]["id"], 1);
@@ -529,7 +572,7 @@ mod tests {
         for q in [
             "unknown=1",
             "page=0",
-            "days=31",
+            "days=181",
             "ip=not-an-ip",
             "delivery=other",
             "limit=101",

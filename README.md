@@ -1,4 +1,4 @@
-# SSH-TG Notify · Rust Edition 1.5.1
+# SSH-TG Notify · Rust Edition 1.6.0
 
 多台 Linux 服务器共用一个 Telegram 机器人。每台机器运行 **Agent** 读取 OpenSSH 认证成功日志；一台机器运行 **Hub**，负责分机配对、30 天登录记录、通知投递和双向私聊。只有 Hub 持有 Bot Token。可用本地 CLI 管理，也可按需启用内嵌的 Vue 公网面板。Telegram 里的管理员按钮只处理访客私聊，不提供远程 Shell 或服务器管理命令。
 
@@ -12,7 +12,16 @@ sudo bash docker-hub.sh
 # 若本机已装 systemd 主控，改用 sudo bash docker-hub.sh --migrate-systemd
 ```
 
-首次安装需要在终端完成配置向导。后续在原目录运行 `sudo bash docker-hub.sh --update` 拉取新镜像，备份后重建。固定版本、离线安装和 HTTPS 反代见 [Docker 部署说明](DOCKER.md)。
+以上是终端向导方式，后续在原目录运行 `sudo bash docker-hub.sh --update` 备份后重建。也可以在**新部署**中直接 `docker compose up -d`，在终端获取一次性初始化码，打开 HTTPS 面板完成设置。两种方式使用不同的数据目录，不要混用。当前源码尚未发布到镜像时，请按 [Docker 部署说明](DOCKER.md) 从源码构建。
+
+**升级前同步代理规则**：[Nginx](deploy/nginx.conf) / [Caddy](deploy/Caddyfile) 需放行新增的 `/ui-api/setup`、`/ui-api/setup/finish`、`/ui-api/bot`、`/ui-api/system` 和 `/ui-api/nodes/{id}/policy`。测试机器人可能连续访问 Telegram 四次；示例将管理接口的反代读取超时设置为 65 秒。
+
+**可以先启动，后配 Telegram。** 全新安装时，在 Bot Token 提示处直接回车即可跳过管理员 ID 和 Chat ID。Hub 仍支持分机配对、心跳、30 天登录记录和可选管理面板，不连接 Telegram。此时收到的登录标为「仅记录」，绑定后不补发。稍后在主控上选择对应命令，按提示输入机器人信息即可，脚本会备份配置并重启主控，无需重新配对分机。
+
+```bash
+sudo bash docker-hub.sh --setup-bot   # Docker，配置后可用 --check 测试
+sudo bash install.sh --setup-bot      # 原生 systemd，自动测试后生效
+```
 
 Docker 版默认只跑 Hub，不挂载宿主机日志或 Docker 套接字。全新部署若需监控主控自身 SSH，请在宿主机也执行一次分机接入命令。文中 `install.sh --hub`、直接运行 Hub CLI 及 systemd 更新命令只适用于原生方式；Docker 用户请使用 `docker-hub.sh` 和 `docker compose exec -T hub ssh-tg-hub …`。
 
@@ -28,9 +37,9 @@ Docker 版默认只跑 Hub，不挂载宿主机日志或 Docker 套接字。全�
 ## 1. 准备
 
 - **x86_64 Linux**。Docker 方案仅主控需要 Docker Engine 和 Compose v2。分机使用 systemd、journald、OpenSSH，支持从日志读取 `Accepted` 事件，不需要 Docker。目标系统包括 Ubuntu、Debian、CentOS 7 / Stream、Rocky、AlmaLinux、RHEL。Hub 与 Agent 不依赖 Python、Rust 编译环境或外部数据库。独立的 Fail2ban 服务会通过系统包管理器安装其自身依赖（包括 Python 及 systemd 绑定）。CentOS 7 已停止维护，可能没有可用的 Fail2ban 包。
-- **总控**：准备专用域名、有效 HTTPS 证书及 Nginx 或 Caddy。仅反代对外开放 HTTPS（默认 443），两种部署的宿主机上游均为 `127.0.0.1:8787`。总控需能访问 `api.telegram.org:443`；启用访客私聊或面板时，总控和浏览器还需能访问 `challenges.cloudflare.com:443`。分机只主动访问总控，不开放入站端口。请同步服务器和手机时间。
-- **Telegram**：通过 [@BotFather](https://t.me/BotFather) 的 `/newbot` 创建独立机器人，管理员先私聊发送 `/start`。准备 Bot Token、管理员个人数字 ID 和 SSH 提醒的 Chat ID（可与管理员 ID 相同，群组 ID 保留负号）。若发到群组，需先将机器人加入并授权发送消息。不要把私密提醒发给不受信任的群组。
-- 同一个 Bot Token 只能由一台 Hub 长轮询。安装检查不会删除现有 Webhook。原生主控安装时发送测试消息；Docker 主控完成向导后可运行 `sudo bash docker-hub.sh --check` 实际测试投递。
+- **总控**：准备专用域名、有效 HTTPS 证书及 Nginx 或 Caddy。仅反代对外开放 HTTPS（默认 443），两种部署的宿主机上游均为 `127.0.0.1:8787`。配置机器人后总控需能访问 `api.telegram.org:443`；启用访客私聊或面板时，总控和浏览器还需能访问 `challenges.cloudflare.com:443`。分机只主动访问总控，不开放入站端口。请同步服务器和手机时间。
+- **Telegram（可选）**：通过 [@BotFather](https://t.me/BotFather) 的 `/newbot` 创建独立机器人，管理员先私聊发送 `/start`。准备 Bot Token、管理员个人数字 ID 和 SSH 提醒的 Chat ID（可与管理员 ID 相同，群组 ID 保留负号）。若发到群组，需先将机器人加入并授权发送消息。不要把私密提醒发给不受信任的群组。
+- 同一个 Bot Token 只能由一台 Hub 长轮询。安装检查不会删除现有 Webhook。原生主控配置机器人时发送测试消息；Docker 主控配置后可运行 `sudo bash docker-hub.sh --check` 实际测试投递。
 
 ## 2. 安装
 
@@ -43,7 +52,7 @@ Docker 版默认只跑 Hub，不挂载宿主机日志或 Docker 套接字。全�
 sudo bash install.sh --hub
 ```
 
-脚本交互式读取总控域名、隐藏输入的 Bot Token、管理员 ID、SSH 通知 Chat ID 和本机名称，验证 Telegram 后初始化数据库、创建隔离服务账户并配置开机自启。不修改代理或 SSH/PAM 配置。新装默认尝试启用下方的 SSH Fail2ban 规则；只安装通知服务可用 `sudo bash install.sh --hub --no-hardening`。源码版不自带发布仓库地址。
+脚本交互式读取总控域名、可选的 Telegram 配置和本机名称，初始化数据库、创建隔离服务账户并配置开机自启。新装时 Token 留空即跳过 Telegram 验证；从 Python 迁移时留空仍沿用旧配置。不修改代理或 SSH/PAM 配置。新装默认尝试启用下方的 SSH Fail2ban 规则；只安装通知服务可用 `sudo bash install.sh --hub --no-hardening`。源码版不自带发布仓库地址。
 
 首次安装询问是否启用公网管理面板时，**直接回车默认不开启**，随后可单独设置私聊 Turnstile。启用面板则自动复用其密钥，无需重复填写。**未配置任何 Turnstile 密钥时暂停访客转发**，SSH 提醒、管理员回复及本地管理不受影响。Vue 页面编译进 Hub，运行时无需 Node.js 或单独托管静态文件。
 
@@ -143,6 +152,30 @@ sudo bash install.sh --setup-admin
 
 使用完毕点击**退出登录**，使当前会话失效并清除 Cookie。会话最多持续 8 小时，Hub 重启会使所有会话失效。面板与 Telegram 管理员身份独立，不接受 Bot Token、Telegram ID 或分机凭证代替密码。
 
+### 通知中心、系统设置与数据管理
+
+- **通知中心**：可直接测试、绑定、更换、暂停或恢复 Telegram。请先向机器人发送 `/start`。保存和恢复会先验证机器人、Webhook 状态和实际投递；任一检查失败不切换配置。Token 不回显，修改时重新填写。测试、改密、调保留期、备份和恢复均要求新的 6 位动态码。每个动态码只能用一次。切换或停用机器人会取消原目标的待发送通知，不删除登录记录。轮询与投递结果用于显示网络、Token、目标、限流和轮询冲突状态。
+- **分机管理 → 分组与通知**：可自定义分组，逐机开启登录、离线与恢复通知。全局与单机开关必须同时开启。关掉规则将取消相应的待投递消息，不会停止登录记录。旧版分机未上报版本时显示「版本未知」，升级后下一次心跳自动更新。
+- **运行概览 / 登录记录**：今日统计以北京时间零点为界。CSV 按当前已查询的筛选条件导出，最多 10,000 条，超出时请缩小范围。登录行中的投递状态专指 Telegram；其他渠道在通知中心查看。
+- **系统设置**：支持修改管理员密码并注销全部会话、手动查询 GitHub Releases、查看最近 100 条审计事件。登录与投递记录可保留 7 / 30 / 90 / 180 天，缩短期限会立即清理。分机离线补报期限、Telegram 重试队列和访客记录仍最多 30 天。修改后的密码摘要与机器人配置存入私有 SQLite；原安装文件仍为只读。重新绑定管理员或更改基础主控配置会分别使对应的 Web 覆盖失效。
+- **本机快照**：在数据库同级 `snapshots/` 下创建完整 SQLite 快照，不包含外置 JSON。快照可能包含凭据，切勿暴露给网站；定期离线加密归档，保留足够磁盘空间，最多 20 个（建议为自动回滚快照预留一个位置）。在线恢复会先备份，再恢复名称、分组、规则和保留期，合并历史登录、清空待发队列并注销会话；不回滚账号、机器人、访客限制或分机凭据。分机集合、配对状态或撤销状态不匹配时拒绝恢复。灾难恢复请停服还原同一时间的完整数据目录与外置配置，不要混用不同时间点的 SQLite/WAL 文件。
+
+### 可选的扩展通知渠道
+
+即使没有 Telegram，也可独立投递 Webhook、Bark 或邮件。只在主控创建 `/etc/ssh-tg/channels.json`（Docker 宿主机为 `runtime/config/channels.json`）。仅填写需要的字段，地址须为受信任的 HTTPS 端点。限制为 root 和主控服务组可读，Docker 组 ID 为 10001。重启主控后，在 **功能设置 → 扩展渠道** 勾选并保存。登录通知会发送服务器名、用户、来源 IP、认证方式和时间。
+
+```json
+{
+  "webhook": "https://notify.example.org/events",
+  "bark": "https://bark.example.org/DEVICE_KEY",
+  "resend_key": "",
+  "email_from": "alerts@example.org",
+  "email_to": "admin@example.org"
+}
+```
+
+Webhook 使用 JSON POST（`title`、`text`、`event`、`timestamp`），Bark 使用设备地址及 `title`、`body`，邮件使用 Resend API，需要 API Key 和已验证发件域。地址和密钥不会回传到浏览器。渠道独立排队和重试；停用或移除目标会取消该渠道的待发消息。更换目标前请先在面板关闭对应渠道，再改文件并重启。
+
 ### 访客管理和功能设置
 
 **访客管理**按 Telegram 数字 UID 精确查询，支持正常、禁言中、已拉黑三种状态筛选和分页。列表只显示近 30 天有转发记录、已通过且验证仍有效或当前受限的访客。最近活动取最近转发或有效验证时间；转发数按近 30 天的已送达消息映射统计，不保存私聊正文。可直接按 UID 拉黑，或在行菜单中设置禁言、拉黑和解除限制。
@@ -202,7 +235,9 @@ sudo journalctl -u ssh-tg-agent -n 50 --no-pager
 
 ## 5. 双向私聊和防刷
 
-从 **1.2** 开始，访客首次私聊或发送 `/start` 时会收到「开始人机验证」按钮。访客应在 **Telegram 客户端内**打开，完成 Cloudflare Turnstile 后返回原对话，**重新发送消息**。验证前的消息不会转给管理员，也不会在验证成功后自动补发。验证页不索要密码、Telegram 登录码或管理员 2FA。
+访客首次私聊或发送 `/start` 时会收到「开始人机验证」按钮。在 **Telegram 客户端内**完成 Cloudflare Turnstile 后，机器人会将本次验证提示改为「验证已通过」，显示有效期并移除按钮。有效期内重新打开验证页只显示现有结果，不会延长有效期。可用 `/start` 或 `/help` 查看当前操作说明。
+
+**验证通过不等于消息已送出**。返回原对话后请重新发送问题。验证前的内容不会保存或补发。每次新验证后，首次成功转发且已建立回复关联时，机器人会提示「消息已转交管理员」；这不表示管理员已经阅读。验证页不索要密码、Telegram 登录码或管理员 2FA。
 
 - **已配置面板**：升级后自动复用面板的 Turnstile 站点，无需再创建一个。总控分别核对管理登录的 `login` 和私聊的 `tg_chat` 动作。使用已允许此总控主机名的正式密钥。
 - **仅使用 CLI 或需要单独的访客密钥**：在总控新版安装目录执行 `sudo bash install.sh --setup-visitor`，只需输入 Site Key 和 Secret Key。独立配置 `/etc/ssh-tg/visitor.json` 优先于面板密钥，不会开启管理面板。密钥如需轮换，请再次运行同一命令。请保护该文件和安装备份。
@@ -210,11 +245,19 @@ sudo journalctl -u ssh-tg-agent -n 50 --no-pager
 - **频率限制**：通过后该账号在当前机器人与管理员范围内默认 24 小时有效，重启保留；每个 60 秒窗口默认最多 10 条访客消息，超限提示一次。重复消息和被拒的媒体也计入上限，同一 Telegram 更新重试不会重复扣除。未验证时同一账号每分钟最多收到一次提示，所有账号合计每分钟最多 30 次验证提示。管理员回复和 SSH 通知不参与上述验证。
 - **升级验收**：检查总控域名 `/?verify` 可在 Telegram WebView 打开。反代需允许根路径的 GET、POST 并透传查询参数，不能额外加全站 X-Frame-Options: DENY。用非管理员账号给机器人发消息，验证前确认管理员未收到，验证后重发并测试管理员回复。无需更新远端分机。
 
-访客私聊机器人，管理员收到带用户 ID、用户名的文字或媒体。管理员对该消息点击 Telegram 的 **回复**，机器人使用 `copyMessage` 转给原访客，不附加管理员账号。支持文字、图片、音频、语音、视频、文件和 GIF。附加访客标签后超过 Telegram 长度限制时会提示分段发送。
+管理员收到的文字或媒体默认显示访客昵称、公开的 `@用户名` 和数字 ID。点击昵称可尝试打开 Telegram 个人资料（受客户端和隐私设置限制）。**功能设置 → 访客消息显示** 可调整各字段、回复提示和连续消息间隔。默认 5 分钟内同一访客连续发言时精简身份行，切换访客或超时后恢复完整信息。只改变展示，不合并消息。长按或右键任意一条，选择 **回复**，机器人使用 `copyMessage` 转给原访客，不附加管理员账号。支持文字、图片、音频、语音、视频、文件和 GIF。附加访客标签后超过 Telegram 长度限制时会提示分段发送。
 
-**管理员快捷操作**：在新收到的访客消息下点「用户信息」「拉黑」「解除限制」，或禁言 1 小时、24 小时、7 天。仅允许指定管理员在与该机器人的私聊中操作，目标按原消息编号匹配，不依赖聊天正文。限制期间双向转发都停止；拉黑持续到手动解除，禁言到期自动解除。限制会作废该账号已有的验证，解除后访客需重新验证。网页与机器人共享同一份限制记录，按机器人与管理员 ID 隔离。
+**折叠按钮（默认）**：新访客消息下只显示「管理访客」。点开可查看信息、拉黑、解除限制或禁言 1 小时、24 小时、7 天；执行限制后自动收起。同一访客下一条消息投递成功后，机器人会尝试移除上一条的按钮。老版本已经发出的键盘不会批量清理，Telegram 拒绝编辑时旧按钮可能保留。回复任一有效访客消息发送 `/manage` 可在该访客最新消息上展开原生菜单。
 
-只响应私聊的 `/start`、`/help`、`/id`；不处理群聊、其他机器人消息或服务器管理指令。未引用消息、误回 SSH 提醒、回复映射已过期均不会转给访客。私聊相关数据仅持久保存数字消息对应关系、消费位置、访客验证、限流与限制状态，不保存私聊正文、Telegram 启动数据或 Turnstile 答案。更换机器人或管理员后不复用旧映射和验证状态。
+**点击 TGID 打开管理窗口（可选）**：
+
+1. 在 [@BotFather](https://t.me/BotFather) 发送 `/newapp`，选择主控正在使用的机器人。按提示创建带 Short Name 的 Mini App。Web App URL 填 `https://你的主控域名/?manage`，不要替换访客验证用的 `/?verify`。反代根路径须保留查询串、Host 和 Origin，支持 GET、POST。
+2. 在「功能设置 → 访客消息显示」打开 Mini App，把 BotFather 注册的 Short Name（例如 `visitors`，不是完整网址）填入并保存。机器人用户名尚未获取时仍采用折叠按钮。如果短名称配置错误或客户端无法打开，可回复 `/manage` 备用。
+3. 让访客发一条新消息。管理员点击带链接的 TGID，或精简行中的「管理」，Telegram 会尝试以紧凑窗口打开访客资料。可复制 ID、查看近 30 天记录、写备注与标签、自定义禁言（1 分钟至 30 天）、拉黑、解除限制或要求重新验证。窗口打开后 5 分钟内有效，过期请从聊天重新打开。
+
+管理页核对 Telegram 签名、时间、管理员身份和签名内的启动参数，不使用面板 Cookie，也不接受浏览器指定访客 ID。转发链接不会授予他人管理权限。限制期间双向转发都停止；禁言到期自动解除，拉黑持续到手动解除。解除限制后访客需重新验证。关闭 Mini App 或更换短名称会使已发出的管理链接失效。
+
+私聊支持 `/start`、`/help`、`/id` 和管理员专用的 `/manage`；不处理群聊、其他机器人消息或服务器管理指令。未引用消息、误回 SSH 提醒、回复映射已过期均不会转给访客。不保存私聊正文、Telegram 签名启动数据或 Turnstile 答案。启用 Mini App 时，主控保存最近一次转发的昵称、公开用户名、随机管理入口及管理员填写的备注和标签。访客卡片随最后一条回复映射过期清理，限制历史保留 30 天。更换机器人或管理员后不复用旧映射和验证状态。
 
 ## 6. 升级、迁移与卸载
 
@@ -252,7 +295,7 @@ bash deploy/package-docker.sh    # 构建机 Python 3.11+，生成主控容器�
 
 ### GitHub 容器镜像（GHCR）
 
-- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.5.1 && git push origin v1.5.1`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.5.1`、`:v1.5.1` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后再发布包含 `compose.yml` 和 `docker-hub.sh` 的 Release。
+- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.6.0 && git push origin v1.6.0`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.6.0`、`:v1.6.0` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后再发布包含 `compose.yml` 和 `docker-hub.sh` 的 Release。
 - **手动预览**：在 GitHub 的 **Actions → Publish Hub image to GHCR → Run workflow** 选择分支。使用 `Dockerfile` 构建 `linux/amd64`，只发布 `:preview-<12 位提交号>`，默认分支还会更新 `:edge`。不创建 Release，不覆盖正式版。
 - **权限与拉取**：工作流使用内置 `GITHUB_TOKEN`，需要允许 `packages: write`，不需要配置 Docker Hub 密钥。包名为小写的 GitHub 仓库路径。首次发布后如需匿名拉取，在 GitHub Packages 中将该包设为 Public。实际拉取命令见工作流运行摘要和 [GHCR 部署说明](DOCKER.md#从-ghcr-拉取主控镜像)。分机不拉镜像。
 

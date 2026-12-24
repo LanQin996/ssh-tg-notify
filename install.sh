@@ -7,7 +7,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf '错误：%s\n' "$1" >&2; exit 1; }
 usage() {
     printf '%s\n' '用法：sudo bash install.sh --hub|--agent [--reconfigure] [--no-hardening]' \
-        '      sudo bash install.sh --update|--setup-admin|--setup-visitor|--uninstall' \
+        '      sudo bash install.sh --update|--setup-bot|--setup-admin|--setup-visitor|--uninstall' \
         '      sudo bash install.sh --harden|--hardening-status|--undo-hardening' \
         '新装默认尝试启用 SSH Fail2ban；--no-hardening 跳过。升级和卸载不改变防护。'
 }
@@ -22,7 +22,7 @@ for arg in "$@"; do
             mode=agent
             join=${arg#--join=}
             ;;
-        --hub|--agent|--update|--setup-admin|--setup-visitor|--uninstall|--harden|--hardening-status|--undo-hardening)
+        --hub|--agent|--update|--setup-bot|--setup-admin|--setup-visitor|--uninstall|--harden|--hardening-status|--undo-hardening)
             [[ -z $mode ]] || fail '请选择一个操作'; mode=${arg#--} ;;
         --no-hardening) hardening=skip ;;
         --reconfigure) reset=1 ;;
@@ -343,6 +343,7 @@ if [[ $mode != setup-* ]]; then
     done
 fi
 if [[ $role == hub ]]; then
+    [[ ! -L $conf/hub.json ]] || fail '主控配置不能是符号链接。'
     [[ ! -L $conf/admin.json ]] || fail '面板配置不能是符号链接。'
     [[ ! -L $conf/visitor.json ]] || fail '访客验证配置不能是符号链接。'
 fi
@@ -418,7 +419,7 @@ panel_hint() {
 }
 visitor_hint() {
     if [[ -s $conf/visitor.json || -s $conf/admin.json ]]; then
-        printf '已启用私聊人机验证（tg_chat）。请反代 HTTPS 根路径 /，保留 ?verify 查询参数，允许 GET 和 POST。\n'
+        printf '已配置私聊人机验证（tg_chat），绑定机器人后生效。请反代 HTTPS 根路径 /，保留 ?verify 查询参数，允许 GET 和 POST。\n'
     else
         printf '未配置 Turnstile，访客私聊暂停转发。仅设置私聊验证请运行 sudo bash install.sh --setup-visitor。\n'
     fi
@@ -468,7 +469,13 @@ new_backup() {
 }
 if [[ $mode == setup-* ]]; then
     "$bin/$hub" "$mode" --help >/dev/null || fail '请先升级总控。'
-    if [[ $mode == setup-admin ]]; then
+    if [[ $mode == setup-bot ]]; then
+        file=hub.json
+        input
+        cp "$conf/$file" "$work/$file"
+        "$bin/$hub" --config "$work/$file" setup-bot
+        "$bin/$hub" --config "$work/$file" --db :memory: check
+    elif [[ $mode == setup-admin ]]; then
         file=admin.json
         setup_admin "$bin/$hub" "$conf/hub.json"
     else
@@ -556,20 +563,28 @@ if [[ $role == hub ]]; then
             configure+=(--legacy "$old_config")
             printf '发现 Python 配置，留空可沿用 Token、管理员 ID、Chat ID 和服务器名称。\n'
         fi
-        printf '请先使用管理员账号向机器人发送 /start，确保没有其他总控或 Webhook。\n'
+        printf '如需 Telegram 通知，请先向机器人发送 /start，确保没有其他总控或 Webhook。\n'
         read -r -p '总控域名（如 notify.example.com）: ' domain
         [[ $domain == *://* ]] || domain=https://$domain
-        read -rs -p 'Telegram Bot Token（不回显）: ' token
+        if [[ ${#configure[@]} == 1 ]]; then
+            read -rs -p 'Telegram Bot Token（不回显，回车跳过，稍后用 --setup-bot 配置）: ' token
+        else
+            read -rs -p 'Telegram Bot Token（不回显，回车沿用旧配置）: ' token
+        fi
         printf '\n'
-        read -r -p '管理员 Telegram 数字 ID: ' admin
-        read -r -p 'SSH 通知 Chat ID（群 ID 保留负号）: ' chat
+        admin='' chat=''
+        if [[ -n $token || ${#configure[@]} != 1 ]]; then
+            read -r -p '管理员 Telegram 数字 ID: ' admin
+            read -r -p 'SSH 通知 Chat ID（群 ID 保留负号）: ' chat
+            if [[ -z $chat && ${#configure[@]} == 1 ]]; then chat=$admin; fi
+        fi
         read -r -p '本机服务器名称（默认主机名，已登记名称请使用 node rename 修改）: ' server
         if [[ -z $server && ${#configure[@]} == 1 ]]; then server=$(uname -n); fi
         printf '%s\n' "$domain" "$token" "$admin" "$chat" "$server" | "$work/$hub" --config "$work/hub.json" "${configure[@]}"
         unset token
     fi
     if [[ $mode != update ]]; then
-        "$work/$hub" --config "$work/hub.json" check
+        "$work/$hub" --config "$work/hub.json" check --if-configured
     fi
     if [[ -f $conf/admin.json ]]; then
         cp "$conf/admin.json" "$work/admin.json"

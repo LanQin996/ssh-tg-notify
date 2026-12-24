@@ -42,6 +42,155 @@ fn register(conn: &Connection, name: &str) -> Grant {
 }
 
 #[tokio::test]
+async fn console_profile_uses_explicit_replacements_and_never_returns_tokens() -> Result<()> {
+    let mut c = memory();
+    let mut cfg =
+        config::Config::from_input(&b"https://test.example.org\n\n\n\nlocal\n"[..], None)?;
+    control::profile(&c, &cfg, true)?;
+    let mut bot = cfg.clone();
+    bot.bot_token = "123:test".into();
+    bot.admin_id = 42;
+    bot.chat_id = "42".into();
+    control::save_bot(&mut c, &bot, Some("test_bot".into()))?;
+    assert!(control::profile(&c, &cfg, false)?.telegram_enabled());
+    control::track(&c, "poll", 409)?;
+    let status = control::status(&c, &bot)?;
+    assert!(!status.to_string().contains(&bot.bot_token));
+    assert_eq!(status["state"], "轮询冲突");
+    bot.paused = true;
+    control::save_bot(&mut c, &bot, None)?;
+    assert!(!control::profile(&c, &cfg, true)?.telegram_enabled());
+    cfg.server_name = "new".into();
+    assert!(control::profile(&c, &cfg, true)?.bot_token.is_empty());
+    Ok(())
+}
+
+#[test]
+fn snapshot_rolls_back_business_state_not_credentials_or_revocations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = database::open(&dir.path().join("hub.db"))?;
+    let grant = register(&c, "edge");
+    let digest = sha256(&grant.credential);
+    nodes::ingest(&mut c, &digest, &login(), false)?;
+    c.execute("INSERT INTO node_policy(node,team) VALUES(1,'test')", [])?;
+    let id = snapshots::create(&c)?;
+    c.execute_batch("DELETE FROM logins;DELETE FROM node_policy;UPDATE console SET days=90;")?;
+    nodes::rename(&c, 1, "new")?;
+    assert!(snapshots::restore(&mut c, "../hub.db").is_err());
+    snapshots::restore(&mut c, &id)?;
+    assert_eq!(snapshots::list(&c)?.len(), 2);
+    assert_eq!(control::days(&c)?, 30);
+    assert_eq!(
+        c.query_row(
+            "SELECT name||team FROM nodes JOIN node_policy p ON id=p.node",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "edgetest"
+    );
+    assert_eq!(nodes::ingest(&mut c, &digest, &login(), true)?, Some(false));
+    assert!(database::next_pending(&mut c)?.is_none());
+    nodes::revoke(&c, 1)?;
+    assert!(snapshots::restore(&mut c, &id).is_err());
+    assert!(!nodes::heartbeat(&c, &digest, &host(), true)?);
+    Ok(())
+}
+
+#[test]
+fn login_policy_retention_and_extra_delivery_are_separate() -> Result<()> {
+    let mut c = memory();
+    let grant = register(&c, "edge");
+    let digest = sha256(&grant.credential);
+    c.execute_batch("INSERT INTO node_policy(node,login) VALUES(1,0);INSERT INTO active_channels VALUES('Bark');")?;
+    nodes::ingest(&mut c, &digest, &login(), true)?;
+    assert!(database::next_pending(&mut c)?.is_none());
+    c.execute_batch("UPDATE node_policy SET login=1;UPDATE console SET days=90;")?;
+    let e = Event {
+        id: sha256("old"),
+        occurred_at: now() - 45 * DAY,
+        ..login()
+    };
+    nodes::ingest(&mut c, &digest, &e, false)?;
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM channel_queue", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    database::cleanup(&c)?;
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM logins", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    c.execute("UPDATE console SET days=7", [])?;
+    database::cleanup(&c)?;
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM logins", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_only_accepts_heartbeats_and_never_requeues_old_logins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub.json");
+    ssh_tg_common::write_json(
+        &path,
+        &json!({"public_url":"https://test.example.org","server_name":"local"}),
+    )?;
+    let cfg = config::Config::load(&path)?;
+    assert!(!cfg.telegram_enabled());
+    let conn = memory();
+    let grant = register(&conn, "edge");
+    conn.execute("UPDATE nodes SET seen=?", [now() - 600])?;
+    let db = database::Db::for_hub(conn, cfg.telegram_enabled());
+    let (app, gate) = web_services(
+        &cfg,
+        db.clone(),
+        &dir.path().join("admin.json"),
+        &dir.path().join("visitor.json"),
+    );
+    assert!(gate.is_none());
+    let base = serve_test(app).await;
+    let http = http_client()?;
+    let post = |path: &str| {
+        http.post(format!("{base}/api/v1/{path}"))
+            .bearer_auth(&grant.credential)
+    };
+    post("heartbeat")
+        .json(&host())
+        .send()
+        .await?
+        .error_for_status()?;
+    post("events")
+        .json(&login())
+        .send()
+        .await?
+        .error_for_status()?;
+    db.run(move |c| {
+        assert_eq!(presence::pending_count(c)?, 0);
+        let (seen, sent): (i64, i64) = c.query_row(
+            "SELECT seen,sent FROM nodes JOIN logins ON nodes.id=logins.node",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!(seen > now() - 180);
+        assert_eq!(sent, 0);
+        let digest = sha256(&grant.credential);
+        assert_eq!(nodes::ingest(c, &digest, &login(), true)?, Some(false));
+        assert!(database::next_pending(c)?.is_none());
+        let new = Event {
+            id: sha256("new"),
+            ..login()
+        };
+        nodes::ingest(c, &digest, &new, true)?;
+        assert!(database::next_pending(c)?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn malformed_optional_configuration_does_not_prevent_ingestion_and_delivery() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let admin = dir.path().join("admin.json");
@@ -142,8 +291,8 @@ async fn stalled_private_send_cannot_block_ssh_or_mix_confirmation_ids() -> Resu
         101
     );
     db.run(move |c| {
-        assert!(nodes::heartbeat(c, &digest, &host())?);
-        assert_eq!(nodes::ingest(c, &digest, &login())?, Some(true));
+        assert!(nodes::heartbeat(c, &digest, &host(), true)?);
+        assert_eq!(nodes::ingest(c, &digest, &login(), true)?, Some(true));
         Ok(())
     })
     .await?;
@@ -302,14 +451,14 @@ fn expiry_renewal_and_history_retention() {
     assert!(nodes::reissue(&conn, id).is_err());
     nodes::rename(&conn, id, "renamed").unwrap();
     let mut e = login();
-    nodes::ingest(&mut conn, &sha256(&grant.credential), &e).unwrap();
+    nodes::ingest(&mut conn, &sha256(&grant.credential), &e, true).unwrap();
     let pending = database::next_pending(&mut conn).unwrap().unwrap();
     assert!(pending.message.contains("renamed"));
     database::record_delivery(&conn, pending.seq, Some(20)).unwrap();
     assert!(database::next_pending(&mut conn).unwrap().is_none());
     e.occurred_at -= 31 * DAY;
     e.id = sha256("expired");
-    nodes::ingest(&mut conn, &sha256(&grant.credential), &e).unwrap();
+    nodes::ingest(&mut conn, &sha256(&grant.credential), &e, true).unwrap();
     database::cleanup(&conn).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM logins", [], |r| r.get::<_, i64>(0))
@@ -397,7 +546,7 @@ async fn persisted_outbox_then_two_visitors_and_admin_replies_via_mock_telegram(
     let path = dir.path().join("hub.db");
     let mut conn = database::open(&path).unwrap();
     let grant = register(&conn, "server-a");
-    nodes::ingest(&mut conn, &sha256(&grant.credential), &login()).unwrap();
+    nodes::ingest(&mut conn, &sha256(&grant.credential), &login(), true).unwrap();
     drop(conn);
     let db = database::Db::new(database::open(&path).unwrap());
     let (tx, rx) = mpsc::channel(4);

@@ -6,15 +6,25 @@ export interface Server {
   os: string | null
   seen: number | null
   status: NodeState
+  team: string
+  version: string | null
+  login: boolean
+  offline: boolean
+  recovery: boolean
 }
 export interface Overview {
   now: number
   public_url: string
+  telegram_enabled: boolean
   online: number
   total: number
   waiting: number
   status_waiting?: number | null
   today: number
+  ips: number
+  active: number
+  days: number
+  version: string
   trend: number[]
   nodes: Server[]
 }
@@ -29,6 +39,7 @@ export interface Login {
   occurred: number
   offset: number
   sent: boolean
+  skipped: boolean
 }
 export interface Logs { total: number; items: Login[] }
 export interface Pair {
@@ -39,7 +50,7 @@ export interface Pair {
   install_command?: string
   hardening?: boolean
 }
-export interface Session { authenticated: boolean; site_key: string }
+export interface Session { authenticated: boolean; site_key: string; setup?: boolean }
 export interface Settings {
   chat_enabled: boolean
   welcome: string
@@ -49,6 +60,20 @@ export interface Settings {
   allow_media: boolean
   protect_content: boolean
   status_alerts: boolean
+  login_alerts: boolean
+  offline_alerts: boolean
+  recovery_alerts: boolean
+  channels: string[]
+  display: {
+    mini_app: boolean
+    short_name: string
+    smart: boolean
+    minutes: number
+    nickname: boolean
+    username: boolean
+    tgid: boolean
+    reply_hint: boolean
+  }
 }
 export type VisitorState = 'normal' | 'muted' | 'blocked'
 export type Moderation = 'mute_1h' | 'mute_24h' | 'mute_7d' | 'block' | 'clear'
@@ -80,7 +105,7 @@ export function ago(unix: number|null, now: number) {
 }
 export async function api<T>(path: string, body?: object): Promise<T> {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 20000)
+  const timeout = setTimeout(() => controller.abort(), path==='bot'||path==='system' ? 60000 : 20000)
   try {
     const response = await fetch('/ui-api/' + path, {
       method: body ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store',

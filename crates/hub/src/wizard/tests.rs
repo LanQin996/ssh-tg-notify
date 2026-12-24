@@ -87,6 +87,34 @@ fn hub_defaults_https_and_explicit_options() {
 }
 
 #[test]
+fn skip_bot_then_add_it_without_reconfiguring_the_hub() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join("hub.json");
+    simulate(
+        dir,
+        "hub",
+        &[
+            ("notify.example.org:8443", false),
+            ("", true),
+            ("东京", false),
+        ],
+    )
+    .unwrap();
+    assert!(!Config::load(&path).unwrap().telegram_enabled());
+    let original = fs::read(&path).unwrap();
+    assert!(simulate(dir, "bot", &[("", true)]).is_err());
+    assert!(simulate(dir, "bot", &[(TOKEN, true), ("", false), ("", false)]).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    simulate(dir, "bot", &[(TOKEN, true), ("42", false), ("", false)]).unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.telegram_enabled());
+    assert_eq!(cfg.public_url, "https://notify.example.org:8443");
+    assert_eq!(cfg.server_name, "东京");
+    assert_eq!(cfg.chat_id, "42");
+}
+
+#[test]
 fn visitor_requires_hub_and_only_writes_its_own_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

@@ -3,14 +3,18 @@ mod admin;
 mod api;
 mod bootstrap;
 mod bot;
+mod channels;
 mod cli;
 mod config;
+mod control;
 mod database;
 mod nodes;
+mod onboarding;
 mod panel;
 mod presence;
 mod relay;
 mod settings;
+mod snapshots;
 #[cfg(test)]
 mod tests;
 mod turnstile;
@@ -39,15 +43,25 @@ where
     }
 }
 
+#[cfg(test)]
 fn web_services(
     cfg: &config::Config,
     db: database::Db,
     admin_path: &Path,
     visitor_path: &Path,
 ) -> (axum::Router, Option<Arc<visitor::Gate>>) {
+    services(cfg, db, admin_path, visitor_path, None)
+}
+fn services(
+    cfg: &config::Config,
+    db: database::Db,
+    admin_path: &Path,
+    visitor_path: &Path,
+    installed: Option<admin::Admin>,
+) -> (axum::Router, Option<Arc<visitor::Gate>>) {
     let mut app = api::router(db.clone());
     let admin = match admin_path.try_exists() {
-        Ok(false) => None,
+        Ok(false) => installed,
         _ => match ssh_tg_common::read_json::<admin::Admin>(admin_path).and_then(|a| {
             a.validate()?;
             Ok(a)
@@ -61,6 +75,7 @@ fn web_services(
     };
     // An invalid explicit visitor file must not silently select a different key.
     let keys = match visitor_path.try_exists() {
+        _ if !cfg.telegram_enabled() => None,
         Ok(false) => admin.as_ref().map(admin::Admin::turnstile_keys),
         _ => match ssh_tg_common::read_json::<turnstile::Keys>(visitor_path).and_then(|keys| {
             keys.validate()?;
@@ -91,7 +106,7 @@ fn web_services(
     if enabled || panel.is_some() {
         app = app.merge(visitor::router(gate.clone()));
     }
-    if !enabled {
+    if !enabled && cfg.telegram_enabled() {
         eprintln!(
             "未配置有效 Turnstile，暂不转发访客消息。请运行 sudo bash install.sh --setup-visitor。"
         );
@@ -100,7 +115,7 @@ fn web_services(
         app = app.merge(panel);
         eprintln!("已开启管理面板，强制执行密码、动态码与 Turnstile 验证");
     }
-    (app, Some(gate))
+    (app, cfg.telegram_enabled().then_some(gate))
 }
 
 async fn notifications(
@@ -123,7 +138,7 @@ async fn notifications(
 }
 
 async fn serve(
-    cfg: config::Config,
+    base: Option<config::Config>,
     conn: rusqlite::Connection,
     admin_config: std::path::PathBuf,
     visitor_config: std::path::PathBuf,
@@ -142,26 +157,78 @@ async fn serve(
     }
     // Set the grace window before accepting any heartbeat, not in a racing task.
     presence::start_grace(&conn)?;
-    let db = database::Db::new(conn);
-    let (app, gate) = web_services(&cfg, db.clone(), &admin_config, &visitor_config);
-    let mut background = JoinSet::new();
-    let maintenance = db.clone();
-    background.spawn(supervise("数据清理", move || {
-        database::maintain(maintenance.clone())
-    }));
-    let heartbeats = db.clone();
-    background.spawn(supervise("分机监控", move || {
-        presence::monitor(heartbeats.clone())
-    }));
-    let cfg = Arc::new(cfg);
-    background.spawn(supervise("消息投递", move || {
-        notifications(cfg.clone(), db.clone(), gate.clone())
-    }));
-    eprintln!("总控已启动，监听 {address}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await
-        .context("HTTP 服务停止")
+    let mut db = database::Db::for_hub(conn, false);
+    db.extra = !channels::available().is_empty();
+    let reload = db.reload.clone();
+    let (publish, live) = tokio::sync::watch::channel(axum::Router::new());
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        use tower::ServiceExt;
+        let current = live.borrow().clone();
+        async move { current.oneshot(req).await.unwrap() }
+    });
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown());
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    loop {
+        let seed = base.clone();
+        let loaded = db
+            .run(move |c| {
+                let (base, admin) = match seed {
+                    Some(base) => (base, None),
+                    None => match onboarding::installed(c)? {
+                        Some((base, admin)) => (base, Some(admin)),
+                        None => return Ok(None),
+                    },
+                };
+                let profile = control::profile(c, &base, true)?;
+                c.execute(
+                    "UPDATE runtime_flags SET tg=?",
+                    [profile.telegram_enabled()],
+                )?;
+                let tx = c.transaction()?;
+                channels::configure(&tx, &settings::load(&tx).unwrap_or_default())?;
+                tx.commit()?;
+                Ok(Some((profile, admin)))
+            })
+            .await?;
+        let Some((cfg, admin)) = loaded else {
+            let _ = publish.send_replace(onboarding::router(db.clone()));
+            eprintln!("等待 Web 初始化：在终端运行 setup-code https://你的域名");
+            tokio::select! {result=&mut server=>return result.context("HTTP 服务停止"),_=reload.notified()=>continue}
+        };
+        let mut db = db.clone();
+        db.telegram_enabled = cfg.telegram_enabled();
+        db.profile = Some(Arc::new(cfg.clone()));
+        let (app, gate) = services(&cfg, db.clone(), &admin_config, &visitor_config, admin);
+        let _ = publish.send_replace(app);
+        let mut background = JoinSet::new();
+        let maintenance = db.clone();
+        background.spawn(supervise("数据清理", move || {
+            database::maintain(maintenance.clone())
+        }));
+        for name in channels::available() {
+            let extra = db.clone();
+            background.spawn(supervise("扩展通知", move || {
+                channels::worker(extra.clone(), name)
+            }));
+        }
+        if cfg.telegram_enabled() || db.extra {
+            let heartbeats = db.clone();
+            background.spawn(supervise("分机监控", move || {
+                presence::monitor(heartbeats.clone())
+            }));
+        }
+        if cfg.telegram_enabled() {
+            let cfg = Arc::new(cfg);
+            background.spawn(supervise("消息投递", move || {
+                notifications(cfg.clone(), db.clone(), gate.clone())
+            }));
+        } else {
+            eprintln!("Telegram 未启用；可在面板通知中心或使用 --setup-bot 开启通知。");
+        }
+        eprintln!("总控已启动，监听 {address}");
+        tokio::select! {result=&mut server=>return result.context("HTTP 服务停止"),_=reload.notified()=>background.shutdown().await}
+    }
 }
 
 // The scratch container runs this process as PID 1. Listen for Docker's SIGTERM

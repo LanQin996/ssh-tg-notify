@@ -9,7 +9,7 @@ ssh-tg-common.workspace = true
 anyhow.workspace = true
 argon2 = "0.5"
 totp-rs = { version = "5.7", features = ["otpauth"] }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap.workspace = true
 getrandom = { version = "0.3", features = ["std"] }
@@ -22,6 +22,6 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
-[dev-dependencies]
 tempfile.workspace = true

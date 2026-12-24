@@ -25,7 +25,7 @@ notify.example.com {
 	}
 
 	# 可选管理面板 API。纯 CLI 部署可移除 @ui 与 handle @ui。
-	@ui path_regexp ui ^/ui-api/(session|login|logout|overview|logs|settings|visitors(/[1-9][0-9]*/moderate)?|nodes(/[1-9][0-9]*/(pair|rename|revoke))?)$
+	@ui path_regexp ui ^/ui-api/(setup(/finish)?|bot|system|session|login|logout|overview|logs|settings|visitors(/[1-9][0-9]*/moderate)?|nodes(/[1-9][0-9]*/(pair|rename|revoke|policy))?)$
 	handle @ui {
 		reverse_proxy 127.0.0.1:8787 {
 			header_up Host {http.request.hostport}

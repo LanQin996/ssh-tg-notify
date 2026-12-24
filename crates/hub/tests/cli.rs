@@ -40,6 +40,29 @@ impl Hub<'_> {
 }
 
 #[test]
+fn optional_telegram_skips_only_the_install_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub(dir.path());
+    for partial in ["\n42\n42", "123:test\n42\n", "\n\n42"] {
+        hub.run(
+            &["configure"],
+            &format!("https://notify.example.com\n{partial}\nlocal\n"),
+            false,
+        );
+    }
+    hub.run(
+        &["configure"],
+        "https://notify.example.com\n\n\n\nlocal\n",
+        true,
+    );
+    assert!(hub.ok(&["check", "--if-configured"]).contains("跳过"));
+    hub.run(&["check"], "", false);
+    hub.ok(&["init"]);
+    hub.ok(&["init-local", "--out", "agent.json"]);
+    assert!(hub.ok(&["node", "list"]).contains("local"));
+}
+
+#[test]
 fn visitor_keys_can_be_configured_without_an_admin_or_exposing_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub(dir.path());
@@ -142,6 +165,7 @@ fn configure_provision_manage_and_filter_history() {
     assert!(!hub.ok(&["logs", "--days", "7"]).contains("carol"));
     assert!(hub.ok(&["logs", "--node", "2"]).contains("carol"));
     assert_eq!(hub.ok(&["logs", "--limit", "1"]).lines().count(), 2);
-    hub.run(&["logs", "--days", "31"], "", false);
+    hub.ok(&["logs", "--days", "180"]);
+    hub.run(&["logs", "--days", "181"], "", false);
     hub.run(&["logs", "--ip", "not-an-ip"], "", false);
 }

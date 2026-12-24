@@ -195,6 +195,7 @@ pub async fn deliver(
                 .call("sendMessage", json!({"chat_id":chat,"text":item.message}))
                 .await;
             let mut throttle = None;
+            let code = result.as_ref().err().map_or(200, |e| e.code);
             let retry = match result {
                 Ok(_) => None,
                 Err(error) => {
@@ -203,9 +204,27 @@ pub async fn deliver(
                     Some(throttle.unwrap_or_else(|| (1u64 << item.attempts.min(8)).max(2)))
                 }
             };
-            db.run(move |c| match source {
-                Source::Login => database::record_delivery(c, item.seq, retry),
-                Source::Presence => presence::record_delivery(c, item.seq, retry),
+            db.run(move |c| {
+                let tx = c.transaction()?;
+                let (table, kind) = match source {
+                    Source::Login => ("logins", "登录"),
+                    Source::Presence => ("presence_outbox", "上下线"),
+                };
+                let node = tx
+                    .query_row(
+                        &format!("SELECT node FROM {table} WHERE seq=?"),
+                        [item.seq],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok();
+                match source {
+                    Source::Login => database::record_delivery(&tx, item.seq, retry)?,
+                    Source::Presence => presence::record_delivery(&tx, item.seq, retry)?,
+                }
+                crate::control::track(&tx, "send", code)?;
+                crate::control::history(&tx, "Telegram", kind, code, retry, node)?;
+                tx.commit()?;
+                Ok(())
             })
             .await?;
             if let Some(seconds) = throttle {

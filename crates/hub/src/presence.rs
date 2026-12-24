@@ -56,13 +56,12 @@ fn scan(db: &Connection, at: i64) -> Result<bool> {
            AND seen<?2 AND NOT EXISTS (SELECT 1 FROM presence_down WHERE node=nodes.id)",
         params![at, at - STALE],
     )?;
-    if changed > 0 {
-        tx.execute(
-            "INSERT OR IGNORE INTO presence_down(node,last_seen,notify)
-             SELECT id,seen,1 FROM nodes WHERE revoked=0 AND secret_hash IS NOT NULL AND seen<?",
-            [at - STALE],
-        )?;
-    }
+    // Track the outage even when only recovery notifications are enabled.
+    tx.execute(
+        "INSERT OR IGNORE INTO presence_down(node,last_seen,notify)
+         SELECT id,seen,1 FROM nodes WHERE revoked=0 AND secret_hash IS NOT NULL AND seen<?",
+        [at - STALE],
+    )?;
     tx.commit()?;
     Ok(changed > 0)
 }
@@ -88,11 +87,13 @@ pub async fn monitor(db: Db) -> Result<()> {
     }
 }
 
-pub fn heartbeat(db: &Connection, digest: &str, host: &Host) -> Result<bool> {
-    heartbeat_at(db, digest, host, now())
-}
-
-fn heartbeat_at(db: &Connection, digest: &str, host: &Host, at: i64) -> Result<bool> {
+pub fn heartbeat_at(
+    db: &Connection,
+    digest: &str,
+    host: &Host,
+    at: i64,
+    notify: bool,
+) -> Result<bool> {
     // Read the previous timestamp and commit the heartbeat and both possible
     // transitions together. In particular, don't lose a gap between two scans.
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -107,6 +108,7 @@ fn heartbeat_at(db: &Connection, digest: &str, host: &Host, at: i64) -> Result<b
         return Ok(false);
     };
     if let Some(seen) = previous
+        && notify
         && outage != Some(false)
         && (outage.is_some() || seen < at - STALE)
         && settings::load(&tx).is_ok_and(|prefs| prefs.status_alerts)

@@ -120,6 +120,15 @@ async fn panel_filters_validate_settings_and_isolate_visitors() -> Result<()> {
         ("verify_hours", json!(99)),
         ("max_per_minute", json!(0)),
         ("dedup_seconds", json!(-1)),
+        (
+            "display",
+            json!({"mini_app":true,"short_name":"https://invalid.test"}),
+        ),
+        ("display", json!({"minutes":61})),
+        (
+            "display",
+            json!({"nickname":false,"username":false,"tgid":false}),
+        ),
         ("welcome", json!("字".repeat(501))),
         ("bogus", json!(true)),
     ] {
@@ -128,6 +137,8 @@ async fn panel_filters_validate_settings_and_isolate_visitors() -> Result<()> {
         assert_eq!(post("settings", invalid).await?.status(), 400);
     }
     data["welcome"] = json!("你好，欢迎联系！");
+    data["display"]["mini_app"] = json!(true);
+    data["display"]["short_name"] = json!("visitors");
     assert_eq!(
         post("settings", data.clone())
             .await?

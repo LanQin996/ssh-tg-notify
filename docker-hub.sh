@@ -8,14 +8,14 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 usage() {
     printf '%s\n' '用法：sudo bash docker-hub.sh [--start|--update|--status|--logs|--check|--stop]' \
-        '      sudo bash docker-hub.sh --setup-admin|--setup-visitor|--reconfigure' \
+        '      sudo bash docker-hub.sh --setup-bot|--setup-admin|--setup-visitor|--reconfigure' \
         '      sudo bash docker-hub.sh --migrate-systemd  # 旧版主控迁移，保留本机 Agent'
 }
 mode=${1:---start}
 (( $# <= 1 )) || { usage; exit 2; }
 case "$mode" in
     -h|--help) usage; exit 0 ;;
-    --start|--update|--stop|--logs|--status|--check|--setup-admin|--setup-visitor|--reconfigure|--migrate-systemd) ;;
+    --start|--update|--stop|--logs|--status|--check|--setup-bot|--setup-admin|--setup-visitor|--reconfigure|--migrate-systemd) ;;
     *) usage; exit 2 ;;
 esac
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Docker 主控需要 x86_64 Linux。'
@@ -55,6 +55,9 @@ if [[ $mode == --stop ]]; then
     compose down
     printf '已停止主控，保留 runtime/ 下的配置和数据库。\n'
     exit 0
+fi
+if [[ ! -s $config/hub.json ]] && docker volume inspect "${project}_web-state" >/dev/null 2>&1; then
+    fail '检测到独立 Web 数据卷，拒绝创建另一套主控。请使用 docker compose up -d 并在面板管理；更新前请先备份数据卷。'
 fi
 if [[ $mode == --migrate-systemd ]]; then
     [[ -d /run/systemd/system && -s /etc/ssh-tg/hub.json && -s /var/lib/$hub/hub.db ]] || fail '未检测到旧版 systemd 主控。'
@@ -168,9 +171,9 @@ if [[ $mode == --migrate-systemd ]]; then
         if [[ -s $source_file ]]; then install -m 0600 -o 10001 -g 10001 "$source_file" "$stage/$name.json"; fi
     done
 elif [[ $mode == --start && ! -s $stage/hub.json ]]; then
-    printf '首次初始化主控：请准备 HTTPS 域名和机器人配置。\n'
+    printf '首次初始化主控：请准备 HTTPS 域名。Telegram 可稍后运行 --setup-bot 配置。\n'
     wizard hub
-    read -r -p '启用方式：1 管理面板和私聊，2 仅私聊，3 仅 SSH 通知 [1]：' choice
+    read -r -p '附加配置：1 管理面板和私聊验证，2 仅私聊验证，3 跳过（只用 CLI 管理）[1]：' choice
     case ${choice:-1} in
         1) wizard admin ;;
         2) wizard visitor ;;
@@ -181,6 +184,7 @@ elif [[ ! -s $stage/hub.json ]]; then
     fail '请先运行 sudo bash docker-hub.sh 初始化。'
 else
     case $mode in
+        --setup-bot) wizard bot ;;
         --setup-admin) wizard admin ;;
         --setup-visitor) wizard visitor ;;
         --reconfigure) wizard hub ;;
@@ -230,7 +234,7 @@ compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 90 
 compose exec -T hub "$bin" status
 rollback=0
 printf 'Docker 主控已就绪。反向代理上游：http://127.0.0.1:8787。配置和数据：%s\n' "$root"
-printf '测试 Telegram：sudo bash docker-hub.sh --check\n'
+printf '配置 Telegram：sudo bash docker-hub.sh --setup-bot；配置后测试：sudo bash docker-hub.sh --check\n'
 if [[ $mode == --migrate-systemd ]]; then
     printf '已停用原 systemd 主控，保留宿主机 Agent、Fail2ban 和旧数据。请勿同时启动两个主控。\n'
 else

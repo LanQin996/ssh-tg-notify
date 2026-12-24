@@ -4,13 +4,18 @@ use serde_json::Value;
 use ssh_tg_common::{label, origin, read_json};
 use std::{io::BufRead, path::Path};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub public_url: String,
+    #[serde(default)]
     pub bot_token: String,
+    #[serde(default)]
     pub admin_id: i64,
+    #[serde(default)]
     pub chat_id: String,
     pub server_name: String,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Config {
@@ -41,9 +46,12 @@ impl Config {
         };
         let public_url = origin(&field("public_url")?, false)?;
         let bot_token = field("bot_token")?;
-        let admin_id = field("admin_id")?
-            .parse()
-            .context("管理员 ID 必须是正整数")?;
+        let owner = field("admin_id")?;
+        let admin_id = if bot_token.is_empty() && owner.is_empty() {
+            0
+        } else {
+            owner.parse().context("管理员 ID 必须是正整数")?
+        };
         let chat_id = field("chat_id")?;
         let mut server_name = field("server_name")?;
         if server_name.is_empty() {
@@ -58,13 +66,26 @@ impl Config {
             admin_id,
             chat_id,
             server_name,
+            paused: false,
         };
         config.validate()?;
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn telegram_enabled(&self) -> bool {
+        !self.paused && !self.bot_token.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
         origin(&self.public_url, false)?;
+        ensure!(label(&self.server_name, 128), "无效的服务器名称");
+        if self.bot_token.is_empty() {
+            ensure!(
+                self.admin_id == 0 && self.chat_id.is_empty(),
+                "请配置 Bot Token 或同时留空 Telegram 管理员 ID 和 Chat ID"
+            );
+            return Ok(());
+        }
         let (id, key) = self
             .bot_token
             .split_once(':')
@@ -90,7 +111,6 @@ impl Config {
                         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
             "SSH 通知 Chat ID 不正确"
         );
-        ensure!(label(&self.server_name, 128), "无效的服务器名称");
         Ok(())
     }
 

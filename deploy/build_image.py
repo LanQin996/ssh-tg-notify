@@ -116,6 +116,7 @@ def make_layer(directory):
                      "usr/local/share/ssh-tg", "var", "var/lib"):
             put(layer, name, mode=0o755)
         put(layer, "etc/ssh-tg", mode=0o700, owner=10001)
+        put(layer, "var/lib/ssh-tg-web", mode=0o700, owner=10001)
         put(layer, "var/lib/" + HUB, mode=0o700, owner=10001)
         put(layer, "usr/local/bin/" + HUB, hub, 0o755)
         put(layer, "usr/local/share/ssh-tg/" + AGENT_PACKAGE, agent)

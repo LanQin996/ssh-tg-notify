@@ -12,9 +12,12 @@ services:
     security_opt:
       - no-new-privileges:true
     command: ["run", "--container"]
+    environment:
+      SSH_TG_WEB_DIR: /var/lib/ssh-tg-web
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
+      - web-state:/var/lib/ssh-tg-web
       - ./runtime/config:/etc/ssh-tg:ro,Z
       - ./runtime/data:/var/lib/ssh-tg-hub:rw,Z
     tmpfs:
@@ -31,3 +34,5 @@ services:
       options:
         max-size: "5m"
         max-file: "3"
+volumes:
+  web-state:

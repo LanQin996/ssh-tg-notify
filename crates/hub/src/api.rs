@@ -62,14 +62,39 @@ async fn heartbeat(
     if !host.valid() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let notify = db.telegram_enabled || db.extra;
+    let version = headers
+        .get("x-agent-version")
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        })
+        .map(str::to_owned);
     if !db
-        .run(move |conn| nodes::heartbeat(conn, &digest, &host))
+        .run(move |conn| {
+            let accepted = nodes::heartbeat(conn, &digest, &host, notify)?;
+            if accepted {
+                conn.execute(
+                    "INSERT INTO node_policy(node,version)
+                     SELECT id,? FROM nodes WHERE secret_hash=? AND revoked=0
+                     ON CONFLICT(node) DO UPDATE SET version=excluded.version
+                     WHERE version IS NOT excluded.version",
+                    rusqlite::params![version, digest],
+                )?;
+            }
+            Ok(accepted)
+        })
         .await
         .map_err(failed)?
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    db.ready.notify_one();
+    if notify {
+        db.ready.notify_one();
+    }
     Ok(Json(Ack { accepted: true }))
 }
 
@@ -88,14 +113,15 @@ async fn event(
     if event.occurred_at > now() + 300 {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let notify = db.telegram_enabled;
     match db
-        .run(move |conn| nodes::ingest(conn, &digest, &event))
+        .run(move |conn| nodes::ingest(conn, &digest, &event, notify))
         .await
         .map_err(failed)?
     {
         None => return Err(StatusCode::UNAUTHORIZED),
-        Some(true) => db.ready.notify_one(),
-        Some(false) => (),
+        Some(true) if notify => db.ready.notify_one(),
+        Some(_) => (),
     }
     Ok(Json(Ack { accepted: true }))
 }

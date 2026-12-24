@@ -60,6 +60,7 @@ enum Delivery {
 async fn post(client: &Client, cfg: &AgentConfig, path: &str, body: &impl Serialize) -> Delivery {
     let response = client
         .post(format!("{}/api/v1/{path}", cfg.hub_url))
+        .header("X-Agent-Version", env!("CARGO_PKG_VERSION"))
         .bearer_auth(&cfg.credential)
         .json(body)
         .send()

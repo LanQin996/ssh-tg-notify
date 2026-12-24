@@ -33,15 +33,23 @@ async fn restricted(gate: &Gate, uid: i64) -> bool {
 
 async fn mock() -> (Telegram, mpsc::UnboundedReceiver<Value>) {
     let (capture, messages) = mpsc::unbounded_channel();
+    let ids = Arc::new(std::sync::atomic::AtomicI64::new(30));
     let mut app = Router::new();
-    for method in ["answerCallbackQuery", "sendMessage", "copyMessage"] {
+    for method in [
+        "answerCallbackQuery",
+        "sendMessage",
+        "copyMessage",
+        "editMessageReplyMarkup",
+    ] {
         let capture = capture.clone();
+        let ids = ids.clone();
         app = app.route(
             &format!("/{method}"),
             post(move |Json(mut body): Json<Value>| {
                 body["method"] = json!(method);
                 capture.send(body).unwrap();
-                async { Json(json!({"ok":true,"result":{"message_id":30}})) }
+                let mid = ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Json(json!({"ok":true,"result":{"message_id":mid}})) }
             }),
         );
     }
@@ -71,6 +79,122 @@ fn stable_fingerprints_do_not_include_transport_or_commands() {
 }
 
 #[tokio::test]
+async fn compact_messages_move_only_the_matching_keyboard_and_preserve_replies() -> Result<()> {
+    let gate = fixture().await;
+    let (tg, mut messages) = mock().await;
+    let (tx, rx) = mpsc::channel(4);
+    let worker = tokio::spawn(bot::deliver(gate.db.clone(), tg.clone(), "42".into(), rx));
+    let msg = |id: i64, uid: i64| json!({"update_id":id,"message":{"message_id":id,"chat":{"type":"private","id":uid},"from":{"id":uid,"first_name":"小蓝","username":"blue_test"},"text":format!("message-{id}")}});
+    for (id, uid, full) in [
+        (1, 101, true),
+        (2, 101, false),
+        (3, 102, true),
+        (4, 101, true),
+    ] {
+        process(&gate, &tx, &msg(id, uid)).await?;
+        let copy = messages.try_recv()?;
+        assert_eq!(copy["reply_markup"], cards::folded());
+        assert_eq!(copy["text"].as_str().unwrap().contains("@blue_test"), full);
+        if matches!(id, 2 | 4) {
+            let edit = messages.try_recv()?;
+            assert_eq!(edit["method"], "editMessageReplyMarkup");
+            assert_eq!(edit["message_id"], if id == 2 { 30 } else { 31 });
+            assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+        }
+    }
+    gate.db
+        .run(|c| {
+            assert_eq!(database::destination(c, SCOPE, 30)?, Some(101));
+            assert_eq!(database::destination(c, SCOPE, 31)?, Some(101));
+            assert_eq!(database::destination(c, SCOPE, 33)?, Some(102));
+            let prefs = settings::load(c)?;
+            assert!(!cards::prepare(c, SCOPE, 101, &prefs.display, now() + 301)?.compact);
+            Ok(())
+        })
+        .await?;
+    for action in ["manage", "collapse", "manage", "mute_1h"] {
+        let mut query = callback(action);
+        query["message"]["message_id"] = json!(34);
+        handle_callback(&gate, &tg, &json!({"update_id":9,"callback_query":query})).await?;
+        let ack = messages.try_recv()?;
+        assert_eq!(ack["method"], "answerCallbackQuery");
+        let edit = messages.try_recv()?;
+        assert_eq!(edit["message_id"], 34);
+        assert_eq!(
+            edit["reply_markup"],
+            if action == "manage" {
+                controls()
+            } else {
+                cards::folded()
+            }
+        );
+    }
+    assert!(restricted(&gate, 101).await);
+    assert!(!restricted(&gate, 102).await);
+    let mut command = msg(11, 42);
+    command["message"]["text"] = json!("/manage");
+    command["message"]["reply_to_message"] = json!({"message_id":30});
+    process(&gate, &tx, &command).await?;
+    let menu = messages.try_recv()?;
+    assert_eq!(menu["method"], "editMessageReplyMarkup");
+    assert_eq!(menu["message_id"], 34);
+    assert!(messages.try_recv().is_err());
+    drop(tx);
+    worker.await??;
+    Ok(())
+}
+
+#[test]
+fn mini_links_are_bound_to_the_bot_scope_and_work_on_media() -> Result<()> {
+    let mut db = database::open(Path::new(":memory:"))?;
+    let mut prefs = Settings::default();
+    prefs.display.mini_app = true;
+    prefs.display.short_name = "visitors".to_owned();
+    let msg = json!({"from":{"first_name":"蓝🌊","username":"blue_test"},"text":"hello"});
+    assert!(
+        cards::prepare(&db, SCOPE, 101, &prefs.display, now())?
+            .url
+            .is_none()
+    );
+    db.execute("UPDATE console SET username='demo_bot'", [])?;
+    let card = cards::prepare(&db, SCOPE, 101, &prefs.display, now())?;
+    let copy = compose_for(&msg, 101, 42, None, &prefs, &card);
+    assert!(copy.body["reply_markup"].is_null());
+    let url = copy.body["entities"][2]["url"].as_str().unwrap();
+    assert!(url.starts_with("https://t.me/demo_bot/visitors?startapp="));
+    assert!(url.ends_with("&mode=compact"));
+    cards::commit(
+        &mut db,
+        SCOPE,
+        1,
+        (10, 101),
+        card,
+        cards::Identity::read(&msg),
+    )?;
+    let next = cards::prepare(&db, SCOPE, 101, &prefs.display, now())?;
+    assert!(next.compact);
+    let media = compose_for(
+        &json!({"from":{"first_name":"蓝🌊"},"photo":[{}],"caption":"image"}),
+        101,
+        42,
+        None,
+        &prefs,
+        &next,
+    );
+    assert!(media.body["reply_markup"].is_null());
+    assert_eq!(media.body["caption_entities"][1]["url"], url);
+    assert_ne!(
+        cards::prepare(&db, "123-50", 101, &prefs.display, now())?.url,
+        next.url
+    );
+    assert_ne!(
+        cards::prepare(&db, SCOPE, 102, &prefs.display, now())?.url,
+        next.url
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn welcome_media_policy_and_private_admin_buttons() {
     let gate = fixture().await;
     let prefs = Settings {
@@ -92,7 +216,8 @@ async fn welcome_media_policy_and_private_admin_buttons() {
         let copy = compose(&msg, 101, 42, None, &prefs);
         assert_eq!(copy.body["chat_id"], 42);
         assert_eq!(copy.body["protect_content"], true);
-        let keys = &copy.body["reply_markup"]["inline_keyboard"];
+        assert_eq!(copy.body["reply_markup"], cards::folded());
+        let keys = &controls()["inline_keyboard"];
         let actions: Vec<_> = keys
             .as_array()
             .unwrap()
@@ -102,7 +227,9 @@ async fn welcome_media_policy_and_private_admin_buttons() {
             .collect();
         assert_eq!(
             actions,
-            ["info", "block", "clear", "mute_1h", "mute_24h", "mute_7d"]
+            [
+                "info", "block", "clear", "mute_1h", "mute_24h", "mute_7d", "collapse"
+            ]
         );
         let reply = compose(&msg, 42, 42, Some(101), &prefs);
         assert_eq!(reply.body["protect_content"], true);

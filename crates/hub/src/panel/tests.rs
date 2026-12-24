@@ -123,6 +123,109 @@ fn db() -> Db {
 }
 
 #[tokio::test]
+async fn panel_stays_available_without_telegram_but_visitor_verification_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("admin.json");
+    ssh_tg_common::write_json(&path, &admin()).unwrap();
+    let cfg =
+        crate::config::Config::from_input(&b"https://notify.example.org\n\n\n\nlocal\n"[..], None)
+            .unwrap();
+    let db = Db::for_hub(database::open(Path::new(":memory:")).unwrap(), false);
+    let (app, gate) = crate::web_services(&cfg, db, &path, &dir.path().join("visitor.json"));
+    assert!(gate.is_none());
+    let browser = Browser {
+        base: listen(app).await,
+        http: http_client().unwrap(),
+    };
+    for path in ["/", "/ui-api/session"] {
+        assert_eq!(browser.get(path).send().await.unwrap().status(), 200);
+    }
+    assert_eq!(browser.get("/?verify").send().await.unwrap().status(), 404);
+    assert_eq!(
+        browser
+            .post("/?verify")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn bot_binding_checks_delivery_before_commit_and_does_not_echo_token() -> Result<()> {
+    let mock = listen(
+        Router::new()
+            .route(
+                "/getMe",
+                post(|| async { Json(json!({"ok":true,"result":{"username":"fixture_bot"}})) }),
+            )
+            .route(
+                "/getWebhookInfo",
+                post(|| async { Json(json!({"ok":true,"result":{"url":""}})) }),
+            )
+            .route(
+                "/sendMessage",
+                post(|Json(msg): Json<Value>| async move {
+                    if msg["chat_id"] == "-100" {
+                        Json(json!({"ok":false,"error_code":403}))
+                    } else {
+                        Json(json!({"ok":true,"result":{"message_id":1}}))
+                    }
+                }),
+            ),
+    )
+    .await;
+    let cfg =
+        crate::config::Config::from_input(&b"https://notify.example.org\n\n\n\nhub\n"[..], None)?;
+    let c = database::open(Path::new(":memory:"))?;
+    crate::control::profile(&c, &cfg, true)?;
+    let mut db = Db::for_hub(c, false);
+    db.profile = Some(Arc::new(cfg.clone()));
+    let mut p = Panel::new(admin(), db.clone(), ORIGIN)?;
+    p.mock_bot = Some(crate::bot::Telegram::mock(mock));
+    let session = random_hex()?;
+    p.sessions
+        .lock()
+        .await
+        .insert(sha256(&session), Instant::now() + Duration::from_secs(60));
+    let browser = Browser {
+        http: http_client()?,
+        base: listen(routes(Arc::new(p), cfg.scope(), 0)).await,
+    };
+    let cookie = format!("{COOKIE}={session}");
+    let send = |chat: &str, code: String| {
+        browser.post("/ui-api/bot").header(header::COOKIE,&cookie)
+        .json(&json!({"action":"save","bot_token":"123:test","admin_id":"42","chat_id":chat,"code":code})).send()
+    };
+    let at = now();
+    let first = otp().generate(at as u64);
+    let second = otp().generate((at + 30) as u64);
+    assert_eq!(send("42", "invalid".into()).await?.status(), 403);
+    let failed = send("-100", first).await?;
+    assert_eq!(failed.status(), 400);
+    assert!(!failed.text().await?.contains("123:test"));
+    let base = cfg.clone();
+    assert!(
+        db.run(move |c| Ok(crate::control::profile(c, &base, false)?
+            .bot_token
+            .is_empty()))
+            .await?
+    );
+    let ok = send("42", second.clone()).await?;
+    assert_eq!(ok.status(), 200);
+    assert!(!ok.text().await?.contains("123:test"));
+    assert_eq!(send("42", second).await?.status(), 403);
+    tokio::time::timeout(Duration::from_secs(1), db.reload.notified()).await?;
+    assert!(
+        db.run(move |c| Ok(crate::control::profile(c, &cfg, true)?.telegram_enabled()))
+            .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn agent_router_without_admin_exposes_no_browser_routes() {
     let base = listen(api::router(db())).await;
     let http = http_client().unwrap();
@@ -172,6 +275,8 @@ async fn public_site_key_only_and_no_guest_access_to_private_routes() {
     for path in [
         "/ui-api/overview",
         "/ui-api/logs",
+        "/ui-api/system",
+        "/ui-api/bot",
         "/ui-api/settings",
         "/ui-api/visitors",
     ] {
@@ -185,6 +290,9 @@ async fn public_site_key_only_and_no_guest_access_to_private_routes() {
         "/ui-api/nodes/1/pair",
         "/ui-api/nodes/1/rename",
         "/ui-api/nodes/1/revoke",
+        "/ui-api/nodes/1/policy",
+        "/ui-api/bot",
+        "/ui-api/system",
         "/ui-api/settings",
         "/ui-api/visitors/101/moderate",
     ] {

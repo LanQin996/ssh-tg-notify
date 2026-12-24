@@ -56,18 +56,44 @@ fn run(
         ensure!(!value.contains(['\n', '\r']), "每个配置项只能输入一行");
         Ok(value)
     };
-    if mode == "hub" {
-        let domain = ask("总控域名（例如 notify.example.com）：", false)?;
+    if matches!(mode, "hub" | "bot") {
+        let existing = if mode == "bot" {
+            Some(Config::load(config_path)?)
+        } else {
+            None
+        };
+        let domain = match &existing {
+            Some(cfg) => cfg.public_url.clone(),
+            None => ask("总控域名（例如 notify.example.com）：", false)?,
+        };
         let domain = domain.trim();
         let prefix = if domain.contains("://") {
             ""
         } else {
             "https://"
         };
-        let token = ask("Telegram Bot Token（不回显）：", true)?;
-        let owner = ask("管理员 Telegram 数字 ID：", false)?;
-        let chat = ask("SSH 通知 Chat ID（回车使用管理员 ID）：", false)?;
-        let name = ask("服务器名称（回车使用「主控」）：", false)?;
+        let token = if existing.is_some() {
+            let token = ask("Telegram Bot Token（不回显）：", true)?;
+            ensure!(!token.trim().is_empty(), "Bot Token 不能为空");
+            token
+        } else {
+            ask(
+                "Telegram Bot Token（不回显，回车跳过，稍后用 --setup-bot 配置）：",
+                true,
+            )?
+        };
+        let (owner, chat) = if token.trim().is_empty() {
+            (String::new(), String::new())
+        } else {
+            (
+                ask("管理员 Telegram 数字 ID：", false)?,
+                ask("SSH 通知 Chat ID（回车使用管理员 ID）：", false)?,
+            )
+        };
+        let name = match existing {
+            Some(cfg) => cfg.server_name,
+            None => ask("服务器名称（回车使用「主控」）：", false)?,
+        };
         let chat = if chat.trim().is_empty() {
             &owner
         } else {
@@ -85,7 +111,7 @@ fn run(
     }
     ensure!(
         matches!(mode, "admin" | "visitor"),
-        "初始化模式须为 hub、admin 或 visitor"
+        "初始化模式须为 hub、bot、admin 或 visitor"
     );
     let cfg = Config::load(config_path)?;
     let hostname = reqwest::Url::parse(&cfg.public_url)?;

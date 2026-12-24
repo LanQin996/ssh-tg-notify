@@ -6,9 +6,12 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use ssh_tg_common::sha256;
+use ssh_tg_common::{now, sha256, timestamp};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
+
+mod cards;
+mod feedback;
 
 struct Outgoing {
     method: &'static str,
@@ -85,7 +88,7 @@ fn challenge(gate: &Gate, uid: i64, settings: &Settings) -> Outgoing {
     let mut prompt = text(
         uid,
         &format!(
-            "{}\n\n为防止垃圾消息，请先在 Telegram 内完成人机验证。\n通过后请重新发送消息，{} 小时内无需重复验证。消息、用户 ID 和用户名将转给管理员。",
+            "{}\n\n⏳ 等待人机验证\n① 点击下方按钮，在 Telegram 内完成验证。\n② 返回此对话，看到「验证已通过」后发送你的问题。\n\n验证前的消息不会转发，请在通过后重新发送。验证有效期为 {} 小时。\n管理员会看到你的消息、昵称、公开用户名和 ID。",
             welcome(settings),
             settings.verify_hours
         ),
@@ -93,6 +96,14 @@ fn challenge(gate: &Gate, uid: i64, settings: &Settings) -> Outgoing {
     prompt.body["reply_markup"] =
         json!({"inline_keyboard":[[{"text":"开始人机验证","web_app":{"url":gate.url()}}]]});
     prompt
+}
+
+fn how_to_send(media: bool) -> &'static str {
+    if media {
+        "直接在这里发送文字、图片、视频、语音或文件。"
+    } else {
+        "请直接在这里发送文字，暂不支持媒体消息。"
+    }
 }
 
 fn controls() -> Value {
@@ -104,10 +115,12 @@ fn controls() -> Value {
          {"text":"解除限制","callback_data":"clear"}],
         [{"text":"禁言 1 小时","callback_data":"mute_1h"},
          {"text":"禁言 24 小时","callback_data":"mute_24h"},
-         {"text":"禁言 7 天","callback_data":"mute_7d"}]
+         {"text":"禁言 7 天","callback_data":"mute_7d"}],
+        [{"text":"收起","callback_data":"collapse"}]
     ]})
 }
 
+#[cfg(test)]
 fn compose(
     msg: &Value,
     uid: i64,
@@ -115,24 +128,38 @@ fn compose(
     destination: Option<i64>,
     settings: &Settings,
 ) -> Outgoing {
+    compose_for(
+        msg,
+        uid,
+        admin,
+        destination,
+        settings,
+        &cards::Card::default(),
+    )
+}
+
+fn compose_for(
+    msg: &Value,
+    uid: i64,
+    admin: i64,
+    destination: Option<i64>,
+    settings: &Settings,
+    card: &cards::Card,
+) -> Outgoing {
     let content = msg["text"].as_str().unwrap_or_default();
     match command(content) {
         "/start" | "/help" => {
             if uid == admin {
                 return text(
                     uid,
-                    "直接回复访客消息即可转达。使用消息下方按钮管理访客。SSH 提醒不会转给访客。\n/id 查看自己的数字 ID。",
+                    "管理员使用说明\n\n① 左滑访客消息或长按选择「回复」，输入内容即可转达。\n② 点击昵称查看资料，点击带链接的 TGID 或「管理」打开访客窗口。\n③ 未配置 Mini App 时，在该访客最新消息下点击「管理访客」展开操作。也可回复访客消息发送 /manage。\n\n直接发消息或回复 SSH 提醒都不会转给访客。\n/id 查看自己的数字 ID。",
                 );
             }
-            let instructions = if settings.allow_media {
-                "发送文字、图片、视频、语音或文件联系管理员。"
-            } else {
-                "目前仅接受文字消息。"
-            };
+            let instructions = how_to_send(settings.allow_media);
             return text(
                 uid,
                 &format!(
-                    "{}\n\n{instructions}消息、用户 ID 和用户名将转交管理员。\n/id 查看自己的数字 ID。",
+                    "{}\n\n✅ 验证已通过，可以联系管理员。\n{instructions}验证前发过的内容需要重发。管理员的回复会出现在这个对话里。\n\n管理员会看到你的消息、昵称、公开用户名和 ID。\n/help 查看说明 · /id 查看自己的 ID。",
                     welcome(settings)
                 ),
             );
@@ -151,7 +178,7 @@ fn compose(
         let Some(to) = destination.filter(|id| *id > 0 && *id != admin) else {
             return text(
                 admin,
-                "未发送。请使用「回复」功能回复 30 天内的访客消息，不要回复 SSH 提醒。",
+                "未发送。请找到 30 天内的访客消息，长按或右键选择「回复」，再输入内容发送。直接发给机器人或回复 SSH 提醒都不会转给访客。",
             );
         };
         let mut reply = Outgoing {
@@ -164,13 +191,7 @@ fn compose(
         }
         return reply;
     }
-    let username = msg["from"]["username"]
-        .as_str()
-        .map(|s| format!("@{s}"))
-        .unwrap_or_else(|| "未设置".into());
-    let header = format!(
-        "💬 收到访客消息\n━━━━━━━━━━━━━━━━━━\n👤 用户：{username}\n🆔 ID：{uid}\n━━━━━━━━━━━━━━━━━━\n\n"
-    );
+    let (header, links) = cards::Identity::read(msg).label(uid, &settings.display, card);
     let body = if content.is_empty() {
         msg["caption"].as_str().unwrap_or("")
     } else {
@@ -189,7 +210,15 @@ fn compose(
     } else {
         text(admin, &combined)
     };
-    outbound.body["reply_markup"] = controls();
+    if card.url.is_none() {
+        outbound.body["reply_markup"] = cards::folded();
+    }
+    let entities = if content.is_empty() {
+        "caption_entities"
+    } else {
+        "entities"
+    };
+    outbound.body[entities] = links;
     if settings.protect_content {
         outbound.body["protect_content"] = json!(true);
     }
@@ -212,9 +241,11 @@ fn callback_target(query: &Value, gate: &Gate) -> Option<(i64, &'static str)> {
         return None;
     }
     let mid = msg["message_id"].as_i64().filter(|id| *id > 0)?;
-    let action = ["info", "block", "clear", "mute_1h", "mute_24h", "mute_7d"]
-        .into_iter()
-        .find(|a| query["data"] == *a)?;
+    let action = [
+        "manage", "collapse", "info", "block", "clear", "mute_1h", "mute_24h", "mute_7d",
+    ]
+    .into_iter()
+    .find(|a| query["data"] == *a)?;
     Some((mid, action))
 }
 
@@ -234,6 +265,9 @@ async fn moderate(gate: &Gate, query: &Value) -> Result<(String, bool)> {
             };
             if action == "info" {
                 return Ok((settings::visitor_info(conn, &scope, uid)?, true));
+            }
+            if matches!(action, "manage" | "collapse") {
+                return Ok((String::new(), false));
             }
             settings::moderate(conn, &scope, admin, uid, action)?;
             let result = match action {
@@ -275,6 +309,21 @@ async fn handle_callback(gate: &Gate, telegram: &Telegram, update: &Value) -> Re
             telegram.call("answerCallbackQuery", payload),
         )
         .await;
+        if !alert && let Some((mid, action)) = callback_target(query, gate) {
+            let keyboard = if action == "manage" {
+                controls()
+            } else {
+                cards::close(gate, mid).await?
+            };
+            let _ = timeout(
+                Duration::from_secs(3),
+                telegram.call(
+                    "editMessageReplyMarkup",
+                    cards::markup(gate.admin, mid, keyboard),
+                ),
+            )
+            .await;
+        }
     }
     Ok(())
 }
@@ -294,6 +343,7 @@ async fn process(gate: &Gate, tx: &Mailbox, update: &Value) -> Result<Option<Fai
     let msg = &update["message"];
     let mut mapping = None;
     let mut notice = None;
+    let mut card = cards::Card::default();
     if let Some(uid) = sender(msg) {
         // Gate before compose, including media and commands. Do not save the
         // original text/file, defer it, or ever route an unverified update.
@@ -320,8 +370,12 @@ async fn process(gate: &Gate, tx: &Mailbox, update: &Value) -> Result<Option<Fai
             let key = scope.to_owned();
             db.run(move |conn| database::commit_update(conn, &key, next, None))
                 .await?;
-            if let Some(prompt) = prompt {
-                let _ = bot::send(tx, prompt.method, prompt.body).await;
+            if let Some(prompt) = prompt
+                && let Ok(sent) = bot::send(tx, prompt.method, prompt.body).await
+                && admission == Decision::Challenge
+                && let Some(mid) = sent["message_id"].as_i64().filter(|mid| *mid > 0)
+            {
+                feedback::remember(gate, uid, mid).await?;
             }
             return Ok(None);
         }
@@ -342,7 +396,48 @@ async fn process(gate: &Gate, tx: &Mailbox, update: &Value) -> Result<Option<Fai
                 }
                 _ => (None, false),
             };
-        let mut outbound = compose(msg, uid, admin, destination, &settings);
+        if uid == admin && command(msg["text"].as_str().unwrap_or_default()) == "/manage" {
+            let key = scope.to_owned();
+            let target = db
+                .run(move |c| {
+                    database::commit_update(c, &key, next, None)?;
+                    let Some(visitor) = destination else {
+                        return Ok(None);
+                    };
+                    cards::latest(c, &key, visitor)
+                })
+                .await?;
+            if let Some(mid) = target
+                && bot::send(
+                    tx,
+                    "editMessageReplyMarkup",
+                    cards::markup(admin, mid, controls()),
+                )
+                .await
+                .is_ok()
+            {
+                return Ok(None);
+            }
+            let _ = bot::send(
+                tx,
+                "sendMessage",
+                text(
+                    admin,
+                    "请对最近 30 天内的访客消息使用「回复」发送 /manage，或在面板管理访客。",
+                )
+                .body,
+            )
+            .await;
+            return Ok(None);
+        }
+        if uid != admin {
+            let display = settings.display.clone();
+            let key = scope.to_owned();
+            card = db
+                .run(move |c| cards::prepare(c, &key, uid, &display, now()))
+                .await?;
+        }
+        let mut outbound = compose_for(msg, uid, admin, destination, &settings, &card);
         if restricted && outbound.body["chat_id"] != uid {
             outbound = text(uid, "未发送。该访客已被拉黑或禁言，请先解除限制。");
         }
@@ -374,15 +469,60 @@ async fn process(gate: &Gate, tx: &Mailbox, update: &Value) -> Result<Option<Fai
         }
     }
     let key = scope.to_owned();
-    db.run(move |conn| database::commit_update(conn, &key, next, mapping))
-        .await?;
+    let previous = card.previous;
+    if let Some(route) = mapping {
+        let identity = cards::Identity::read(msg);
+        db.run(move |conn| cards::commit(conn, &key, next, route, card, identity))
+            .await?;
+    } else {
+        db.run(move |conn| database::commit_update(conn, &key, next, None))
+            .await?;
+    }
+    // Only acknowledge an actual delivery after the reply mapping is durable.
+    if let Some((_, visitor)) = mapping
+        && feedback::first_delivery(gate, visitor).await?
+    {
+        notice = Some(text(
+            visitor,
+            "✅ 消息已转交管理员。\n回复会出现在这里，你也可以继续发送补充信息，无需重复发送。",
+        ));
+    }
     if let Some(notice) = notice {
         let _ = bot::send(tx, notice.method, notice.body).await;
+    }
+    if let (Some((mid, _)), Some(old)) = (mapping, previous)
+        && mid != old
+    {
+        // An edit failure must never replay an already delivered message.
+        let remove = cards::markup(admin, old, json!({"inline_keyboard":[]}));
+        let _ = timeout(
+            Duration::from_secs(3),
+            bot::send(tx, "editMessageReplyMarkup", remove),
+        )
+        .await;
     }
     Ok(None)
 }
 
 pub async fn poll(telegram: Telegram, tx: Mailbox, gate: Arc<Gate>) -> Result<()> {
+    tokio::try_join!(
+        feedback::run(&gate, &tx),
+        poll_updates(telegram, tx.clone(), gate.clone())
+    )?;
+    Ok(())
+}
+
+async fn poll_updates(telegram: Telegram, tx: Mailbox, gate: Arc<Gate>) -> Result<()> {
+    if let Ok(me) = telegram.call("getMe", json!({})).await
+        && let Some(name) = me["username"].as_str().map(str::to_owned)
+    {
+        gate.db
+            .run(move |c| {
+                c.execute("UPDATE console SET username=? WHERE id=1", [name])?;
+                Ok(())
+            })
+            .await?;
+    }
     loop {
         let key = gate.scope.clone();
         let offset = gate
@@ -395,6 +535,10 @@ pub async fn poll(telegram: Telegram, tx: Mailbox, gate: Arc<Gate>) -> Result<()
                 json!({"offset":offset,"timeout":30,"limit":20,"allowed_updates":["message","callback_query"]}),
             )
             .await;
+        let status = updates.as_ref().err().map_or(200, |e| e.code);
+        gate.db
+            .run(move |c| crate::control::track(c, "poll", status))
+            .await?;
         match updates {
             Ok(batch) => {
                 for update in batch.as_array().context("Telegram 轮询返回格式错误")? {
@@ -494,6 +638,45 @@ mod tests {
             assert_eq!(outgoing.body["chat_id"], 222);
         }
     }
+    #[test]
+    fn visitor_display_name_and_handle_are_distinct_and_link_by_uid() {
+        let settings = Settings::default();
+        let plain = compose(
+            &json!({"text":"你好","from":{"first_name":"小蓝🌊","last_name":"同学"}}),
+            101,
+            42,
+            None,
+            &settings,
+        );
+        let text = plain.body["text"].as_str().unwrap();
+        assert!(text.contains("小蓝🌊 同学"));
+        assert!(!text.contains("无公开用户名"));
+        assert!(!text.contains("「回复」"));
+        let link = &plain.body["entities"][0];
+        assert_eq!(link["url"], "tg://user?id=101");
+        let start = link["offset"].as_u64().unwrap() as usize;
+        let length = link["length"].as_u64().unwrap() as usize;
+        assert_eq!(
+            String::from_utf16(&text.encode_utf16().collect::<Vec<_>>()[start..start + length])
+                .unwrap(),
+            "小蓝🌊 同学"
+        );
+        let media = compose(
+            &json!({"photo":[{}],"caption":"问题截图","from":{"first_name":"小蓝","username":"blue_test"}}),
+            101,
+            42,
+            None,
+            &settings,
+        );
+        assert!(
+            media.body["caption"]
+                .as_str()
+                .unwrap()
+                .contains("@blue_test")
+        );
+        assert_eq!(media.body["caption_entities"][0]["url"], "tg://user?id=101");
+    }
+
     #[test]
     fn media_relay_has_numeric_visitor_label() {
         for kind in ["photo", "voice", "video", "audio", "document", "animation"] {

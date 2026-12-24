@@ -4,11 +4,27 @@
 
 ## 新装主控
 
-准备好专用 HTTPS 域名、Telegram Bot Token、管理员数字 ID。先用管理员账号私聊机器人发 `/start`。使用面板或访客私聊还需 Cloudflare Turnstile 正式站点密钥，使用面板时还需 TOTP 身份验证器。
+准备好专用 HTTPS 域名即可。Telegram 可以稍后配置；需要时再准备 Bot Token、管理员数字 ID，并用管理员账号私聊机器人发 `/start`。使用面板或访客私聊还需 Cloudflare Turnstile 正式站点密钥，使用面板时还需 TOTP 身份验证器。
 
 如果同一主机上已有旧版 systemd 总控，**不要执行新装**。将下面最后一行替换为 `sudo bash docker-hub.sh --migrate-systemd`，见下方迁移说明。
 
-## 从 GHCR 拉取主控镜像
+## 方式 A：全新部署，浏览器初始化
+
+新装时可以跳过终端向导。先设置 HTTPS 反代，放行 [Nginx](deploy/nginx.conf) 或 [Caddy](deploy/Caddyfile) 示例中的新路由。仅限空白部署，已有系统请沿用原更新流程。
+
+```bash
+# 当前源码未发布到 GHCR 时，在源码目录构建并启动本地镜像
+sudo docker build --platform linux/amd64 -t ssh-tg-hub:local .
+sudo env SSH_TG_IMAGE=ssh-tg-hub:local docker compose up -d --pull never
+# 若已使用包含本功能的正式镜像，上述两行可替换为 sudo docker compose up -d
+sudo docker compose exec hub ssh-tg-hub setup-code https://notify.example.com
+```
+
+最后一行换成自己的 HTTPS 根地址。请在交互终端运行，不要加 `-T`。初始化码绑定域名和端口，10 分钟有效，重新领取即作废旧码。打开同一地址，填写初始化码、主控名、管理密码与 Turnstile 密钥，扫码绑定身份验证器。等下一枚动态码生成后登录，选择跳过 Telegram 或进入「通知中心」。首次初始化完成前只提供初始化和健康检查，不接受分机接入。
+
+此模式把管理凭据、配置和数据库保存在 Compose 的 `web-state` 命名卷（容器内 `/var/lib/ssh-tg-web/`）。保留原项目名及数据卷，**不要执行 `docker compose down -v`**。更新前停服备份整个命名卷和 `runtime/config/`，使用相同的镜像选择方式重建。不要改用终端向导初始化、迁移或更新此模式。丢失验证器时在终端执行 `sudo docker compose exec hub ssh-tg-hub reset-web-admin`，按提示重新绑定并立即 `sudo docker compose restart hub`。扩展渠道配置与在线快照见 [主文档](README.md)。
+
+## 方式 B：终端向导，从 GHCR 拉取主控镜像
 
 新装默认在线拉取，不用下载源码、离线整合包或手动给镜像打标签。在不对外提供静态文件的固定目录运行：
 
@@ -19,17 +35,17 @@ curl -fsSLO "$base/compose.yml" && curl -fsSLO "$base/docker-hub.sh" &&
 sudo bash docker-hub.sh
 ```
 
-如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.5.1`。私有包需要先执行 `sudo docker login ghcr.io`。
+如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.6.0`。私有包需要先执行 `sudo docker login ghcr.io`。
 
-**首次部署请先运行脚本，不要直接执行 `docker compose up`**。脚本将创建配置和数据目录，在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。选择：
+**选择终端向导时请先运行脚本**。脚本将创建配置和数据目录，在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。**Token 处直接回车**可跳过机器人和两个 ID。分机照常接入、上报心跳和登录；此时的登录仅记录，不会在绑定后补发。附加配置选择：
 
 | 输入 | 服务 |
 | --- | --- |
-| 1（默认） | 管理面板 + 访客双向私聊 + SSH 通知。设置密码、Turnstile 和 2FA，扫描终端二维码后输入动态码。 |
-| 2 | 只启用经过 Turnstile 验证的私聊与 SSH 通知，不开放管理面板。 |
-| 3 | 仅 SSH 通知，不启用面板或访客转发。 |
+| 1（默认） | 启用管理面板。设置密码、Turnstile 和 2FA，扫描终端二维码后输入动态码。绑定机器人后复用 Turnstile 验证访客。 |
+| 2 | 只配置访客私聊验证，绑定机器人后生效，不开放管理面板。 |
+| 3 | 跳过面板和私聊验证，只用 CLI 管理。 |
 
-向导会隐藏敏感输入。不要录屏或分享二维码。初始化不发送 Telegram 测试消息；启动完执行 `sudo bash docker-hub.sh --check` 才会实际检查 Webhook 和发出测试通知。离线镜像不等于离线运行：总控仍需访问 Telegram 和启用的 Cloudflare 服务。
+向导会隐藏敏感输入。不要录屏或分享二维码。稍后运行 `sudo bash docker-hub.sh --setup-bot` 即可单独配置机器人，保留域名、主控名称、面板和分机。配置后主控重启，开始投递新的 SSH 通知。向导只校验格式；运行 `sudo bash docker-hub.sh --check` 才会实际检查 Webhook 并发送测试通知。
 
 ## 可选：使用离线镜像
 
@@ -49,7 +65,7 @@ sudo bash docker-hub.sh
 
 ```bash
 curl -fsS https://notify.example.com/health    # 替换为自己的域名，预期 {"ok":true}
-sudo bash docker-hub.sh --check
+sudo bash docker-hub.sh --check                # 已配置 Telegram 时才执行
 ```
 
 在主控面板选择 **分机管理 → 添加分机 → 生成安装命令 → 复制安装命令**。如果未启用面板，可在主控的 `ssh-tg-docker/` 目录执行：
@@ -85,6 +101,7 @@ sudo bash docker-hub.sh --migrate-systemd
 ```bash
 sudo bash docker-hub.sh --status          # 容器及分机状态
 sudo bash docker-hub.sh --logs            # 跟随总控日志
+sudo bash docker-hub.sh --setup-bot       # 添加或更换 Telegram 机器人
 sudo bash docker-hub.sh --setup-admin     # 新开或重置面板密码、2FA 和 Turnstile
 sudo bash docker-hub.sh --setup-visitor   # 单独设置访客 Turnstile
 sudo bash docker-hub.sh --reconfigure     # 修改域名和机器人配置

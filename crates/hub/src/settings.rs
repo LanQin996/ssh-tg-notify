@@ -28,6 +28,58 @@ pub struct Settings {
     pub allow_media: bool,
     pub protect_content: bool,
     pub status_alerts: bool,
+    #[serde(default = "yes")]
+    pub login_alerts: bool,
+    #[serde(default = "yes")]
+    pub offline_alerts: bool,
+    #[serde(default = "yes")]
+    pub recovery_alerts: bool,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub display: Display,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Display {
+    pub mini_app: bool,
+    pub short_name: String,
+    pub smart: bool,
+    pub minutes: i64,
+    pub nickname: bool,
+    pub username: bool,
+    pub tgid: bool,
+    pub reply_hint: bool,
+}
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            mini_app: false,
+            short_name: String::new(),
+            smart: true,
+            minutes: 5,
+            nickname: true,
+            username: true,
+            tgid: true,
+            reply_hint: false,
+        }
+    }
+}
+impl Display {
+    fn valid(&self) -> bool {
+        (1..=60).contains(&self.minutes)
+            && (self.nickname || self.username || self.tgid)
+            && (self.short_name.is_empty() && !self.mini_app
+                || (3..=30).contains(&self.short_name.len())
+                    && self
+                        .short_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }
+}
+fn yes() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -41,6 +93,11 @@ impl Default for Settings {
             allow_media: true,
             protect_content: false,
             status_alerts: true,
+            login_alerts: true,
+            offline_alerts: true,
+            recovery_alerts: true,
+            channels: Vec::new(),
+            display: Display::default(),
         }
     }
 }
@@ -48,6 +105,12 @@ impl Default for Settings {
 impl Settings {
     fn valid(&self) -> bool {
         matches!(self.verify_hours, 1 | 24 | 168)
+            && self.display.valid()
+            && self.channels.len() <= 3
+            && self
+                .channels
+                .iter()
+                .all(|s| matches!(s.as_str(), "Webhook" | "Bark" | "Email"))
             && (1..=60).contains(&self.max_per_minute)
             && (0..=300).contains(&self.dedup_seconds)
             && self.welcome.chars().count() <= 500
@@ -67,7 +130,19 @@ pub fn init(db: &Connection) -> Result<()> {
             scope TEXT NOT NULL,visitor INTEGER NOT NULL,blocked INTEGER NOT NULL,
             muted_until INTEGER NOT NULL,PRIMARY KEY(scope,visitor)
          );
-         CREATE INDEX IF NOT EXISTS routes_visitor ON routes(scope,visitor,created);",
+         CREATE INDEX IF NOT EXISTS routes_visitor ON routes(scope,visitor,created);
+         CREATE TABLE IF NOT EXISTS visitor_cards (
+            scope TEXT NOT NULL, visitor INTEGER NOT NULL, mid INTEGER NOT NULL,
+            launch TEXT UNIQUE, nickname TEXT, username TEXT, keyboard INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(scope,visitor),
+            FOREIGN KEY(scope,mid) REFERENCES routes(scope,mid) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS visitor_actions (
+            scope TEXT NOT NULL, visitor INTEGER NOT NULL, at INTEGER NOT NULL,
+            action TEXT NOT NULL, seconds INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS action_lookup ON visitor_actions(scope,visitor,at);",
     )?;
     Ok(())
 }
@@ -104,11 +179,34 @@ pub fn save(db: &mut Connection, prefs: &Settings) -> Result<()> {
     if !prefs.chat_enabled {
         tx.execute("DELETE FROM visitor_access WHERE verified=0", [])?;
     }
+    if !prefs.display.mini_app
+        || old
+            .as_ref()
+            .is_some_and(|s| s.display.short_name != prefs.display.short_name)
+    {
+        tx.execute("UPDATE visitor_cards SET launch=NULL,nickname=NULL,username=NULL WHERE launch IS NOT NULL",[])?;
+    }
+    crate::channels::configure(&tx, prefs)?;
+    if !prefs.login_alerts {
+        tx.execute("UPDATE logins SET sent=0 WHERE sent IS NULL", [])?;
+        tx.execute("DELETE FROM channel_queue WHERE kind='登录'", [])?;
+    }
+    if !prefs.status_alerts || !prefs.offline_alerts {
+        tx.execute_batch("DELETE FROM presence_outbox WHERE recovered=0;DELETE FROM channel_queue WHERE kind='离线';")?;
+    }
+    if !prefs.status_alerts || !prefs.recovery_alerts {
+        tx.execute_batch("DELETE FROM presence_outbox WHERE recovered=1;DELETE FROM channel_queue WHERE kind='恢复';")?;
+    }
+    crate::control::audit(&tx, "修改功能设置", None)?;
     tx.commit()?;
     Ok(())
 }
 
 pub fn cleanup(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM visitor_actions WHERE at<?",
+        [now() - RETENTION],
+    )?;
     db.execute(
         "DELETE FROM visitor_limits WHERE blocked=0 AND muted_until<=?",
         [now()],
@@ -143,27 +241,51 @@ pub fn moderate(
     uid: i64,
     action: &str,
 ) -> Result<()> {
-    ensure!(valid_id(uid) && uid != admin, "无效的访客 ID");
     let seconds = duration(action).ok_or_else(|| anyhow::anyhow!("无效的操作"))?;
+    apply_limit(db, scope, admin, uid, action, seconds)
+}
+
+pub(crate) fn apply_limit(
+    db: &mut Connection,
+    scope: &str,
+    admin: i64,
+    uid: i64,
+    action: &str,
+    seconds: i64,
+) -> Result<()> {
+    ensure!(valid_id(uid) && uid != admin, "无效的访客 ID");
+    ensure!(
+        duration(action) == Some(seconds)
+            || (action == "mute" && (60..=30 * DAY).contains(&seconds))
+            || (action == "reverify" && seconds == 0),
+        "无效的操作"
+    );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if action == "clear" {
         tx.execute(
             "DELETE FROM visitor_limits WHERE scope=? AND visitor=?",
             params![scope, uid],
         )?;
-    } else {
+    } else if action != "reverify" {
         let changed=tx.execute(
             "INSERT INTO visitor_limits(scope,visitor,blocked,muted_until) VALUES(?,?,?,?)
              ON CONFLICT(scope,visitor) DO UPDATE SET blocked=excluded.blocked,muted_until=excluded.muted_until
              WHERE visitor_limits.blocked=0 OR excluded.blocked=1",
             params![scope,uid,action=="block",now()+seconds])?;
         ensure!(changed == 1, "该访客已拉黑，请先解除限制");
+    }
+    if action != "clear" {
         // Cancel outstanding challenges as well as unexpired verification.
         tx.execute(
             "DELETE FROM visitor_access WHERE scope=? AND visitor=?",
             params![scope, uid],
         )?;
     }
+    tx.execute(
+        "INSERT INTO visitor_actions(scope,visitor,at,action,seconds) VALUES(?,?,?,?,?)",
+        params![scope, uid, now(), action, seconds],
+    )?;
+    crate::control::audit(&tx, "调整访客限制", None)?;
     tx.commit()?;
     Ok(())
 }
@@ -242,6 +364,22 @@ fn directory(db: &Connection, scope: &str, filter: &Filter) -> Result<(i64, Vec<
     Ok((total, items))
 }
 
+pub fn visitor_status(db: &Connection, scope: &str, uid: i64) -> Result<Value> {
+    let (_, items) = directory(
+        db,
+        scope,
+        &Filter {
+            q: Some(uid),
+            ..Default::default()
+        },
+    )?;
+    Ok(serde_json::to_value(
+        items
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("访客信息已过期"))?,
+    )?)
+}
+
 pub fn visitor_info(db: &Connection, scope: &str, uid: i64) -> Result<String> {
     let (_, items) = directory(
         db,
@@ -282,10 +420,13 @@ struct StateData {
 
 /// Merge with the authenticated management routes, never the public Agent API.
 pub fn router(db: Db, scope: String, admin: i64) -> Router {
-    Router::new()
-        .route("/ui-api/settings", get(fetch).post(update))
-        .route("/ui-api/visitors", get(visitors))
-        .route("/ui-api/visitors/{id}/moderate", post(action))
+    let mut routes = Router::new().route("/ui-api/settings", get(fetch).post(update));
+    if db.telegram_enabled {
+        routes = routes
+            .route("/ui-api/visitors", get(visitors))
+            .route("/ui-api/visitors/{id}/moderate", post(action));
+    }
+    routes
         .layer(DefaultBodyLimit::max(4096))
         .with_state(StateData { db, scope, admin })
 }
@@ -310,6 +451,10 @@ async fn update(
 ) -> Result<Json<Settings>, Failure> {
     let Json(mut prefs) = body.map_err(|_| bad("设置字段不完整或格式错误"))?;
     prefs.welcome = prefs.welcome.trim().to_owned();
+    prefs.display.short_name = prefs.display.short_name.trim().to_owned();
+    if !prefs.display.valid() {
+        return Err(bad("请检查 Mini App 短名称、连续消息间隔和身份显示选项"));
+    }
     if !prefs.valid() {
         return Err(bad("请检查欢迎语长度、验证有效期、消息上限及去重时长"));
     }

@@ -18,6 +18,7 @@ COPY --from=web /build/web/dist/index.html ./web/dist/index.html
 RUN test "$(uname -m)" = x86_64 \
     && cargo build --workspace --locked --release --target x86_64-unknown-linux-musl \
     && bash deploy/package.sh \
+    && install -d -o 10001 -g 10001 -m 0700 /image/var/lib/ssh-tg-web \
     && install -d -o 10001 -g 10001 -m 0700 /image/etc/ssh-tg /image/var/lib/ssh-tg-hub \
     && install -D -m 0755 target/x86_64-unknown-linux-musl/release/ssh-tg-hub /image/usr/local/bin/ssh-tg-hub \
     && install -D -m 0644 dist/rust/ssh-tg-agent-linux-x86_64.tar.gz /image/usr/local/share/ssh-tg/ssh-tg-agent-linux-x86_64.tar.gz \

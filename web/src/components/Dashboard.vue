@@ -14,22 +14,28 @@ import Servers from './Servers.vue'
 import NodeDialog from './NodeDialog.vue'
 import VisitorTable from './VisitorTable.vue'
 import FeatureSettings from './FeatureSettings.vue'
+import NotificationCenter from './NotificationCenter.vue'
+import SystemPanel from './SystemPanel.vue'
 
 const emit = defineEmits<{ logout: [] }>()
 const nav = [
   { key:'overview', text:'运行概览', icon:LayoutDashboard },
   { key:'nodes', text:'分机管理', icon:Server },
   { key:'logs', text:'登录记录', icon:FileClock },
+  { key:'bot', text:'通知中心', icon:BellRing },
   { key:'visitors', text:'访客管理', icon:Users },
   { key:'settings', text:'功能设置', icon:Settings2 },
+  { key:'system', text:'系统设置', icon:ShieldCheck },
 ] as const
 type Page = typeof nav[number]['key']
-const page = ref<Page>('overview')
+const page = ref<Page>(sessionStorage.getItem('ssh-tg-open-bot') ? 'bot' : 'overview')
+sessionStorage.removeItem('ssh-tg-open-bot')
 const title = computed(()=>nav.find(n=>n.key===page.value)!.text)
 const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
 const collapsed = ref(false)
 const data = ref<Overview>()
+const visibleNav = computed(() => nav.filter(n => n.key !== 'visitors' || data.value?.telegram_enabled))
 const busy = ref(false)
 const error = ref('')
 const revision = ref(0)
@@ -41,6 +47,8 @@ const descriptions = {
   logs: '查询 SSH 认证成功事件与 Telegram 投递状态',
   visitors: '查看 Telegram 访客、验证状态和私聊限制',
   settings: '配置机器人私聊、消息过滤与分机通知',
+  bot: '管理 Telegram、扩展渠道与最近的投递记录',
+  system: '账户安全、数据保留、备份恢复与操作审计',
 }
 const serverId = ref('all')
 const state = ref('all')
@@ -99,7 +107,7 @@ onBeforeUnmount(() => {
       <div class="brand-row"><Brand/><Button class="ml-auto md:hidden" variant="ghost" size="icon-sm" aria-label="关闭菜单" @click="mobileOpen=false"><X/></Button></div>
       <nav aria-label="总控台">
         <span class="nav-label">工作空间</span>
-        <button v-for="n in nav" :key="n.key" :title="n.text" :aria-label="n.text" :aria-current="page===n.key?'page':undefined" :class="{current:page===n.key}" @click="go(n.key)">
+        <button v-for="n in visibleNav" :key="n.key" :title="n.text" :aria-label="n.text" :aria-current="page===n.key?'page':undefined" :class="{current:page===n.key}" @click="go(n.key)">
           <component :is="n.icon"/><span>{{ n.text }}</span>
         </button>
       </nav>
@@ -138,13 +146,16 @@ onBeforeUnmount(() => {
             <template v-else>
               <Button variant="outline" class="refresh-btn" aria-label="刷新" :disabled="busy" @click="refresh"><RefreshCw :class="{ 'animate-spin':busy }"/><span class="hidden sm:inline">刷新</span></Button>
               <Button v-if="page==='visitors'" @click="visitors?.manualBlock()"><UserRoundX/>按 UID 拉黑</Button>
-              <Button v-else-if="page!=='logs'" @click="nodeDialog?.show('add')"><Plus/>添加分机</Button>
+              <Button v-else-if="page==='overview'||page==='nodes'" @click="nodeDialog?.show('add')"><Plus/>添加分机</Button>
             </template>
           </div>
         </div>
         <div v-if="error" class="error-panel" role="alert"><CircleAlert class="size-4"/>{{ error }}<Button variant="outline" size="sm" @click="refresh">重试</Button></div>
+        <p v-if="page==='settings' && data && !data.telegram_enabled" class="mb-4 text-sm text-muted-foreground">Telegram 未启用。可先保存规则，稍后在 <button class="text-primary underline" @click="go('bot')">通知中心</button> 启用。</p>
         <KeepAlive><FeatureSettings v-if="page==='settings'" ref="settings"/></KeepAlive>
-        <VisitorTable v-if="page==='visitors'" ref="visitors" :revision="revision" :now="data?.now ?? Math.floor(Date.now()/1000)"/>
+        <NotificationCenter v-if="page==='bot'" :revision="revision" @updated="refresh" @rules="go('settings')"/>
+        <SystemPanel v-else-if="page==='system'" :revision="revision" @updated="refresh"/>
+        <VisitorTable v-else-if="page==='visitors'" ref="visitors" :revision="revision" :now="data?.now ?? Math.floor(Date.now()/1000)"/>
         <template v-else-if="page!=='settings' && !data && !error"><div class="metrics"><Skeleton v-for="i in 4" :key="i" class="h-[124px]"/></div><Skeleton class="h-80"/></template>
         <template v-else-if="page!=='settings' && data">
           <template v-if="page==='overview'">
@@ -157,14 +168,19 @@ onBeforeUnmount(() => {
               <button class="metric" @click="go('logs')">
                 <div><span>今日登录</span><Activity class="metric-icon"/></div>
                 <strong>{{ data.today.toLocaleString() }}</strong>
-                <p>北京时间 00:00 至今</p>
+                <p>{{data.ips}} 个来源 IP · {{data.active}} 台活跃分机</p>
               </button>
               <button class="metric" @click="go('nodes','offline')">
                 <div><span>离线分机</span><ServerOff class="metric-icon"/></div>
                 <strong :class="{warn:offline}">{{ offline }}</strong>
                 <p>超过 3 分钟未收到心跳</p>
               </button>
-              <button class="metric" @click="go('logs','all','pending')">
+              <button v-if="!data.telegram_enabled" class="metric" @click="go('bot')">
+                <div><span>Telegram</span><BellRing class="metric-icon"/></div>
+                <strong>未启用</strong>
+                <p>前往通知中心配置</p>
+              </button>
+              <button v-else class="metric" @click="go('logs','all','pending')">
                 <div><span>待发送通知</span><BellRing class="metric-icon"/></div>
                 <strong :class="{warn:data.waiting || data.status_waiting}">{{ data.waiting + (data.status_waiting ?? 0) }}</strong>
                 <p v-if="data.status_waiting === null">状态提醒暂不可用</p>
@@ -190,8 +206,8 @@ onBeforeUnmount(() => {
               </Card>
             </div>
           </template>
-          <Servers v-if="page==='nodes'" :key="state" :data="data" :initial="state" @edit="(action,node)=>nodeDialog?.show(action,node)" @logs="id=>go('logs',String(id))"/>
-          <LogTable v-else :compact="page==='overview'" :servers="data.nodes" :revision="revision" :server-id="serverId" :delivery="delivery" @more="go('logs')"/>
+          <Servers v-if="page==='nodes'" :key="state" :data="data" :initial="state" @updated="refresh" @edit="(action,node)=>nodeDialog?.show(action,node)" @logs="id=>go('logs',String(id))"/>
+          <LogTable v-else :days="data.days" :compact="page==='overview'" :servers="data.nodes" :revision="revision" :server-id="serverId" :delivery="delivery" @more="go('logs')"/>
         </template>
       </main>
     </div>

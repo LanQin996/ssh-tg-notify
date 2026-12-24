@@ -23,18 +23,114 @@ async fn listen(router: Router) -> String {
 }
 
 fn signed(uid: i64, at: i64) -> String {
+    signed_launch(uid, at, None)
+}
+fn signed_launch(uid: i64, at: i64, start: Option<&str>) -> String {
     let user = json!({"id":uid,"first_name":"测试"}).to_string();
     let mut derive = Hmac256::new_from_slice(b"WebAppData").unwrap();
     derive.update(b"123:test");
     let mut mac = Hmac256::new_from_slice(&derive.finalize().into_bytes()).unwrap();
-    mac.update(format!("auth_date={at}\nquery_id=test\nuser={user}").as_bytes());
+    let extra = start
+        .map(|s| format!("start_param={s}\n"))
+        .unwrap_or_default();
+    mac.update(format!("auth_date={at}\nquery_id=test\n{extra}user={user}").as_bytes());
     let hash = format!("{:x}", mac.finalize().into_bytes());
-    url::form_urlencoded::Serializer::new(String::new())
+    let mut fields = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(start) = start {
+        fields.append_pair("start_param", start);
+    }
+    fields
         .append_pair("user", &user)
         .append_pair("query_id", "test")
         .append_pair("hash", &hash)
         .append_pair("auth_date", &at.to_string())
         .finish()
+}
+
+#[tokio::test]
+async fn mini_app_uses_only_signed_admin_launch_and_current_scope() -> Result<()> {
+    let db = memory();
+    let key = sha256("local-card");
+    let launch = key.clone();
+    db.run(move|c|{
+        let mut prefs=Settings::default();
+        prefs.display.mini_app=true;
+        prefs.display.short_name="visitors".into();
+        settings::save(c,&prefs)?;
+        database::commit_update(c,"123-42",11,Some((10,101)))?;
+        c.execute("INSERT INTO visitor_cards(scope,visitor,mid,launch,nickname) VALUES('123-42',101,10,?,'小蓝')",[launch])?;
+        Ok(())
+    }).await?;
+    let gate = Arc::new(Gate::fixture(db.clone(), &[101, 102]).await);
+    let web = Browser::start(gate.clone()).await;
+    let url = format!("{}/?manage", web.base);
+    let post = |body: Value| {
+        web.http
+            .post(&url)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN)
+            .json(&body)
+            .send()
+    };
+    let admin = signed_launch(42, now(), Some(&key));
+    let other = sha256("other-card");
+    for (data, status) in [
+        (signed_launch(101, now(), Some(&key)), 403),
+        (signed_launch(42, now() - 400, Some(&key)), 401),
+        (signed(42, now()), 401),
+        (admin.replace(&key, &other), 401),
+        (signed_launch(42, now(), Some(&other)), 410),
+    ] {
+        assert_eq!(
+            post(json!({"init_data":data,"action":"block"}))
+                .await?
+                .status(),
+            status
+        );
+    }
+    assert_eq!(
+        post(json!({"init_data":admin,"action":"block","uid":102}))
+            .await?
+            .status(),
+        400
+    );
+    let info = post(json!({"init_data":admin,"action":"view"}))
+        .await?
+        .error_for_status()?;
+    assert!(!info.headers().contains_key(header::SET_COOKIE));
+    let data = info.json::<Value>().await?;
+    assert_eq!(data["id"], 101);
+    assert_eq!(data["status"], "normal");
+    assert_eq!(data["name"], "小蓝");
+    assert!(!data.to_string().contains(&key));
+    let saved = post(json!({"init_data":admin,"action":"save","note":"跟进","tag":"咨询"}))
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(saved["note"], "跟进");
+    let muted = post(json!({"init_data":admin,"action":"mute","minutes":15}))
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(muted["status"], "muted");
+    assert_eq!(muted["history"][0]["seconds"], 900);
+    assert!(muted["verified_until"].is_null());
+    assert_eq!(gate.admit(101, None).await?, Decision::Ignore);
+    assert_eq!(gate.admit(102, None).await?, Decision::Pass);
+    post(json!({"init_data":admin,"action":"clear"}))
+        .await?
+        .error_for_status()?;
+    assert_eq!(gate.admit(101, None).await?, Decision::Challenge);
+    db.run(|c| settings::save(c, &Settings::default())).await?;
+    assert_eq!(
+        post(json!({"init_data":admin,"action":"view"}))
+            .await?
+            .status(),
+        410
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -186,7 +282,11 @@ async fn siteverify_is_bound_to_user_scope_action_and_host_and_is_single_use() {
         assert_eq!(gate.admit(101, None).await.unwrap(), Decision::Ignore);
     }
     let ok = web.proof(101, Some(binding), 200).await;
-    assert_eq!(ok, json!({"verified":true,"verify_hours":24}));
+    assert_eq!(ok["verified"], true);
+    assert_eq!(ok["verify_hours"], 24);
+    assert_eq!(ok["allow_media"], true);
+    assert!(ok["expires"].as_i64().unwrap() > now());
+    assert_eq!(web.proof(101, None, 200).await, ok);
     web.proof(101, Some(binding), 410).await;
     assert_eq!(count.load(Ordering::SeqCst), 6);
     assert_eq!(gate.admit(102, None).await.unwrap(), Decision::Ignore);
@@ -365,6 +465,14 @@ async fn unverified_media_and_text_never_reach_admin_then_verified_resend_and_re
         }),
     );
     let id = Arc::new(AtomicUsize::default());
+    let edits = capture.clone();
+    app = app.route(
+        "/editMessageText",
+        post(move |Json(body): Json<Value>| {
+            edits.send(body).unwrap();
+            async { Json(json!({"ok":true,"result":true})) }
+        }),
+    );
     for method in ["sendMessage", "copyMessage"] {
         let id = id.clone();
         let capture = capture.clone();
@@ -407,6 +515,13 @@ async fn unverified_media_and_text_never_reach_admin_then_verified_resend_and_re
         }
         let ticket = web.proof(101, None, 200).await;
         web.proof(101, ticket["cdata"].as_str(), 200).await;
+        let edit = sent.recv().await.unwrap();
+        assert_eq!(edit["chat_id"], 101);
+        assert_eq!(edit["message_id"], 1);
+        assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+        assert!(edit["text"].as_str().unwrap().contains("验证已通过"));
+        assert!(edit["text"].as_str().unwrap().contains("重新发送"));
+        assert!(web.proof(101, None, 200).await["verified"] == true);
         push.send(vec![
             msg(4, 102, json!({"voice":{}})),
             msg(5, 101, json!({"text":"hello"})),
@@ -422,6 +537,9 @@ async fn unverified_media_and_text_never_reach_admin_then_verified_resend_and_re
         let text = sent.recv().await.unwrap();
         assert_eq!(text["chat_id"], 42);
         assert!(text["text"].as_str().unwrap().contains("hello"));
+        let receipt = sent.recv().await.unwrap();
+        assert_eq!(receipt["chat_id"], 101);
+        assert!(receipt["text"].as_str().unwrap().contains("已转交管理员"));
         let media = sent.recv().await.unwrap();
         assert_eq!(media["chat_id"], 42);
         assert_eq!(media["message_id"], 6);

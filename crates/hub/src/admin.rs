@@ -45,7 +45,52 @@ fn authenticator(key: Vec<u8>, hostname: &str) -> Result<TOTP> {
 }
 
 impl Admin {
-    fn init(
+    fn password_digest(password: &str) -> Result<String> {
+        ensure!(password_valid(password), "密码须为 12 到 128 个字符");
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)?;
+        let salt = SaltString::encode_b64(&bytes).map_err(|_| anyhow!("无法生成密码盐"))?;
+        Ok(Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|_| anyhow!("生成密码摘要失败"))?
+            .to_string())
+    }
+
+    // Rebinding with the installer creates a new salt, invalidating the Web override.
+    pub fn current(&self, c: &rusqlite::Connection) -> Result<Self> {
+        use rusqlite::OptionalExtension;
+        let mut admin = self.clone();
+        if let Some(hash) = c
+            .query_row(
+                "SELECT digest FROM panel_password WHERE base=?",
+                [ssh_tg_common::sha256(&self.password_hash)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            admin.password_hash = hash;
+            admin.validate()?;
+        }
+        Ok(admin)
+    }
+    pub fn replacement(&self, current: &str, next: &str, code: &str) -> Result<String> {
+        ensure!(
+            self.verify(current, code, now()).is_some() && current != next,
+            "原密码或动态码错误"
+        );
+        Self::password_digest(next)
+    }
+    pub fn store_password(&self, c: &mut rusqlite::Connection, digest: String) -> Result<()> {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO panel_password VALUES(1,?,?)",
+            [ssh_tg_common::sha256(&self.password_hash), digest],
+        )?;
+        crate::control::audit(&tx, "修改管理密码", None)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn init(
         password: &str,
         site_key: String,
         secret_key: String,
@@ -59,13 +104,7 @@ impl Admin {
         let mut key = vec![0; 20];
         getrandom::fill(&mut key)?;
         let otp = authenticator(key, hostname)?;
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes)?;
-        let salt = SaltString::encode_b64(&bytes).map_err(|_| anyhow!("无法生成密码盐"))?;
-        let password_hash = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map_err(|_| anyhow!("生成密码摘要失败"))?
-            .to_string();
+        let password_hash = Self::password_digest(password)?;
         let admin = Self {
             site_key,
             secret_key,
@@ -125,6 +164,16 @@ impl Admin {
         let password_ok = Argon2::default()
             .verify_password(password.as_bytes(), &self.hash()?)
             .is_ok();
+        if !password_ok {
+            return None;
+        }
+        self.verify_code(code, now)
+    }
+
+    pub fn verify_code(&self, code: &str, now: i64) -> Option<i64> {
+        if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_digit()) || now < 0 {
+            return None;
+        }
         let otp = self.otp().ok()?;
         let step = now / PERIOD;
         let mut matched = None;
@@ -133,7 +182,7 @@ impl Admin {
                 matched = Some(candidate);
             }
         }
-        if password_ok { matched } else { None }
+        matched
     }
 }
 
@@ -220,6 +269,28 @@ mod tests {
         assert_eq!(restored.verify("invalid password", &code, at), None);
         assert_eq!(restored.verify(PASSWORD, &code, at + 2 * PERIOD), None);
         assert_eq!(restored.verify(PASSWORD, "abc123", at), None);
+    }
+
+    #[test]
+    fn password_override_is_bound_to_the_installed_account() -> Result<()> {
+        let mut c = crate::database::open(Path::new(":memory:"))?;
+        let account = || Admin::init(PASSWORD, "site".into(), "secret".into(), "example.org");
+        let (a, otp) = account()?;
+        let at = now();
+        let code = otp.generate(at as u64);
+        let next = "replacement local passphrase";
+        let digest = a.replacement(PASSWORD, next, &code)?;
+        a.store_password(&mut c, digest)?;
+        assert!(a.current(&c)?.verify(PASSWORD, &code, at).is_none());
+        assert!(a.current(&c)?.verify(next, &code, at).is_some());
+        let (rebound, new_otp) = account()?;
+        assert!(
+            rebound
+                .current(&c)?
+                .verify(PASSWORD, &new_otp.generate(at as u64), at)
+                .is_some()
+        );
+        Ok(())
     }
 
     #[test]
