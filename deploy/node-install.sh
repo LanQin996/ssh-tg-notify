@@ -16,6 +16,13 @@ install_cli() {
     local entry target
     target=$home/lanqin-node
     [[ -f package && -f signature && -f lanqin-node && ! -L $home && ! -L $home/release ]] || return 1
+    local version previous
+    version=$(<lanqin-node-version.txt)
+    [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { printf '只接受正式版分机包。\n' >&2; return 1; }
+    if [[ -f $home/release/version ]]; then
+        previous=$(<"$home/release/version")
+        printf '%s\n' "$previous" "$version" | sort -V -C || { printf '禁止分机降级。\n' >&2; return 1; }
+    fi
     [[ -d $bin ]] || install -d -o root -g root -m 0755 "$bin"
     if [[ -e $bin/lanqin-node || -L $bin/lanqin-node ]]; then
         [[ $(readlink "$bin/lanqin-node") == "$target" ]] || { printf '%s\n' 'lanqin-node 已被其他程序占用。' >&2; return 1; }
@@ -24,10 +31,12 @@ install_cli() {
     install -d -o root -g root -m 0700 "$home/release"
     install -o root -g root -m 0600 package "$home/release/$pkg.new"
     install -o root -g root -m 0600 signature "$home/release/$pkg.sig.new"
+    install -o root -g root -m 0600 lanqin-node-version.txt "$home/release/version.new"
     install -o root -g root -m 0755 lanqin-node "$target.new"
     mv -fT "$home/release/$pkg.new" "$home/release/$pkg"
     mv -fT "$home/release/$pkg.sig.new" "$home/release/$pkg.sig"
     mv -fT "$target.new" "$target"
+    mv -fT "$home/release/version.new" "$home/release/version"
     if [[ ! -L $bin/lanqin-node ]]; then ln -s "$target" "$bin/lanqin-node"; fi
     entry=lanqin-node
     if [[ ! -e $bin/lanqin && ! -L $bin/lanqin ]] && ! command -v lanqin >/dev/null 2>&1; then

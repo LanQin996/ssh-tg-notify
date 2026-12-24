@@ -121,6 +121,16 @@ def make_layer(directory):
         put(layer, "usr/local/bin/" + HUB, hub, 0o755)
         put(layer, "usr/local/share/ssh-tg/" + AGENT_PACKAGE, agent)
         put(layer, "usr/local/share/ssh-tg/LICENSE", license_text)
+        bundle = "lanqin-node-linux-x86_64.tar.gz"
+        if (directory / bundle).is_file():
+            sums = (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+            cache = "usr/local/share/lanqin-node"
+            put(layer, cache, mode=0o755)
+            files = [bundle, "lanqin-node-version.txt"]
+            if (directory / (bundle + ".sig")).is_file():
+                files.append(bundle + ".sig")
+            for filename in files:
+                put(layer, cache + "/" + filename, verified_package(directory, sums, filename))
     return raw.getvalue()
 
 

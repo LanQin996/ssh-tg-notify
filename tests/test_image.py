@@ -86,6 +86,19 @@ class OfflineImage(unittest.TestCase):
         self.assertNotIn(PRIVATE, result.stdout + result.stderr)
         self.assertEqual(result.returncode == 0, success, result.stderr)
 
+    def test_node_cache_includes_only_public_assets(self):
+        pkg = 'lanqin-node-linux-x86_64.tar.gz'
+        with self.sums.open('a', encoding='ascii') as out:
+            for name, data in [(pkg, b'test-bundle'), (pkg+'.sig', b'test-signature'), ('lanqin-node-version.txt', b'1.8.0')]:
+                (self.rust / name).write_bytes(data)
+                out.write(f'{checksum(data)}  {name}\n')
+        self.build()
+        image = self.tar.read_bytes()
+        self.assertIn(b'usr/local/share/lanqin-node/lanqin-node-linux-x86_64.tar.gz.sig', image)
+        self.assertNotIn(PRIVATE, image)
+        (self.rust / pkg).write_bytes(b'changed')
+        self.build(success=False)
+
     def test_oci_and_legacy_reference_one_private_static_filesystem(self):
         self.build()
         self.assertNotIn(PRIVATE, self.tar.read_bytes())

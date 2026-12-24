@@ -56,12 +56,26 @@ const PAGES: &[(&str, Items)] = &[
         ],
     ),
     (
-        "本地验签更新",
+        "检查与安装更新",
         &[
-            ("检查当前目录的签名包", "update --check"),
+            ("在线检查最新签名版", "update --check"),
+            ("检查当前目录的签名包", "update --check --from ."),
+            ("离线更新已安装组件", "update --from ."),
             ("升级已安装组件", "update"),
             ("仅升级 SSH 监控", "update ssh"),
             ("仅升级证书模块", "update cert"),
+        ],
+    ),
+    (
+        "下载源管理",
+        &[
+            ("查看下载源", "source list"),
+            ("本机测速", "source test"),
+            ("自动选择", "source auto"),
+            ("按优先级", "source priority"),
+            ("固定单个源", "source set"),
+            ("添加镜像", "source add"),
+            ("删除镜像", "source remove"),
         ],
     ),
     (
@@ -123,7 +137,7 @@ pub fn open() -> Result<()> {
         };
         if let Err(err) = execute(command(line)?, false) {
             eprintln!("操作未完成：{err:#}")
-        } else if (line.starts_with("update") && !line.ends_with("--check"))
+        } else if (line.starts_with("update") && !line.contains("--check"))
             || line == "uninstall cli"
         {
             return Ok(());

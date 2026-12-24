@@ -9,6 +9,7 @@ mod cli;
 mod config;
 mod control;
 mod database;
+mod node_files;
 mod nodes;
 mod onboarding;
 mod panel;

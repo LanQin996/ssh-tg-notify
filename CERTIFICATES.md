@@ -25,6 +25,33 @@ openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
 
 只分发归档和分离签名，勿将发布私钥放到 Hub、DNS、分机或构建产物。通过独立可信渠道向分机预置 `/etc/lanqin-release.pem` 公钥，核对指纹，确保为 root 拥有的常规文件，不允许其他用户修改。版本选择由本机管理员核对，签名本身不能阻止回放旧的已签名包。
 
+### 受保护的自动签名（可选）
+
+默认不签名，保留离线独立签名方式。使用 GitHub Actions 时，先保护发布标签、限制签名环境只能从授权正式标签运行，并为 `node-release` 环境设置独立审批人。在该环境设置秘密 `LANQIN_NODE_RELEASE_KEY`（专用 PEM 签名密钥，仅签名任务可见），设置变量 `LANQIN_NODE_RELEASE_PUB` 为相应 PEM 公钥，最后开启仓库变量 `LANQIN_SIGN_NODE=true`。签名任务使用独立 runner，不检出源码，不执行构建产物；签名失败会阻止后续发布。只配置一次编译，后续复用原归档。不要将私钥写入仓库、普通变量、主控或分机。
+
+### 国内下载与镜像加速
+
+镜像目录保持以下三个固定文件名：`lanqin-node-version.txt`（纯版本号如 `1.8.0`）、`lanqin-node-linux-x86_64.tar.gz`、`lanqin-node-linux-x86_64.tar.gz.sig`。版本文件由新版打包脚本生成，必须匹配签名压缩包内版本。发布工作流构建的 Hub 镜像在启用签名后自带三件套。原生 Hub 或自建镜像可以把三件套放入 `/usr/local/share/lanqin-node/`（容器可只读映射），然后重启。两端代理允许 `GET /api/v1/node-files/` 下这三个文件。面板只显示文件齐备状态，并不代替分机验签。
+
+本机先通过可信渠道预置 `/etc/lanqin-release.pem` 和新版管理入口（可用下文已验签包的 `--cli`）。再在任一面板选择来源并复制安装命令。命令只包含下载地址和功能选项，不含配对码。配对时再次核对真实主控地址，输入单次码。没有公钥或签名就停止，不能用在线管道脚本替代。
+
+```bash
+sudo lanqin-node install cert --hub https://dns.example.com --mirror https://cdn.example.com/lanqin --source auto
+# 仅 SSH 用 install ssh；两种组件一起用 install all
+sudo lanqin-node source list
+sudo lanqin-node source add hub https://notify.example.com
+sudo lanqin-node source add cdn https://cdn.example.com/lanqin
+sudo lanqin-node source test
+sudo lanqin-node source set hub
+sudo lanqin-node source priority
+sudo lanqin-node source auto
+sudo lanqin-node update --check
+sudo lanqin-node update --source hub
+sudo lanqin-node source remove cdn
+```
+
+配置由分机管理员保存在 `/etc/lanqin-sources.json`。最多 8 个自定义源，`github` 是内置官方来源，`hub` 使用主控根地址，其他源指定完整目录。测速仅请求版本文件。自动模式并发探测，先比较版本，同版本选延迟低的；优先级模式同版本按主控、自定义、官方排列。固定模式和单次 `--source hub` 仅访问选定源。安装及更新要求包、签名来自同一源；验签失败、包内外版本不一致或低于本机版本则拒绝，允许回退时自动尝试下一源。仅官方源允许受限的 GitHub HTTPS 跳转。不使用系统代理或配对凭据。`update --check` 也会下载完整包并验签，但不安装。未签名或不含版本清单的旧版不能作为在线源。
+
 ## 2. 本机验签和安装
 
 仅支持 x86_64 Linux、systemd、Bash、OpenSSL、GNU tar、util-linux、受信任的公网 HTTPS 来源及正确时钟。站点需已启用宝塔 Nginx HTTPS。先将归档与签名复制到全新、仅 root 可写的目录，用可信本机终端在该目录执行以下操作。**不能先运行从主控复制的脚本再依赖它自检。**
@@ -84,7 +111,7 @@ bash ./install.sh --cert
 | `sudo lanqin-node fail2ban status`、`enable`、`disable` | 查看、启用或撤回本安装器管理的 SSH 防护规则 |
 | `sudo lanqin-node ssh repair`、`sudo lanqin-node cert repair` | 在本机输入新地址与单次码，分别换绑。旧身份需在原主控撤销 |
 | `sudo lanqin-node update --check --from /路径/发行目录` | 核验目录内的归档与同名 `.sig`，显示 SHA-256，不更新、不联网发现版本 |
-| `sudo lanqin-node update cert --from /路径/发行目录` | 可选 `ssh`、`cert`、`all`；默认更新已安装组件，随包更新 CLI。目录默认为当前目录 |
+| `sudo lanqin-node update cert --from /路径/发行目录` | 可选 `ssh`、`cert`、`all`；默认更新已安装组件，随包更新 CLI。不传 `--from` 时使用在线源 |
 | `sudo lanqin-node uninstall` | 选择 `ssh`、`cert` 或 `cli` 并确认。移除 CLI 只删除本工具的入口、二进制及缓存，不影响服务 |
 
 授权变更在本机立即生效，下一次同步反映到 DNS。若希望立即刷新，可另执行 `sudo lanqin-node cert sync`。菜单不使用 `--yes`；批处理可以在明确指定目标后使用该参数确认，不能代替站点授权、配对码或发行验签。自动化脚本可使用 `--help` 查询参数和非零退出码判断失败。原生 Hub 同机时，CLI 禁止换绑、更新或卸载其 SSH 组件。

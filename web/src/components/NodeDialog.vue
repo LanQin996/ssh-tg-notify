@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
+import NodeSources from './NodeSources.vue'
 import { api, clock, errorText, type Pair, type Server } from '@/lib/api'
 
 type Action = 'add' | 'rename' | 'pair' | 'revoke'
@@ -105,6 +106,7 @@ async function submit() {
         <p v-if="pairing.hardening !== undefined" class="-mt-1 text-xs text-muted-foreground">
           SSH 防护：{{ pairing.hardening ? '新装时尝试启用 Fail2ban' : '跳过 Fail2ban' }}
         </p>
+        <NodeSources kind="ssh" :skip-hardening="pairing.hardening === false" />
         <Button v-if="command" variant="outline" class="h-10 w-full" aria-label="复制安装命令" @click="copy(command, 'command')">
           <template v-if="copied === 'command'"><Check/>已复制安装命令</template><template v-else><Copy/>旧版仅 SSH · 信任总控下载</template>
         </Button>

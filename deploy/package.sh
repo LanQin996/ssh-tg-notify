@@ -30,10 +30,16 @@ bash -n "$out/install.sh"
 (cd "$out" && sha256sum ssh-tg-{hub,agent}-linux-x86_64.tar.gz install.sh > SHA256SUMS && sha256sum -c SHA256SUMS)
 cp "$release/lanqin-cert-agent" "$release/lanqin-cert-helper" deploy/node-install.sh deploy/systemd/lanqin-cert* "$out/"
 cp "$release/lanqin-node" "$out/"
+version=$(cargo pkgid -p lanqin-node)
+version=${version##*@}
+version=${version##*#}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] || exit 1
+printf '%s\n' "$version" > "$out/lanqin-node-version.txt"
 tar -czf "$out/lanqin-node-linux-x86_64.tar.gz" --owner=0 --group=0 --numeric-owner -C "$out" \
-    install.sh node-install.sh lanqin-node lanqin-cert-agent lanqin-cert-helper lanqin-cert.service lanqin-cert.timer \
+    install.sh node-install.sh lanqin-node-version.txt lanqin-node lanqin-cert-agent lanqin-cert-helper lanqin-cert.service lanqin-cert.timer \
     lanqin-cert-helper.socket lanqin-cert-helper@.service lanqin-cert-recover.service \
     ssh-tg-agent-linux-x86_64.tar.gz SHA256SUMS
 tar -czf "$dest/ssh-tg-notify-linux-x86_64.tar.gz" --owner=0 --group=0 --numeric-owner \
     --transform='s,^,ssh-tg-notify/,' README.md DOCKER.md LICENSE deploy/nginx.conf deploy/Caddyfile \
     -C "$PWD/$out" install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz
+(cd "$out" && sha256sum lanqin-node-linux-x86_64.tar.gz lanqin-node-version.txt >> SHA256SUMS)

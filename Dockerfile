@@ -22,6 +22,8 @@ RUN test "$(uname -m)" = x86_64 \
     && install -d -o 10001 -g 10001 -m 0700 /image/etc/ssh-tg /image/var/lib/ssh-tg-hub \
     && install -D -m 0755 target/x86_64-unknown-linux-musl/release/ssh-tg-hub /image/usr/local/bin/ssh-tg-hub \
     && install -D -m 0644 dist/rust/ssh-tg-agent-linux-x86_64.tar.gz /image/usr/local/share/ssh-tg/ssh-tg-agent-linux-x86_64.tar.gz \
+    && install -d -m 0755 /image/usr/local/share/lanqin-node \
+    && install -m 0644 dist/rust/lanqin-node-linux-x86_64.tar.gz dist/rust/lanqin-node-version.txt /image/usr/local/share/lanqin-node/ \
     && install -m 0644 LICENSE /image/usr/local/share/ssh-tg/LICENSE
 
 FROM scratch

@@ -4,7 +4,7 @@ use std::fs;
 use tempfile::TempDir;
 const HOME: &str = "/usr/local/lib/lanqin-node";
 pub const CACHE: &str = "/usr/local/lib/lanqin-node/release";
-const PACKAGE: &str = "lanqin-node-linux-x86_64.tar.gz";
+pub const PACKAGE: &str = "lanqin-node-linux-x86_64.tar.gz";
 const KEY: &str = "/etc/lanqin-release.pem";
 
 fn checked_key(path: &Path) -> Result<()> {
@@ -36,15 +36,21 @@ fn snapshot(source: &Path, work: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn verified(dir: &Path) -> Result<TempDir> {
-    checked_key(Path::new(KEY))?;
+pub fn trust() -> Result<()> {
+    checked_key(Path::new(KEY))
+}
+pub fn private_dir() -> Result<TempDir> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let temp = builder.prefix("lanqin-cli.").tempdir_in("/var/tmp")?;
+    Ok(builder.prefix("lanqin-cli.").tempdir_in("/var/tmp")?)
+}
+pub fn verified(dir: &Path) -> Result<TempDir> {
+    trust()?;
+    let temp = private_dir()?;
     snapshot(dir, temp.path())?;
     run(fixed("/usr/bin/openssl").current_dir(temp.path()).args([
         "dgst",
@@ -69,7 +75,7 @@ pub fn verified(dir: &Path) -> Result<TempDir> {
     }
     Ok(temp)
 }
-fn script(dir: &TempDir, file: &str, args: &[&str]) -> Result<()> {
+pub fn script(dir: &TempDir, file: &str, args: &[&str]) -> Result<()> {
     run(fixed("/bin/bash")
         .current_dir(dir.path())
         .env("SSH_TG_RELEASE_DIR", dir.path())
@@ -121,12 +127,26 @@ pub fn protect(op: Protection, yes: bool) -> Result<()> {
     }
     script(&verified(Path::new(CACHE))?, "install.sh", &[flag])
 }
-pub fn update(module: Module, dir: &Path, check: bool, yes: bool) -> Result<()> {
-    let release = verified(dir)?;
-    println!("本地发行包验签通过。请与发布方核对版本及摘要，签名不代表版本更新。");
+pub fn update(
+    module: Module,
+    dir: Option<&Path>,
+    source: Option<&str>,
+    check: bool,
+    yes: bool,
+) -> Result<()> {
+    let release = match dir {
+        Some(path) => verified(path)?,
+        None => sources::online(source)?,
+    };
+    let version = sources::version(&release)?;
+    println!("验签通过。当前管理工具 v{VERSION}，发行包 v{version}。");
     run(fixed("/usr/bin/sha256sum")
         .current_dir(release.path())
         .arg("package"))?;
+    if dir.is_none() && version == VERSION && matches!(module, Module::All) {
+        println!("可用源没有更高版本。单独更新组件可指定 ssh 或 cert。");
+        return Ok(());
+    }
     if check {
         return Ok(());
     }
@@ -202,7 +222,7 @@ pub fn uninstall(target: Option<Remove>, yes: bool) -> Result<()> {
                     fs::remove_file(alias)?;
                 }
             }
-            for name in [PACKAGE, "lanqin-node-linux-x86_64.tar.gz.sig"] {
+            for name in [PACKAGE, "lanqin-node-linux-x86_64.tar.gz.sig", "version"] {
                 let p = Path::new(CACHE).join(name);
                 if p.try_exists()? {
                     fs::remove_file(p)?;

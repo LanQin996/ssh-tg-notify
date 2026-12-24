@@ -61,6 +61,69 @@ jobs:
             "$binary" --version
           done
           bash deploy/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiled-node-assets
+          path: |
+            dist/rust/
+            dist/ssh-tg-notify-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # Fresh runner, no checkout and no execution of code from the artifact.
+  sign:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.LANQIN_SIGN_NODE == 'true'
+    environment: node-release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiled-node-assets
+          path: dist
+      - name: Sign stable node bundle when protected release signing is configured
+        env:
+          SIGNING_KEY: ${{ secrets.LANQIN_NODE_RELEASE_KEY }}
+          VERIFY_KEY: ${{ vars.LANQIN_NODE_RELEASE_PUB }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SIGNING_KEY" && -n "$VERIFY_KEY" ]]
+          cd dist/rust
+          pkg=lanqin-node-linux-x86_64.tar.gz
+          [[ -f "$pkg" && ! -L "$pkg" && ! -e "$pkg.sig" ]]
+          sha256sum "$pkg"
+          printf '%s\n' "$SIGNING_KEY" | openssl dgst -sha256 -sign /dev/stdin -out "$pkg.sig" "$pkg"
+          unset SIGNING_KEY
+          openssl dgst -sha256 -verify <(printf '%s\n' "$VERIFY_KEY") -signature "$pkg.sig" "$pkg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-signature
+          path: dist/rust/lanqin-node-linux-x86_64.tar.gz.sig
+          if-no-files-found: error
+
+  package:
+    needs: [build, sign]
+    if: >-
+      always() && !cancelled() && needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || (needs.sign.result == 'skipped' &&
+      (github.event_name != 'push' || vars.LANQIN_SIGN_NODE != 'true')))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiled-node-assets
+          path: dist
+      - uses: actions/download-artifact@v4
+        if: needs.sign.result == 'success'
+        with:
+          name: node-signature
+          path: dist/rust
+      - name: Include detached node signature in the release inventory
+        if: needs.sign.result == 'success'
+        run: cd dist/rust && sha256sum lanqin-node-linux-x86_64.tar.gz.sig >> SHA256SUMS
       - name: Package and verify the Hub image with native Agent downloads
         run: |
           bash deploy/package-docker.sh
@@ -73,7 +136,6 @@ jobs:
           docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
           cp compose.yml docker-hub.sh dist/ssh-tg-notify-{linux,docker}-x86_64.tar.gz dist/rust/
           cd dist/rust
-          sha256sum lanqin-node-linux-x86_64.tar.gz >> SHA256SUMS
           sha256sum compose.yml docker-hub.sh ssh-tg-notify-{linux,docker}-x86_64.tar.gz >> SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
@@ -82,8 +144,8 @@ jobs:
           path: dist/rust/
           if-no-files-found: error
   publish-image:
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    if: always() && !cancelled() && needs.package.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       packages: write
@@ -91,8 +153,8 @@ jobs:
     with:
       artifact: linux-x86_64
   publish:
-    needs: [build, publish-image]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [package, publish-image]
+    if: always() && !cancelled() && needs.package.result == 'success' && needs.publish-image.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -105,7 +167,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
+          extra=(lanqin-node-version.txt)
+          notes='统一分机包尚未签名；需独立签署后才能安装。'
+          if test -s lanqin-node-linux-x86_64.tar.gz.sig; then
+            extra+=(lanqin-node-linux-x86_64.tar.gz.sig)
+            notes='已附分机包签名。请使用通过独立渠道核对的公钥验签。'
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes '新增 LanQin-DNS 关联、节点本地 CSR、宝塔 Nginx 证书组件和 lanqin 本机菜单。统一分机包 lanqin-node-linux-x86_64.tar.gz 是待独立签名的构建产物，SHA256SUMS 不能代替签名。请按仓库 CERTIFICATES.md 在独立发布环境签名，在分机验签后再安装。请先在非生产节点验收。' \
+            --notes "$notes 下载源、加速缓存及安装说明见 CERTIFICATES.md。" "${extra[@]}" \
             lanqin-node-linux-x86_64.tar.gz compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
             ssh-tg-notify-{linux,docker}-x86_64.tar.gz

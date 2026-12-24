@@ -24,6 +24,7 @@ pub fn router(db: Db) -> Router {
         .route("/api/v1/heartbeat", post(heartbeat))
         .route("/api/v1/events", post(event))
         .merge(crate::apps::routes())
+        .merge(crate::node_files::routes())
         .layer(DefaultBodyLimit::max(8192))
         .with_state(db)
 }

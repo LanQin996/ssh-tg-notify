@@ -1,6 +1,7 @@
 //! Local operator interface. No daemon, remote commands or shell prompts.
 mod maintenance;
 mod menu;
+mod sources;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
@@ -53,12 +54,32 @@ enum Action {
     /// 管理 SSH 防护
     #[command(subcommand)]
     Fail2ban(Protection),
-    /// 从本地独立签名发行包检查或升级，不从主控下载
+    /// 管理本地下载源与测速策略
+    #[command(subcommand)]
+    Source(sources::Manage),
+    /// 从主控缓存、CDN 或 GitHub 验签安装
+    Install {
+        #[arg(value_enum)]
+        module: Module,
+        /// HTTPS 主控根地址，仅用于下载
+        #[arg(long)]
+        hub: Option<String>,
+        /// 额外的 HTTPS 镜像目录，可重复
+        #[arg(long)]
+        mirror: Vec<String>,
+        #[arg(long)]
+        no_hardening: bool,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// 在线验签更新；使用 --from 指定本地离线包目录
     Update {
         #[arg(value_enum, default_value = "all")]
         module: Module,
-        #[arg(long, default_value = ".")]
-        from: PathBuf,
+        #[arg(long, conflicts_with = "source")]
+        from: Option<PathBuf>,
+        #[arg(long)]
+        source: Option<String>,
         #[arg(long)]
         check: bool,
     },
@@ -332,11 +353,20 @@ fn execute(action: Action, yes: bool) -> Result<()> {
             maintenance::repair(matches!(action, Action::Ssh(_)), yes)
         }
         Action::Fail2ban(mode) => maintenance::protect(mode, yes),
+        Action::Source(op) => sources::manage(op),
+        Action::Install {
+            module,
+            hub,
+            mirror,
+            no_hardening,
+            source,
+        } => sources::install(module, hub, mirror, no_hardening, source.as_deref(), yes),
         Action::Update {
             module,
             from,
+            source,
             check,
-        } => maintenance::update(module, &from, check, yes),
+        } => maintenance::update(module, from.as_deref(), source.as_deref(), check, yes),
         Action::Uninstall { module } => maintenance::uninstall(module, yes),
         _ => unreachable!(),
     }
