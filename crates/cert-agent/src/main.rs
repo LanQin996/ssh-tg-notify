@@ -82,6 +82,19 @@ impl Client {
         }
         Ok(serde_json::from_slice(&buf)?)
     }
+    async fn report(&self, task: &Task, state: &str, fp: &str) -> Result<()> {
+        let ack: Ack = self
+            .call(
+                "results",
+                Some(json!({
+                    "site":task.site, "order":task.order, "state":state, "fingerprint":fp
+                })),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("部署状态回传失败，请核对主控版本及连接"))?;
+        ensure!(ack.accepted, "主控未确认部署结果");
+        Ok(())
+    }
     async fn task(&self, task: Task, sites: &[Site]) -> Result<()> {
         ensure!(
             sites.iter().any(|s| s.id == task.site)
@@ -107,27 +120,47 @@ impl Client {
                 _ => anyhow::bail!("local policy"),
             },
             "ready" if !task.stage => {
-                let order: Order = self.call(&format!("orders/{}", task.order), None).await?;
-                ensure!(
-                    order.state == "ready" && order.chain.len() <= 65536,
-                    "order not ready"
-                );
-                let (state, fp) = match local(Request::Install {
+                let order = match self
+                    .call::<Order>(&format!("orders/{}", task.order), None)
+                    .await
+                {
+                    Ok(order) if order.state == "ready" && order.chain.len() <= 65536 => order,
+                    _ => {
+                        self.report(&task, "pull_failed", "").await?;
+                        anyhow::bail!("证书链拉取失败")
+                    }
+                };
+                let reply = local(Request::Install {
                     task: task.clone(),
                     chain: order.chain,
-                })? {
-                    Reply::Done { state, fingerprint } => (state, fingerprint),
-                    Reply::Wait => return Ok(()),
-                    Reply::Denied => ("rejected".into(), String::new()),
-                    _ => anyhow::bail!("IPC"),
-                };
-                let ack:Ack=self.call("results",Some(json!({"site":task.site,"order":task.order,"state":state,"fingerprint":fp}))).await?;
-                ensure!(ack.accepted, "result not acknowledged")
+                });
+                let (state, fp) = deployment_result(reply.as_ref().ok());
+                self.report(&task, state, fp).await?;
+                ensure!(
+                    matches!(state, "deployed" | "reload_wait"),
+                    "部署未完成：{state}"
+                );
             }
             "queued" | "issuing" | "failed" => (),
             _ => anyhow::bail!("unknown state"),
         };
         Ok(())
+    }
+}
+// Only fixed codes and the deployed leaf fingerprint leave the node.
+fn deployment_result(reply: Option<&Reply>) -> (&'static str, &str) {
+    match reply {
+        Some(Reply::PreflightFailed { home: true }) => ("preflight_home", ""),
+        Some(Reply::PreflightFailed { home: false }) => ("preflight_failed", ""),
+        Some(Reply::Wait) => ("reload_wait", ""),
+        Some(Reply::Denied) => ("rejected", ""),
+        Some(Reply::Done { state, fingerprint }) => match state.as_str() {
+            "deployed" if ssh_tg_common::hex_id(fingerprint) => ("deployed", fingerprint),
+            "rolled_back" => ("rolled_back", ""),
+            "rollback_failed" => ("rollback_failed", ""),
+            _ => ("deploy_failed", ""),
+        },
+        _ => ("helper_unavailable", ""),
     }
 }
 fn valid_order(s: &str) -> bool {
@@ -178,8 +211,11 @@ async fn main() -> Result<()> {
     ensure!(schedule.tasks.len() <= sites.len(), "invalid schedule");
     let mut errors = 0;
     for task in schedule.tasks {
-        if !seen.insert(task.site.clone()) || c.task(task, &sites).await.is_err() {
-            errors += 1
+        if !seen.insert(task.site.clone()) {
+            errors += 1;
+        } else if let Err(err) = c.task(task, &sites).await {
+            eprintln!("证书任务未完成：{err}");
+            errors += 1;
         }
     }
     ensure!(errors == 0, "{errors} certificate tasks incomplete");
@@ -217,6 +253,23 @@ async fn wait_approval(c: &Client, proof: &str) -> Result<Grant> {
     }
     anyhow::bail!("一键配对超时，请在分机重新发起")
 }
+#[test]
+fn deployment_reports_are_sanitized() {
+    for (home, code) in [(true, "preflight_home"), (false, "preflight_failed")] {
+        assert_eq!(
+            deployment_result(Some(&Reply::PreflightFailed { home })),
+            (code, "")
+        );
+    }
+    let reply = Reply::Done {
+        state: "/home/private".into(),
+        fingerprint: "secret".into(),
+    };
+    assert_eq!(deployment_result(Some(&reply)), ("deploy_failed", ""));
+    assert_eq!(deployment_result(None), ("helper_unavailable", ""));
+    assert_eq!(deployment_result(Some(&Reply::Wait)), ("reload_wait", ""));
+}
+
 #[test]
 fn order_is_one_segment() {
     assert!(!valid_order("../orders/1234567890"));

@@ -107,9 +107,10 @@ if [[ $mode == --cert-sites ]]; then
     exit 0
 fi
 if [[ $mode == --cert-uninstall ]]; then
+    [[ ! -e $base/journal ]] || { printf '%s\n' '存在未完成的证书事务，请先检查并恢复，勿删除 journal。' >&2; exit 1; }
     systemctl disable --now "${active[@]}"
     systemctl stop lanqin-cert.service
-    "$helper" recover
+    [[ ! -e $base/journal ]] || { printf '%s\n' '停止过程中发现未完成的事务，已取消卸载。' >&2; exit 1; }
     for unit in "${units[@]}"; do rm -f -- "/etc/systemd/system/$unit"; done
     rm -f -- "$helper" "$agent"
     systemctl daemon-reload
@@ -147,7 +148,14 @@ done
 install -o root -g root -m 0755 ./lanqin-cert-agent ./lanqin-cert-helper /usr/local/bin/
 install -o root -g root -m 0644 "${units[@]}" /etc/systemd/system/
 systemctl daemon-reload
-if [[ -e $base/journal ]]; then "$helper" recover; fi
+if [[ -e $base/journal ]]; then
+    # Leave recovery to the isolated unit, never run the installer as a
+    # substitute for the recovery sandbox or trigger a new order on upgrade.
+    printf '%s\n' '证书程序已更新，发现遗留事务，未启动定时器、未执行恢复或同步。' >&2
+    printf '%s\n' '请保留 journal 与备份，先运行 sudo lanqin-node cert preflight。确认后执行 sudo lanqin-node cert recover。' >&2
+    printf '%s\n' '恢复并核对成功后，请启动 lanqin-cert-helper.socket 和 lanqin-cert.timer。' >&2
+    exit 0
+fi
 if [[ ! -s $conf/sites.json ]]; then "$helper" configure; fi
 
 # Generate the verifier locally. Only its hash is passed to the Hub, under the

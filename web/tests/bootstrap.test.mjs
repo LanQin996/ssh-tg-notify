@@ -83,3 +83,12 @@ test('certificate discovery sends only a challenge to the Hub and requires a con
  assert.match(invoke('m'),/stop-2/)
  assert.match(invoke('q'),/stop-1/)
 })
+
+test('upgrade with a pending transaction does not run recovery or start sync',()=>{
+ const installer=readFileSync(new URL('../../deploy/node-install.sh',import.meta.url),'utf8')
+ const afterReload=installer.slice(installer.lastIndexOf('systemctl daemon-reload')+'systemctl daemon-reload'.length)
+ const guard=afterReload.slice(0,afterReload.indexOf('if [[ ! -s $conf/sites.json ]]'))
+ assert.ok(guard.includes('if [[ -e $base/journal ]]'))
+ const run='set -eu; helper=false; systemctl(){ exit 10; }; '+guard.replace('$base/journal','/dev/null')+'printf unexpected'
+ assert.equal(bash(['-c',run],''),'')
+})

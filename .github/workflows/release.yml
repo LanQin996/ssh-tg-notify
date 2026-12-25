@@ -181,6 +181,6 @@ jobs:
           extra=(lanqin-node-version.txt lanqin-node-linux-x86_64.tar.gz.sig lanqin-release.pem lanqin-bootstrap.sh)
           notes="已附签名、公钥和首装引导。ghfast.top 仅作为第三方兜底。引导 SHA-256: $(sha256sum lanqin-bootstrap.sh | cut -d ' ' -f1)。"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes "宝塔 Nginx 站点授权支持本机确认后收紧私钥权限，并汇总无关系统配置。更新证书组件后运行 sudo lanqin-node cert authorize。修复与站点授权需分别确认。$notes 下载源、加速缓存及安装说明见 CERTIFICATES.md。" "${extra[@]}" \
+            --notes "部署前在隔离环境检查 Nginx，新增本机 cert preflight、cert trust 与 cert recover。请先升级 LanQin DNS 至 v0.6.1；有遗留事务时请保留 journal 并按 CERTIFICATES.md 检查恢复。$notes" "${extra[@]}" \
             lanqin-node-linux-x86_64.tar.gz compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
             ssh-tg-notify-{linux,docker}-x86_64.tar.gz

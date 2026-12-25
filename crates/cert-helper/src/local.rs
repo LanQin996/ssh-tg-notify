@@ -1,7 +1,8 @@
 use crate::{
     nginx::{self, CERT, SNIPPET, STUB},
-    policy, tls,
+    policy, tls, trust,
 };
+mod upstream;
 use anyhow::{Context, Result, ensure};
 use rcgen::KeyPair;
 use serde::{Deserialize, Serialize};
@@ -662,59 +663,67 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     if !policy::may_reload(ts, last) {
         return Ok(Reply::Wait);
     }
-    let backup_id = sha256(&order);
-    ensure!(!s.history.contains(&backup_id), "reused order");
-    let dir = base.join(&backup_id);
-    if !old.first_issue {
-        fs::create_dir_all(&dir)?;
-        File::open(&base)?.sync_all()?;
-        for name in ["fullchain.pem", "privkey.pem"] {
-            atomic(&dir.join(name), &bytes(&g.dir.join(name))?, 0o600)?
-        }
-    }
-    let journal = Journal {
-        id: g.id.clone(),
-        order: order.clone(),
-        new: new.fingerprint.clone(),
-        old: old.fingerprint,
-    };
-    write_json(&stamp, &ts)?;
-    write_json(&root("journal"), &journal)?;
-    let key_pem = key.serialize_pem();
-    let result = if old.first_issue {
-        activate(g, &pem, key_pem.as_bytes(), &new.fingerprint)
-    } else {
-        replace(g, &pem, key_pem.as_bytes(), &new.fingerprint)
-    };
-    if result.is_err() {
-        return Ok(rollback(g, &journal).unwrap_or(Reply::Done {
-            state: "rollback_failed".into(),
-            fingerprint: String::new(),
-        }));
-    }
-    s.finished = order.clone();
-    s.active.clear();
-    s.result = "deployed".into();
-    s.fingerprint = new.fingerprint;
-    if !old.first_issue {
-        s.history.push(backup_id);
-    }
-    let expired = if s.history.len() > 2 {
-        Some(s.history.remove(0))
-    } else {
-        None
-    };
-    save(g, &s)?;
-    clear_journal()?;
-    let _ = fs::remove_file(keypath);
-    if let Some(id) = expired {
-        let dir = base.join(id);
-        for name in ["privkey.pem", "fullchain.pem"] {
-            let _ = fs::remove_file(dir.join(name));
-        }
-        let _ = fs::remove_dir(dir);
-    }
-    Ok(done(&s))
+    // Run inside the actual socket-activated unit, before backups, cooldown,
+    // journal creation, or any live certificate/configuration write. The same
+    // pending key and order can be reused after the local issue is resolved.
+    policy::guarded_install(
+        || preflight(false),
+        || {
+            let backup_id = sha256(&order);
+            ensure!(!s.history.contains(&backup_id), "reused order");
+            let dir = base.join(&backup_id);
+            if !old.first_issue {
+                fs::create_dir_all(&dir)?;
+                File::open(&base)?.sync_all()?;
+                for name in ["fullchain.pem", "privkey.pem"] {
+                    atomic(&dir.join(name), &bytes(&g.dir.join(name))?, 0o600)?
+                }
+            }
+            let journal = Journal {
+                id: g.id.clone(),
+                order: order.clone(),
+                new: new.fingerprint.clone(),
+                old: old.fingerprint,
+            };
+            write_json(&stamp, &ts)?;
+            write_json(&root("journal"), &journal)?;
+            let key_pem = key.serialize_pem();
+            let result = if old.first_issue {
+                activate(g, &pem, key_pem.as_bytes(), &new.fingerprint)
+            } else {
+                replace(g, &pem, key_pem.as_bytes(), &new.fingerprint)
+            };
+            if result.is_err() {
+                return Ok(rollback(g, &journal).unwrap_or(Reply::Done {
+                    state: "rollback_failed".into(),
+                    fingerprint: String::new(),
+                }));
+            }
+            s.finished = order.clone();
+            s.active.clear();
+            s.result = "deployed".into();
+            s.fingerprint = new.fingerprint;
+            if !old.first_issue {
+                s.history.push(backup_id);
+            }
+            let expired = if s.history.len() > 2 {
+                Some(s.history.remove(0))
+            } else {
+                None
+            };
+            save(g, &s)?;
+            clear_journal()?;
+            let _ = fs::remove_file(keypath);
+            if let Some(id) = expired {
+                let dir = base.join(id);
+                for name in ["privkey.pem", "fullchain.pem"] {
+                    let _ = fs::remove_file(dir.join(name));
+                }
+                let _ = fs::remove_dir(dir);
+            }
+            Ok(done(&s))
+        },
+    )
 }
 fn clear_journal() -> Result<()> {
     fs::remove_file(root("journal"))?;
@@ -809,6 +818,69 @@ fn nginx_process() -> Result<Command> {
         .stdin(std::process::Stdio::null());
     Ok(cmd)
 }
+
+// Local diagnostics use the shipped helper unit's restrictions. Deployment
+// always runs directly inside its service (including any local drop-ins).
+fn preflight(simulate: bool) -> Result<(), bool> {
+    let nginx = nginx_process().map_err(|_| false)?;
+    let mut cmd = if simulate {
+        let mut run = Command::new("/usr/bin/systemd-run");
+        run.env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .args([
+                "--quiet",
+                "--pipe",
+                "--wait",
+                "--collect",
+                "-p",
+                "RuntimeMaxSec=90",
+            ]);
+        for line in include_str!("../../../deploy/systemd/lanqin-cert-helper@.service").lines() {
+            if let Some((key, _)) = line.split_once('=')
+                && matches!(
+                    key,
+                    "UMask"
+                        | "NoNewPrivileges"
+                        | "PrivateTmp"
+                        | "ProtectHome"
+                        | "ProtectSystem"
+                        | "ReadWritePaths"
+                        | "InaccessiblePaths"
+                        | "ProtectKernelTunables"
+                        | "ProtectControlGroups"
+                        | "RestrictAddressFamilies"
+                        | "IPAddressDeny"
+                        | "IPAddressAllow"
+                )
+            {
+                run.arg("-p").arg(line);
+            }
+        }
+        run.arg("--")
+            .arg(nginx.get_program())
+            .args(nginx.get_args());
+        run
+    } else {
+        nginx
+    };
+    let output = cmd
+        .arg("-t")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| false)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let home = trust::home_error(&output.stderr);
+    if home {
+        eprintln!(
+            "Nginx 预检失败：引用了受 ProtectHome 保护的路径。请在本机执行 sudo lanqin-node cert trust 检查上游信任证书。"
+        );
+    } else {
+        eprintln!("Nginx 预检失败，请检查本机配置和服务隔离环境。");
+    }
+    Err(home)
+}
 fn check_include(g: &Grant) -> Result<()> {
     // -T validates syntax and confirms this isn't an unused vhost file.
     // Never log the dump: unrelated server blocks can contain credentials.
@@ -897,7 +969,14 @@ pub fn run() -> Result<()> {
         ensure!(
             matches!(
                 cmd.as_str(),
-                "configure" | "recover" | "list" | "check" | "authorize" | "revoke"
+                "configure"
+                    | "recover"
+                    | "list"
+                    | "check"
+                    | "authorize"
+                    | "revoke"
+                    | "preflight"
+                    | "trust"
             ),
             "mode"
         );
@@ -906,10 +985,25 @@ pub fn run() -> Result<()> {
     checked(Path::new(BASE), true)?;
     let lock = File::create(root("lock"))?;
     lock.lock()?;
+    let unfinished = root("journal").try_exists()?;
+    if cmd == "preflight" || cmd == "trust" {
+        if unfinished {
+            eprintln!(
+                "存在未完成的部署事务。请保留 journal 和备份，修复配置后执行 sudo lanqin-node cert recover。"
+            );
+        }
+        if cmd == "trust" {
+            return upstream::wizard();
+        }
+        preflight(true).map_err(|_| anyhow::anyhow!("隔离预检未通过；未修改站点"))?;
+        println!("Nginx 隔离预检通过（按出厂服务策略模拟，实际部署会再次检查）。");
+        ensure!(!unfinished, "仍需处理未完成的部署事务");
+        return Ok(());
+    }
     if matches!(cmd.as_str(), "list" | "check" | "authorize" | "revoke") {
         ensure!(
-            !root("journal").try_exists()?,
-            "存在未完成的部署事务，请先检查并恢复"
+            !unfinished,
+            "存在未完成的部署事务，请先执行 sudo lanqin-node cert preflight，勿删除 journal"
         );
         return match cmd.as_str() {
             "authorize" => configure(true),
@@ -925,7 +1019,11 @@ pub fn run() -> Result<()> {
             _ => inspect(cmd == "check"),
         };
     }
-    if root("journal").exists() {
+    if unfinished {
+        ensure!(
+            cmd == "recover",
+            "存在未完成的部署事务，请保留备份并执行 sudo lanqin-node cert preflight；请勿删除 journal"
+        );
         let j: Journal = read_json(&root("journal"))?;
         let grants: Vec<Grant> = read_json(Path::new(CONFIG))?;
         let g = grants

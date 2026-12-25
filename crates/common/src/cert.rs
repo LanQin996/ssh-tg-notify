@@ -31,6 +31,8 @@ pub enum Reply {
     Sites { sites: Vec<Site> },
     Csr { csr: String },
     Done { state: String, fingerprint: String },
+    // Only a category crosses the socket, never stderr, a path or PEM data.
+    PreflightFailed { home: bool },
     Wait,
     Denied,
 }
@@ -54,7 +56,12 @@ mod tests {
 
     #[test]
     fn fixed_ipc() {
-        for raw in [r#"{"op":"shell"}"#, r#"{"op":"install","path":"extra"}"#] {
+        for raw in [
+            r#"{"op":"shell"}"#,
+            r#"{"op":"trust"}"#,
+            r#"{"op":"recover"}"#,
+            r#"{"op":"install","path":"extra"}"#,
+        ] {
             assert!(serde_json::from_str::<Request>(raw).is_err())
         }
     }

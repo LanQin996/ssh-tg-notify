@@ -129,6 +129,9 @@ bash ./install.sh --cert
 | `sudo lanqin-node ssh status`、`sudo lanqin-node ssh restart` | 查询或重启 SSH 监控，不是重启 sshd |
 | `sudo lanqin-node cert status`、`sudo lanqin-node cert sync` | 定时器、Helper 套接字、最近执行结果；触发一次同步，仍受本地策略限制 |
 | `sudo lanqin-node cert list`、`sudo lanqin-node cert check` | 列出站点 ID、SAN、到期时间及指纹，或验证本地 HTTPS、证书链和指纹 |
+| `sudo lanqin-node cert preflight` | 使用临时 systemd 单元模拟随包 Helper 的隔离策略，检查 Nginx 并提示未完成事务，不安装证书。实际部署还会在真正的 Helper 环境中检查，包括本机 drop-in。 |
+| `sudo lanqin-node cert trust` | 仅本机终端可操作的上游信任证书迁移和轮换，需核对指纹。不是站点 TLS 私钥导入。 |
+| `sudo lanqin-node cert recover` | 定时器已停止且没有同步运行时，由本机管理员确认后启动隔离恢复服务，可能回滚和重载。不是重新签发。 |
 | `sudo lanqin-node cert authorize` | 逐项追加新授权，保留已授权站点及在途请求；不同于 `--cert-sites` 全量重选 |
 | `sudo lanqin-node cert revoke` | 选择一个站点并确认，只撤销本地授权，不吊销 CA 证书或删除文件。也可指定完整站点 ID |
 | `sudo lanqin-node fail2ban status`、`enable`、`disable` | 查看、启用或撤回本安装器管理的 SSH 防护规则 |
@@ -168,6 +171,16 @@ Hub 只读取授权分机的证书摘要，不收站点域名和证书内容。T
 
 ## 4. 运维与验收
 
+### Nginx 信任文件与 ProtectHome
+
+如果普通 `nginx -t` 正常但隔离预检失败，先核对受保护目录的引用。不要关闭 `ProtectHome`、放开整个 home 或关闭 `proxy_ssl_verify`。预检失败不会写入线上证书、重载时间戳或部署日志文件 journal。先升级 DNS 主控使其能够记录新增的固定状态码，再升级分机。已签发订单在临时阻塞时保留；不要通过暂停再恢复计划来重试临时故障，这会清空订单。
+
+1. 对遗留事务，先停止 `lanqin-cert.timer` 并等待当前同步结束。备份网站配置、证书文件对及 Helper 状态。升级遇到 journal 时安装器只更新程序和服务文件，保留现场，不自动恢复或启动同步。已有的 systemd 开机恢复策略仍生效。
+2. 在目标机器执行 `sudo lanqin-node cert preflight`。若有 journal，即使预检通过也会提示仍需恢复。该命令只模拟出厂单元；本机额外限制可能让实际检查更严格。
+3. 如果已授权的普通 HTTPS 站点具有单独成行的 `proxy_ssl_verify on;` 和唯一的 `proxy_ssl_trusted_certificate /home/<项目>/certs/server.crt;`，使用 `sudo lanqin-node cert trust` 选择站点。只接受 /home 下单层项目目录、无符号链接、可信目录、单张有效期内的公开 PEM 证书。上级目录须归 root，末两级允许容器 UID 65532。多证书链、私钥、动态路径、通过 include 定义的指令和首签绑定配置交由管理员核对。向导不接受路径或远程授权，不支持 --yes。
+4. 与可信来源独立比对完整 SHA-256，确认后输入末 12 位。副本写到 `/etc/lanqin/trust/<指纹>.crt`，原配置备份位于 `/var/lib/lanqin-helper/trust-*.bak`；向导只改动该条信任路径，检查失败且没有外部改动时恢复配置，不重载。更新上游证书后需要再次运行向导、独立核对新指纹；不会自动信任新文件。
+5. 有遗留事务时，在确认无其他写入后运行 `sudo lanqin-node cert recover`；无事务时由管理员按维护流程检查并重载 Nginx。核对 `sudo lanqin-node cert check`、真实业务入口、上游 HTTPS 和主控状态后，再启动 `sudo systemctl start lanqin-cert-helper.socket lanqin-cert.timer`。若原计划因回滚失败已暂停，需单独核对再恢复；恢复旧证书不代表部署了新证书。
+
 ```bash
 systemctl status lanqin-cert.timer lanqin-cert-helper.socket
 systemctl list-timers lanqin-cert.timer
@@ -177,6 +190,6 @@ sudo systemctl start lanqin-cert.service
 ```
 
 - DNS 先做预演，确认 TXT 已清理；预演不下发证书。暂停旧面板部署计划后再建正式计划。轮询约 15 分钟并有随机延迟，签发和部署可能跨多个周期。每站每滚动 24 小时最多三次新请求，全机正常重载间隔至少 10 分钟，失败时回滚另行重载。确认新指纹及业务入口后才逐步移除旧宝塔 API 权限。
-- 本机 Helper 的状态及恢复材料在 `/var/lib/lanqin-helper`，包含敏感私钥。使用 root 受控加密备份，部署历史保留最近两份成功切换前的快照。不要分享目录或覆盖现场。若出现检查失败、站点路径漂移或回滚失败，暂停 DNS 计划与节点定时器，核对本地文件及日志。确认无其他工具写入后，在本机运行 `sudo /usr/local/bin/lanqin-cert-helper recover` 处理未完成的事务；若仍失败，由管理员恢复原有匹配文件对，先检查 Nginx 配置再平滑重载，并验证 SNI。重新启用定时器前先解决冲突。
+- 本机 Helper 的状态及恢复材料在 `/var/lib/lanqin-helper`，包含敏感私钥。使用 root 受控加密备份，部署历史保留最近两份成功切换前的快照。不要分享目录或覆盖现场。若出现站点路径漂移或回滚失败，暂停 DNS 计划与节点定时器，核对本地文件及日志。确认无其他工具写入后，按上面的步骤恢复；若仍失败，由管理员恢复原有匹配文件对，先检查 Nginx 配置再平滑重载，并验证 SNI。重新启用定时器前先解决冲突。
 - DNS 备份不含节点私钥。恢复 DNS 后使用新的证书配对码和 `--cert-repair`，重新确认每个计划及映射。停管需分别吊销主控身份、本地取消授权并按需卸载。
 - 生产前以隔离试点验收验签失败、未授权站点不可用、拒绝不匹配证书、重载失败回滚、服务中断恢复、撤销与双平台分别离线等情形。本文是部署流程，不代表已完成实际 Linux、Telegram、公开 CA 或线上站点验证。

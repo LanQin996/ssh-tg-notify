@@ -136,6 +136,12 @@ enum Cert {
     List,
     /// 检查有效期、证书链、指纹和本地 HTTPS 入口
     Check,
+    /// 按证书服务的隔离策略检查 Nginx 和未完成事务，不部署
+    Preflight,
+    /// 本机交互迁移已授权反代站点的公开信任证书
+    Trust,
+    /// 确认后在隔离恢复服务内处理遗留事务，可能重载 Nginx
+    Recover,
     /// 立即触发一次同步，不强制签发
     Sync,
     /// 交互追加站点授权
@@ -334,10 +340,54 @@ fn execute(action: Action, yes: bool) -> Result<()> {
             require_unit(SSH)?;
             run(fixed(CTL).args(["restart", SSH]))
         }
+        Action::Cert(Cert::Preflight) => run(fixed(HELPER).arg("preflight")),
+        Action::Cert(Cert::Trust) => {
+            ensure!(
+                !yes && io::stdin().is_terminal(),
+                "必须本机交互确认，不接受 --yes"
+            );
+            run(fixed(HELPER).arg("trust"))
+        }
+        Action::Cert(Cert::Recover) => {
+            ensure!(
+                !yes && io::stdin().is_terminal(),
+                "必须本机交互确认，不接受 --yes"
+            );
+            let journal = Path::new("/var/lib/lanqin-helper/journal");
+            if !journal.try_exists()? {
+                println!("没有未完成的证书部署事务。");
+                return Ok(());
+            }
+            let unit = "lanqin-cert-recover.service";
+            require_unit(unit)?;
+            ensure!(
+                state(TIMER) == "inactive" && matches!(state(CERT).as_str(), "inactive" | "failed"),
+                "请先暂停定时器并等待同步结束：sudo systemctl stop lanqin-cert.timer"
+            );
+            if confirm(
+                false,
+                "已核对备份、确认无其他程序写入证书？恢复可能还原旧证书并重载 Nginx。继续？",
+            )? {
+                run(fixed(CTL).args(["start", unit]))?;
+                ensure!(
+                    !journal.try_exists()?,
+                    "恢复未完成，请保留 journal 和备份并查看证书日志"
+                );
+                println!(
+                    "已处理遗留事务，不代表新证书部署成功。请执行 sudo lanqin-node cert check，确认后执行 sudo systemctl start lanqin-cert-helper.socket lanqin-cert.timer 并核对主控计划。"
+                );
+            }
+            Ok(())
+        }
         Action::Cert(Cert::Sync) => {
             require_unit(CERT)?;
-            run(fixed(CTL).args(["start", CERT]))?;
-            println!("同步完成。签发结果可能需下次同步才能部署。");
+            ensure!(
+                !Path::new("/var/lib/lanqin-helper/journal").try_exists()?,
+                "有未完成的证书事务；请先执行 sudo lanqin-node cert preflight，勿删除 journal"
+            );
+            run(fixed(CTL).args(["start", CERT]))
+                .context("同步或部署未完成，请执行 sudo lanqin-node logs cert -n 40")?;
+            println!("本轮同步结束。部署结果请查看主控站点状态；签发中的任务会在后续同步处理。");
             Ok(())
         }
         Action::Cert(Cert::List | Cert::Check | Cert::Authorize) => {
@@ -409,6 +459,9 @@ mod tests {
             "ssh restart sshd",
             "cert revoke ../site",
             "cert sync --force",
+            "cert trust --path /tmp/key",
+            "cert trust /etc/example",
+            "cert recover --force",
             "logs -n 1001",
             "uninstall --purge",
             "uninstall ssh --purge",

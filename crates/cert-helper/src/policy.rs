@@ -43,9 +43,34 @@ pub fn may_reload(now: i64, last: Option<i64>) -> bool {
     now > 0 && last.is_none_or(|ts| ts > 0 && now - ts >= RELOAD_INTERVAL)
 }
 
+/// Never enter the live-file transaction after a failed service-side check.
+pub fn guarded_install(
+    check: impl FnOnce() -> Result<(), bool>,
+    install: impl FnOnce() -> anyhow::Result<ssh_tg_common::cert::Reply>,
+) -> anyhow::Result<ssh_tg_common::cert::Reply> {
+    match check() {
+        Ok(()) => install(),
+        Err(home) => Ok(ssh_tg_common::cert::Reply::PreflightFailed { home }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_failure_never_enters_transaction() {
+        use ssh_tg_common::cert::Reply;
+        for protected in [false, true] {
+            let result =
+                guarded_install(|| Err(protected), || panic!("transaction started")).unwrap();
+            assert!(matches!(result, Reply::PreflightFailed { home } if home == protected));
+        }
+        assert!(matches!(
+            guarded_install(|| Ok(()), || Ok(Reply::Wait)),
+            Ok(Reply::Wait)
+        ));
+    }
 
     #[test]
     fn key_repair_only_removes_read_permissions() {

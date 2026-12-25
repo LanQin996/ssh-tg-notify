@@ -7,6 +7,8 @@ mod nginx;
 mod policy;
 #[cfg(any(target_os = "linux", test))]
 mod tls;
+#[cfg(any(target_os = "linux", test))]
+mod trust;
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     local::run()
