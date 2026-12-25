@@ -6,7 +6,6 @@ use ssh_tg_common::{
     http_client, origin, read_json, write_json,
 };
 use std::path::Path;
-#[cfg(unix)]
 use std::time::Duration;
 const CFG: &str = "/var/lib/lanqin-cert/agent.json";
 #[derive(Serialize, Deserialize)]
@@ -95,7 +94,7 @@ impl Client {
         ensure!(ack.accepted, "主控未确认部署结果");
         Ok(())
     }
-    async fn task(&self, task: Task, sites: &[Site]) -> Result<()> {
+    async fn task(&self, mut task: Task, sites: &[Site]) -> Result<Option<Task>> {
         ensure!(
             sites.iter().any(|s| s.id == task.site)
                 && valid_order(&task.order)
@@ -114,7 +113,11 @@ impl Client {
                     ensure!(
                         matches!(r.state.as_str(), "queued" | "issuing" | "ready"),
                         "order rejected"
-                    )
+                    );
+                    task.state = r.state;
+                    if !task.stage {
+                        return Ok(Some(task));
+                    }
                 }
                 Reply::Wait => (),
                 _ => anyhow::bail!("local policy"),
@@ -124,27 +127,88 @@ impl Client {
                     .call::<Order>(&format!("orders/{}", task.order), None)
                     .await
                 {
-                    Ok(order) if order.state == "ready" && order.chain.len() <= 65536 => order,
+                    Ok(order) if order.installable() => order,
                     _ => {
                         self.report(&task, "pull_failed", "").await?;
                         anyhow::bail!("证书链拉取失败")
                     }
                 };
-                let reply = local(Request::Install {
-                    task: task.clone(),
-                    chain: order.chain,
-                });
-                let (state, fp) = deployment_result(reply.as_ref().ok());
-                self.report(&task, state, fp).await?;
-                ensure!(
-                    matches!(state, "deployed" | "reload_wait"),
-                    "部署未完成：{state}"
-                );
+                self.install(task, order).await?;
             }
+            "queued" | "issuing" if !task.stage => return Ok(Some(task)),
             "queued" | "issuing" | "failed" => (),
             _ => anyhow::bail!("unknown state"),
         };
+        Ok(None)
+    }
+
+    async fn install(&self, mut task: Task, order: Order) -> Result<()> {
+        ensure!(
+            !task.stage && order.installable(),
+            "invalid deployment order"
+        );
+        task.state = order.state;
+        let reply = local(Request::Install {
+            task: task.clone(),
+            chain: order.chain,
+        });
+        let (state, fp) = deployment_result(reply.as_ref().ok());
+        self.report(&task, state, fp).await?;
+        ensure!(
+            matches!(state, "deployed" | "reload_wait"),
+            "部署未完成：{state}"
+        );
         Ok(())
+    }
+
+    // Follow only orders accepted in this sync, never repeat inventory or CSR writes.
+    // Bound the entire batch, not each site. Never cancel a local installation.
+    async fn follow(&self, mut pending: Vec<Task>) -> usize {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+        let mut budget = 12;
+        let mut errors = 0;
+        for delay in [5, 5, 10, 10] {
+            if pending.is_empty() || budget == 0 {
+                break;
+            }
+            let wake = tokio::time::Instant::now() + Duration::from_secs(delay);
+            if wake >= deadline {
+                break;
+            }
+            tokio::time::sleep_until(wake).await;
+            let mut next = Vec::new();
+            for task in pending {
+                if budget == 0 || tokio::time::Instant::now() >= deadline {
+                    return errors;
+                }
+                budget -= 1;
+                let path = format!("orders/{}", task.order);
+                let result =
+                    tokio::time::timeout_at(deadline, self.call::<Order>(&path, None)).await;
+                match result {
+                    Ok(Ok(order)) if order.installable() => {
+                        if let Err(err) = self.install(task, order).await {
+                            eprintln!("证书任务未完成：{err}");
+                            errors += 1;
+                        }
+                    }
+                    Ok(Ok(order)) if matches!(order.state.as_str(), "queued" | "issuing") => {
+                        next.push(task);
+                    }
+                    // No chain is expected for paused, replaced or failed orders.
+                    // A failed optional read leaves reconciliation to the next sync.
+                    _ => (),
+                }
+            }
+            pending = next;
+        }
+        errors
+    }
+}
+
+impl Order {
+    fn installable(&self) -> bool {
+        self.state == "ready" && (1..=65536).contains(&self.chain.len())
     }
 }
 // Only fixed codes and the deployed leaf fingerprint leave the node.
@@ -210,14 +274,22 @@ async fn main() -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     ensure!(schedule.tasks.len() <= sites.len(), "invalid schedule");
     let mut errors = 0;
+    let mut pending = Vec::new();
     for task in schedule.tasks {
         if !seen.insert(task.site.clone()) {
             errors += 1;
-        } else if let Err(err) = c.task(task, &sites).await {
-            eprintln!("证书任务未完成：{err}");
-            errors += 1;
+            continue;
+        }
+        match c.task(task, &sites).await {
+            Ok(Some(order)) => pending.push(order),
+            Ok(None) => (),
+            Err(err) => {
+                eprintln!("证书任务未完成：{err}");
+                errors += 1;
+            }
         }
     }
+    errors += c.follow(pending).await;
     ensure!(errors == 0, "{errors} certificate tasks incomplete");
     Ok(())
 }
@@ -253,6 +325,61 @@ async fn wait_approval(c: &Client, proof: &str) -> Result<Grant> {
     }
     anyhow::bail!("一键配对超时，请在分机重新发起")
 }
+#[test]
+fn follow_requires_a_ready_nonempty_bounded_chain() {
+    for (state, size, ok) in [
+        ("queued", 1, false),
+        ("issuing", 1, false),
+        ("failed", 1, false),
+        ("ready", 0, false),
+        ("ready", 65536, true),
+        ("ready", 65537, false),
+    ] {
+        let order = Order {
+            state: state.into(),
+            chain: "x".repeat(size),
+        };
+        assert_eq!(order.installable(), ok);
+    }
+}
+
+#[tokio::test]
+async fn follow_only_active_production_orders() -> Result<()> {
+    let client = Client {
+        http: http_client()?,
+        cfg: Config {
+            url: String::new(),
+            credential: String::new(),
+        },
+    };
+    let sites = [Site {
+        id: "site".into(),
+        names: vec!["example.test".into()],
+        expires: 0,
+        fingerprint: String::new(),
+        first_issue: true,
+    }];
+    let mut task = Task {
+        site: "site".into(),
+        order: "A".repeat(26),
+        state: "queued".into(),
+        days: 20,
+        stage: false,
+    };
+    for state in ["queued", "issuing", "failed"] {
+        task.state = state.into();
+        for stage in [true, false] {
+            task.stage = stage;
+            let pending = client.task(task.clone(), &sites).await?;
+            assert_eq!(pending.is_some(), !stage && state != "failed");
+        }
+    }
+    task.state = "issuing".into();
+    task.site = "not-authorized".into();
+    assert!(client.task(task, &sites).await.is_err());
+    Ok(())
+}
+
 #[test]
 fn deployment_reports_are_sanitized() {
     for (home, code) in [(true, "preflight_home"), (false, "preflight_failed")] {

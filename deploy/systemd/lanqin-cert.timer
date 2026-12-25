@@ -3,8 +3,9 @@ Description=Check authorized LanQin certificates
 
 [Timer]
 OnBootSec=2min
-OnUnitInactiveSec=15min
-RandomizedDelaySec=60s
+OnUnitInactiveSec=60s
+RandomizedDelaySec=10s
+AccuracySec=1s
 Unit=lanqin-cert.service
 
 [Install]
