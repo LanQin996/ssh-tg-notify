@@ -7,6 +7,13 @@ pub fn valid_days(days: u8) -> bool {
     (7..=30).contains(&days)
 }
 
+// Strip only excess read access. Never grant owner write permission to a
+// read-only key, or attempt to repair a writable/executable or special file.
+pub fn restricted_key_mode(mode: u32) -> Option<u32> {
+    let bits = mode & 0o7777;
+    (bits & 0o400 != 0 && bits & 0o044 != 0 && bits & !0o644 == 0).then_some(bits & 0o600)
+}
+
 /// Called only for a new order. Subsequent polls reuse the original CSR.
 /// Both staging and takeover count toward the same production safety cap.
 pub fn reserve(
@@ -39,6 +46,17 @@ pub fn may_reload(now: i64, last: Option<i64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_repair_only_removes_read_permissions() {
+        for mode in [0o644, 0o640, 0o604, 0o100644] {
+            assert_eq!(restricted_key_mode(mode), Some(0o600));
+        }
+        assert_eq!(restricted_key_mode(0o444), Some(0o400));
+        for mode in [0o600, 0o400, 0o666, 0o664, 0o755, 0o4644, 0o044] {
+            assert_eq!(restricted_key_mode(mode), None);
+        }
+    }
 
     #[test]
     fn bounded_renewal_window_includes_exact_boundary() {

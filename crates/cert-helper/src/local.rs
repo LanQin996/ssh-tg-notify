@@ -11,9 +11,9 @@ use ssh_tg_common::{
 };
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     net::TcpStream,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -124,8 +124,6 @@ fn location(text: &str) -> Result<(PathBuf, String)> {
         "证书路径不符合宝塔标准目录结构"
     );
     checked(dir, true).context("请检查站点证书目录和父目录权限")?;
-    let key = checked(&dir.join("privkey.pem"), false).context("请检查 privkey.pem 文件及权限")?;
-    ensure!(key.mode() & 0o077 == 0, "privkey.pem 仅限 root 访问");
     let host = field(text, "server_name")?
         .split_whitespace()
         .find(|s| !s.contains('*') && s.contains('.'))
@@ -148,6 +146,9 @@ fn current(g: &Grant) -> Result<Site> {
             first_issue: true,
         });
     }
+    let key =
+        checked(&g.dir.join("privkey.pem"), false).context("请检查 privkey.pem 文件及权限")?;
+    ensure!(key.mode() & 0o077 == 0, "privkey.pem 仅限 root 访问");
     let site = tls::metadata(&g.id, &bytes(&g.dir.join("fullchain.pem"))?)?;
     ensure!(site.names == g.names, "SAN drift");
     Ok(site)
@@ -283,13 +284,77 @@ fn pending(g: &Grant, text: &str) -> Result<bool> {
         inc == nginx::snippet(&g.sni).as_bytes(),
         "HTTPS include 已修改"
     );
-    let key = checked(&g.dir.join("privkey.pem"), false)?;
-    ensure!(key.mode() & 0o077 == 0, "privkey.pem must be root only");
     Ok(false)
 }
 
-fn candidate(p: &Path) -> Result<(Grant, Site)> {
+// Called only by the interactive root-only configure/authorize path. IPC,
+// inspection and deployment always use current() and never repair permissions.
+fn confirm_key_access(g: &Grant, text: &str, chain: &[u8]) -> Result<()> {
+    let path = g.dir.join("privkey.pem");
+    let before = checked(&path, false).context("请检查 privkey.pem 文件及权限")?;
+    if before.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    let target = policy::restricted_key_mode(before.mode())
+        .context("privkey.pem 权限异常，请在本机手动检查")?;
+    ensure!(
+        io::stdin().is_terminal(),
+        "privkey.pem 权限过宽，需在本机终端确认修复"
+    );
+    let kind = if nginx::reverse_proxy(text) {
+        "Nginx 反向代理"
+    } else {
+        "Nginx 网站"
+    };
+    println!("发现站点：{} · {kind} · 已配置 HTTPS", g.sni);
+    println!(
+        "私钥：{path:?} · 当前权限 {:03o} → 建议 {target:03o}",
+        before.mode() & 0o777
+    );
+    println!(
+        "若其他非 root 服务需要读取此私钥，请选 N。修复立即生效，不等同于授权。是否修复？[y/N]"
+    );
+    ensure!(yes()?, "未修复私钥权限，文件未修改");
+
+    nginx_cmd(&["-t"]).context("修复前 Nginx 检查失败，未修改权限")?;
+    ensure!(
+        bytes(&g.conf)? == text.as_bytes() && bytes(&g.dir.join("fullchain.pem"))? == chain,
+        "确认期间配置或证书已变化，请重新扫描"
+    );
+    // Bind chmod to the checked inode rather than following a replaced path.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let same = |m: &fs::Metadata| m.dev() == before.dev() && m.ino() == before.ino();
+    let pinned = file.metadata()?;
+    ensure!(
+        same(&pinned)
+            && same(&checked(&path, false)?)
+            && pinned.mode() == before.mode()
+            && pinned.ctime() == before.ctime()
+            && pinned.ctime_nsec() == before.ctime_nsec(),
+        "确认期间私钥或权限已变化，请重新扫描"
+    );
+    file.set_permissions(fs::Permissions::from_mode(target))?;
+    let after = checked(&path, false)?;
+    ensure!(
+        same(&after) && after.mode() & 0o7777 == target,
+        "私钥权限复核失败"
+    );
+    nginx_cmd(&["-t"]).context("已收紧私钥权限，但 Nginx 检查失败；请检查配置，未重载")?;
+    println!("私钥权限已修复为 {target:03o}，Nginx 配置检查通过。");
+    Ok(())
+}
+
+fn candidate(p: &Path) -> Result<Option<(Grant, Site)>> {
     let text = String::from_utf8(bytes(p).context("请核对配置文件及父目录权限")?)?;
+    if nginx::auxiliary(
+        p.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
+        &text,
+    ) {
+        return Ok(None);
+    }
     let (dir, sni, names, config_hash, prepared) = if nginx::has_tls(&text) {
         let (dir, host) = location(&text)?;
         (dir, host, vec![], String::new(), false)
@@ -349,9 +414,10 @@ fn candidate(p: &Path) -> Result<(Grant, Site)> {
         );
         g.names = site.names.clone();
         g.expected = site.fingerprint.clone();
+        confirm_key_access(&g, &text, &chain)?;
         site
     };
-    Ok((g, site))
+    Ok(Some((g, site)))
 }
 
 // Runs only after interactive approval, never from the socket service. The
@@ -417,13 +483,18 @@ fn configure(append: bool) -> Result<()> {
     } else {
         println!("重新配置会替换整个授权清单。")
     }
+    let mut auxiliary = 0;
     for entry in fs::read_dir(CONF)? {
         let p = entry?.path();
         if p.extension().is_none_or(|x| x != "conf") {
             continue;
         }
         let (mut grant, site) = match candidate(&p) {
-            Ok(pair) => pair,
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                auxiliary += 1;
+                continue;
+            }
             Err(err) => {
                 eprintln!("跳过 {:?}：{err:#}", p.file_name().unwrap_or_default());
                 continue;
@@ -456,6 +527,9 @@ fn configure(append: bool) -> Result<()> {
             grant.initial = yes()?;
         }
         grants.push(grant);
+    }
+    if auxiliary > 0 {
+        println!("已略过 {auxiliary} 个宝塔系统配置。");
     }
     ensure!(grants.len() <= 64, "最多 64 个站点");
     if append && grants.len() == retained {

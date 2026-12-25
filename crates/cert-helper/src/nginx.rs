@@ -31,6 +31,29 @@ pub fn has_tls(text: &str) -> bool {
     })
 }
 
+// Hide only known panel fragments, never a real vhost sharing their filename.
+pub fn auxiliary(name: &str, text: &str) -> bool {
+    matches!(
+        name,
+        "0.default.conf"
+            | "0.site_total_log_format.conf"
+            | "0.websocket.conf"
+            | "waf2monitor_data.conf"
+            | "0.fastcgi_cache.conf"
+            | "phpfpm_status.conf"
+    ) && !has_tls(text)
+        && !text.lines().any(|line| {
+            let mut fields = directive(line).trim_end_matches(';').split_whitespace();
+            fields.next() == Some("server_name")
+                && fields.any(|s| !matches!(s, "_" | "localhost" | "127.0.0.1" | "::1"))
+        })
+}
+
+pub fn reverse_proxy(text: &str) -> bool {
+    text.lines()
+        .any(|line| directive(line).split_whitespace().next() == Some("proxy_pass"))
+}
+
 fn dns_name(name: &str) -> bool {
     name.contains('.')
         && name.len() <= 253
@@ -150,6 +173,26 @@ mod tests {
     use super::*;
 
     const PROXY: &str = "server\n{\n listen 80;\n server_name dns.example.test;\n #ssl_certificate ignored;\n root /custom/path;\n location / {\n proxy_pass https://127.0.0.1:8443;\n }\n}\n";
+
+    #[test]
+    fn suppress_only_known_non_site_configs() {
+        assert!(auxiliary("0.default.conf", "server_name _; # default"));
+        assert!(auxiliary("phpfpm_status.conf", "server_name 127.0.0.1;"));
+        for name in [
+            "0.site_total_log_format.conf",
+            "0.websocket.conf",
+            "waf2monitor_data.conf",
+            "0.fastcgi_cache.conf",
+        ] {
+            assert!(auxiliary(name, "# server_name ignored.example;"));
+            assert!(!auxiliary(name, PROXY));
+        }
+        assert!(!auxiliary("0.default.conf", "server_name _ example.test;"));
+        assert!(!auxiliary("0.default.conf", "ssl_certificate /existing;"));
+        assert!(!auxiliary("0.example.test.conf", "server_name _;"));
+        assert!(reverse_proxy(PROXY));
+        assert!(!reverse_proxy("# proxy_pass http://localhost;"));
+    }
 
     #[test]
     fn https_upstream_is_not_frontend_tls() {
