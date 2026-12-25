@@ -5,8 +5,8 @@ use ssh_tg_common::{
     cert::{Reply, Request, Site, Task},
     http_client, origin, read_json, write_json,
 };
-use std::path::Path;
 use std::time::Duration;
+use std::{path::Path, process::ExitCode};
 const CFG: &str = "/var/lib/lanqin-cert/agent.json";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +63,7 @@ struct Client {
     cfg: Config,
 }
 impl Client {
-    async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T> {
+    async fn request(&self, path: &str, body: Option<Value>) -> Result<reqwest::Response> {
         let url = format!("{}/api/v1/cert-agent/{path}", self.cfg.url);
         let mut q = match body {
             Some(v) => self.http.post(url).json(&v),
@@ -72,7 +72,12 @@ impl Client {
         if !self.cfg.credential.is_empty() {
             q = q.bearer_auth(&self.cfg.credential)
         }
-        let mut res = q.header("X-LanQin-Request", "1").send().await?;
+        Ok(q.header("X-LanQin-Request", "1").send().await?)
+    }
+    async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T> {
+        Self::decode(self.request(path, body).await?).await
+    }
+    async fn decode<T: DeserializeOwned>(mut res: reqwest::Response) -> Result<T> {
         ensure!(res.status() == 200, "DNS HTTP {}", res.status());
         let mut buf = Vec::new();
         while let Some(b) = res.chunk().await? {
@@ -230,14 +235,41 @@ fn deployment_result(reply: Option<&Reply>) -> (&'static str, &str) {
 fn valid_order(s: &str) -> bool {
     (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
+
+// Only an explicit repair may replace an existing identity. Both link modes
+// use the short-lived proof and must wait for the DNS administrator's grant.
+fn linked_pairing(mode: &str, enrolled: bool) -> Result<bool> {
+    match mode {
+        "link" if !enrolled => Ok(true),
+        "relink" if enrolled => Ok(true),
+        "enroll" if !enrolled => Ok(false),
+        "repair" => Ok(false),
+        _ => anyhow::bail!("配对状态已改变，请确认当前证书身份后重试"),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let path = Path::new(CFG);
     let http = http_client()?;
     let mut args = std::env::args().skip(1);
     let mode = args.next().context("expected sync, enroll or repair")?;
-    if mode == "enroll" || mode == "repair" || mode == "link" {
-        ensure!(mode == "repair" || !path.exists(), "already enrolled");
+    if mode == "associate" {
+        let mut cfg: Config = read_json(path)?;
+        cfg.url = origin(&cfg.url, false)?;
+        let discovered = origin(&args.next().context("HTTPS origin")?, false)?;
+        ensure!(
+            cfg.url == discovered && !cfg.credential.is_empty(),
+            "发现的 DNS 与原证书身份不一致，已取消关联"
+        );
+        let mut proof = String::new();
+        std::io::stdin().read_line(&mut proof)?;
+        let ack: Ack = wait_approval(&Client { http, cfg }, proof.trim()).await?;
+        ensure!(ack.accepted, "DNS 未接受关联");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if mode != "sync" {
+        let linked = linked_pairing(&mode, path.try_exists()?)?;
         let url = origin(&args.next().context("HTTPS origin")?, false)?;
         let mut code = String::new();
         std::io::stdin().read_line(&mut code)?;
@@ -248,7 +280,7 @@ async fn main() -> Result<()> {
                 credential: String::new(),
             },
         };
-        let g: Grant = if mode == "link" {
+        let g: Grant = if linked {
             wait_approval(&c, code.trim()).await?
         } else {
             c.call("enroll", Some(json!({"code":code.trim()}))).await?
@@ -261,16 +293,23 @@ async fn main() -> Result<()> {
             "invalid grant"
         );
         c.cfg.credential = g.credential;
-        return write_json(path, &c.cfg);
+        write_json(path, &c.cfg)?;
+        return Ok(ExitCode::SUCCESS);
     }
-    ensure!(mode == "sync", "unknown mode");
     let mut cfg: Config = read_json(path)?;
     cfg.url = origin(&cfg.url, false)?;
     let c = Client { http, cfg };
     let Reply::Sites { sites } = local(Request::List)? else {
         anyhow::bail!("site policy unavailable")
     };
-    let schedule: Schedule = c.call("sync", Some(json!({"sites":sites}))).await?;
+    let response = c.request("sync", Some(json!({"sites":sites}))).await?;
+    // Only an explicit 401 on the authenticated inventory request is a
+    // reason to offer re-pairing. Never infer that from a generic failure.
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        eprintln!("DNS 同步返回 HTTP 401，请核对节点授权和反代 Authorization 转发。");
+        return Ok(ExitCode::from(77));
+    }
+    let schedule: Schedule = Client::decode(response).await?;
     let mut seen = std::collections::HashSet::new();
     ensure!(schedule.tasks.len() <= sites.len(), "invalid schedule");
     let mut errors = 0;
@@ -291,21 +330,21 @@ async fn main() -> Result<()> {
     }
     errors += c.follow(pending).await;
     ensure!(errors == 0, "{errors} certificate tasks incomplete");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 // A pending approval is not a credential. Never retry a failed grant or send
 // the local proof to the Hub, a mirror, or a redirected endpoint.
-async fn wait_approval(c: &Client, proof: &str) -> Result<Grant> {
+async fn wait_approval<T: DeserializeOwned>(c: &Client, proof: &str) -> Result<T> {
     ensure!(ssh_tg_common::hex_id(proof), "请求无效");
     let start = tokio::time::Instant::now();
-    let url = format!("{}/api/v1/cert-agent/enroll", c.cfg.url);
+    let op = if c.cfg.credential.is_empty() {
+        "link"
+    } else {
+        "associate"
+    };
     while start.elapsed().as_secs() < 600 {
         let mut r = c
-            .http
-            .post(&url)
-            .header("X-LanQin-Request", "1")
-            .json(&json!({"code":format!("link.{proof}")}))
-            .send()
+            .request("enroll", Some(json!({"code":format!("{op}.{proof}")})))
             .await?;
         if r.status() == 202 {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -401,4 +440,16 @@ fn deployment_reports_are_sanitized() {
 fn order_is_one_segment() {
     assert!(!valid_order("../orders/1234567890"));
     assert!(valid_order("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+}
+
+#[test]
+fn replacement_requires_an_explicit_mode() {
+    assert!(linked_pairing("link", false).unwrap());
+    assert!(linked_pairing("relink", true).unwrap());
+    assert!(linked_pairing("link", true).is_err());
+    assert!(linked_pairing("relink", false).is_err());
+    assert!(linked_pairing("enroll", true).is_err());
+    assert!(!linked_pairing("enroll", false).unwrap());
+    assert!(!linked_pairing("repair", true).unwrap());
+    assert!(linked_pairing("other", false).is_err());
 }

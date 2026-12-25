@@ -37,7 +37,10 @@ struct Cli {
 enum Action {
     /// Internal: runs as the existing SSH Agent account, not as root.
     #[command(hide = true)]
-    PairRequest,
+    PairRequest {
+        #[arg(long)]
+        associate: bool,
+    },
     /// 查看本机运行状态
     Status,
     /// 查看管理工具版本
@@ -153,8 +156,10 @@ enum Cert {
         #[arg(value_parser=parse_id)]
         id: Option<String>,
     },
-    /// 更换 DNS 主控并重新配对
+    /// 重新配对证书，优先通过已授权的 SSH 分机发现 DNS 主控
     Repair,
+    /// 只关联现有 SSH 和证书身份，不更换凭据或暂停托管
+    Associate,
 }
 #[derive(Debug, Subcommand)]
 enum Protection {
@@ -300,7 +305,7 @@ fn doctor() -> Result<()> {
 }
 fn execute(action: Action, yes: bool) -> Result<()> {
     match action {
-        Action::PairRequest => return pairing::request(),
+        Action::PairRequest { associate } => return pairing::request(associate),
         Action::Version => {
             println!("LanQin Node {VERSION}");
             return Ok(());
@@ -341,6 +346,14 @@ fn execute(action: Action, yes: bool) -> Result<()> {
         Action::Ssh(Ssh::Restart) => {
             require_unit(SSH)?;
             run(fixed(CTL).args(["restart", SSH]))
+        }
+        Action::Cert(Cert::Associate) => {
+            ensure!(io::stdin().is_terminal(), "请在分机本机终端确认关联");
+            require_unit(CERT)?;
+            require_unit(SSH)?;
+            maintenance::guard_ssh_host()?;
+            let bundle = maintenance::verified(Path::new(maintenance::CACHE))?;
+            maintenance::script(&bundle, "node-install.sh", &["--cert-associate"])
         }
         Action::Cert(Cert::Preflight) => run(fixed(HELPER).arg("preflight")),
         Action::Cert(Cert::Auto) => {

@@ -11,16 +11,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ssh_tg_common::{now, origin, sha256};
+mod policy;
+#[cfg(test)]
+mod policy_tests;
+use policy::Policy;
 
 pub fn init(c: &Connection) -> Result<()> {
     c.execute_batch("
  CREATE TABLE IF NOT EXISTS cert_app(id TEXT PRIMARY KEY, digest TEXT NOT NULL, origin TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS cert_scope(node INTEGER PRIMARY KEY REFERENCES nodes(id), total INTEGER, expiring INTEGER, failed INTEGER, seen INTEGER, updated INTEGER);
- CREATE TABLE IF NOT EXISTS cert_requests(node INTEGER PRIMARY KEY REFERENCES cert_scope(node) ON DELETE CASCADE, challenge TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS cert_queue(id TEXT PRIMARY KEY,node INTEGER NOT NULL REFERENCES cert_scope(node) ON DELETE CASCADE,kind TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS cert_due ON cert_queue(sent,due);
  CREATE INDEX IF NOT EXISTS cert_cool ON cert_queue(node,kind,created);")?;
-    Ok(())
+    policy::init(c)
 }
 fn random() -> Result<String> {
     let mut b = [0u8; 32];
@@ -34,11 +37,19 @@ pub struct Change {
     action: String,
     origin: String,
     nodes: Vec<i64>,
+    policy: Option<Policy>,
+    expected: Option<String>,
 }
 pub fn change(c: &mut Connection, a: Change) -> Result<Value> {
     let t = c.transaction()?;
     let mut out = json!({});
     let exists = t.prepare("SELECT 1 FROM cert_app")?.exists([])?;
+    if let Some(expected) = &a.expected {
+        ensure!(
+            policy::revision(&t)? == *expected,
+            "授权已变更，请刷新后重试"
+        );
+    }
     match a.action.as_str() {
         "revoke" => {
             t.execute_batch("DELETE FROM cert_queue;DELETE FROM cert_scope;DELETE FROM cert_app;")?;
@@ -63,12 +74,10 @@ pub fn change(c: &mut Connection, a: Change) -> Result<Value> {
                 )?;
                 out = json!({"token":token})
             } else {
+                t.execute("DELETE FROM cert_requests WHERE EXISTS(SELECT 1 FROM cert_app WHERE origin<>?)", [&url])?;
                 t.execute("UPDATE cert_app SET origin=?", [url])?;
             }
-            t.execute_batch("DELETE FROM cert_queue;DELETE FROM cert_scope;")?;
-            for id in a.nodes {
-                ensure!(t.execute("INSERT INTO cert_scope(node) SELECT id FROM nodes WHERE id=? AND revoked=0 AND secret_hash IS NOT NULL",[id])?==1,"node");
-            }
+            policy::apply(&t, &a.nodes, a.policy)?;
         }
         _ => anyhow::bail!("action"),
     };
@@ -91,7 +100,14 @@ pub fn status(c: &Connection) -> Result<Value> {
         .optional()?;
     let mut q=c.prepare("SELECT node,total,expiring,failed,cert_scope.seen,updated FROM cert_scope JOIN nodes ON nodes.id=node WHERE revoked=0 ORDER BY node")?;
     let rows=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"total":r.get::<_,Option<i64>>(1)?,"expiring":r.get::<_,Option<i64>>(2)?,"failed":r.get::<_,Option<i64>>(3)?,"seen":r.get::<_,Option<i64>>(4)?,"updated":r.get::<_,Option<i64>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"origin":url,"nodes":rows}))
+    let pending: i64 = c.query_row(
+        "SELECT count(*) FROM cert_requests WHERE expires>?",
+        [now()],
+        |r| r.get(0),
+    )?;
+    Ok(
+        json!({"origin":url,"nodes":rows,"policy":policy::read(c)?,"pending":pending,"revision":policy::revision(c)?}),
+    )
 }
 pub fn routes() -> Router<Db> {
     Router::new()
@@ -121,13 +137,17 @@ async fn info(State(db): State<Db>, h: HeaderMap) -> Reply {
 }
 async fn nodes(State(db): State<Db>, h: HeaderMap) -> Reply {
     run(db,h,None,|c,_|{
-        let mut st=c.prepare("SELECT n.id,n.name,coalesce(n.os,''),coalesce(n.seen,0),p.challenge,p.expires
-            FROM nodes n JOIN cert_scope s ON n.id=s.node
+        let mut st=c.prepare("SELECT n.id,n.name,coalesce(n.os,''),coalesce(n.seen,0),p.challenge,p.expires,s.node IS NULL,p.associate
+            FROM nodes n LEFT JOIN cert_scope s ON n.id=s.node
             LEFT JOIN cert_requests p ON p.node=n.id AND p.expires>?1
-            WHERE n.revoked=0 AND n.secret_hash IS NOT NULL ORDER BY n.id")?;
+            WHERE (s.node IS NOT NULL OR p.node IS NOT NULL) AND n.revoked=0 AND n.secret_hash IS NOT NULL ORDER BY n.id")?;
         let rows=st.query_map([now()],|r|{
             let mut row=json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"os":r.get::<_,String>(2)?,"online":r.get::<_,i64>(3)?>=now()-180});
-            if let Some(hash)=r.get::<_,Option<String>>(4)?{row["pairing"]=json!(hash);row["expires"]=json!(r.get::<_,i64>(5)?);}
+            if let Some(hash)=r.get::<_,Option<String>>(4)?{
+                row["pairing"]=json!(hash);row["expires"]=json!(r.get::<_,i64>(5)?);
+                if r.get::<_,bool>(6)? {row["pending"]=json!(true);}
+                if r.get::<_,bool>(7)? {row["associate"]=json!(true);}
+            }
             Ok(row)
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!(rows))
@@ -140,6 +160,8 @@ async fn nodes(State(db): State<Db>, h: HeaderMap) -> Reply {
 #[serde(deny_unknown_fields)]
 struct PairRequest {
     challenge: String,
+    #[serde(default)]
+    associate: bool,
 }
 async fn request_pair(State(db): State<Db>, h: HeaderMap, Json(req): Json<PairRequest>) -> Reply {
     let hash = crate::api::digest(&h)?;
@@ -148,25 +170,23 @@ async fn request_pair(State(db): State<Db>, h: HeaderMap, Json(req): Json<PairRe
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    db.run(move|c|{
-        let (node,url):(i64,String)=c.query_row("SELECT n.id,a.origin FROM nodes n JOIN cert_scope s ON s.node=n.id CROSS JOIN cert_app a WHERE n.secret_hash=? AND n.revoked=0",[hash],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        c.execute("INSERT INTO cert_requests(node,challenge,expires) VALUES(?,?,?) ON CONFLICT(node) DO UPDATE SET challenge=excluded.challenge,expires=excluded.expires",params![node,req.challenge,now()+600])?;
-        Ok(json!({"node":node,"url":url}))
-    }).await.map(Json).map_err(|_|StatusCode::FORBIDDEN)
+    db.run(move |c| policy::request(c, hash, req))
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::FORBIDDEN)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
     node: i64,
+    #[serde(default)]
+    associate: bool,
     challenge: String,
     app: String,
     origin: String,
 }
 async fn claim_pair(State(db): State<Db>, h: HeaderMap, Json(q): Json<Claim>) -> Reply {
-    run(db,h,Some(q.node),move |c,id|{
-        ensure!(q.app==id && c.execute("DELETE FROM cert_requests WHERE node=?1 AND challenge=?2 AND expires>?3 AND EXISTS(SELECT 1 FROM cert_app WHERE id=?4 AND origin=?5)",params![q.node,q.challenge,now(),id,q.origin])?==1,"invalid or expired request");
-        Ok(json!({"accepted":true}))
-    }).await
+    run(db, h, None, move |c, id| policy::claim(c, id, q)).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,6 +296,8 @@ mod tests {
                 action: "create".into(),
                 origin: host.into(),
                 nodes: vec![1],
+                policy: None,
+                expected: None,
             },
         )?;
         let headers = |key: &str| {
@@ -295,6 +317,7 @@ mod tests {
                 headers(key),
                 Json(PairRequest {
                     challenge: sha256(proof),
+                    associate: false,
                 }),
             )
         };
@@ -304,6 +327,7 @@ mod tests {
                 app.clone(),
                 Json(Claim {
                     node: 1,
+                    associate: false,
                     app: id.clone(),
                     challenge: sha256(proof),
                     origin: origin.into(),
@@ -353,6 +377,8 @@ mod tests {
                 code: String::new(),
                 nodes: vec![1],
                 origin: "https://dns.example.test".into(),
+                policy: None,
+                expected: None,
             },
         )?;
         let mut h = HeaderMap::new();
@@ -406,6 +432,8 @@ mod tests {
             action: v.into(),
             nodes: vec![1],
             origin: "https://dns.example.com".into(),
+            policy: None,
+            expected: None,
         };
         let a = change(&mut c, cmd("create"))?;
         let b = change(&mut c, cmd("rotate"))?;

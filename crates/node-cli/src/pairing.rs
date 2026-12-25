@@ -30,7 +30,7 @@ fn valid_origin(s: &str) -> bool {
 fn hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-pub fn request() -> Result<()> {
+pub fn request(associate: bool) -> Result<()> {
     let mut challenge = String::new();
     io::stdin().read_line(&mut challenge)?;
     let challenge = challenge.trim();
@@ -44,11 +44,15 @@ pub fn request() -> Result<()> {
     let discovery = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(discover(id, challenge))?;
+        .block_on(discover(id, challenge, associate))?;
     println!("{} {}", discovery.node, discovery.url);
     Ok(())
 }
-async fn discover(id: Identity, challenge: &str) -> Result<Discovery> {
+async fn discover(id: Identity, challenge: &str, associate: bool) -> Result<Discovery> {
+    let mut request = serde_json::json!({"challenge":challenge});
+    if associate {
+        request["associate"] = true.into();
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -57,7 +61,7 @@ async fn discover(id: Identity, challenge: &str) -> Result<Discovery> {
     let mut response = client
         .post(format!("{}/api/v1/cert-pair", id.hub_url))
         .bearer_auth(id.credential)
-        .json(&serde_json::json!({"challenge":challenge}))
+        .json(&request)
         .send()
         .await?;
     ensure!(

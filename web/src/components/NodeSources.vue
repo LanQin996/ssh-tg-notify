@@ -58,7 +58,7 @@ async function copy() {
     <label class="grid gap-1">自建 CDN 或镜像目录（可选）<input v-model.trim="mirror" type="url" maxlength="500" class="w-full rounded-md border bg-background p-2" placeholder="https://cdn.example.com/lanqin"></label>
     <label><input v-model="both" type="checkbox"> 同时安装 SSH 监控与证书组件</label>
     <label v-if="pair"><input v-model="autoPair" type="checkbox"> 自动配对当前面板（命令含一次性码，可能留在终端历史）</label>
-    <p class="text-xs leading-relaxed text-muted-foreground">无需预装 CLI。分机先校验引导文件和发行签名，再安装。{{ both ? '在关联应用授权该 SSH 分机后，可在 DNS 面板一键配对。' : '' }}{{ ['auto','priority'].includes(mode) ? '常规源均失败时使用 ghfast.top 兜底。' : '' }}镜像不接收配对码。仅在本机确认站点授权。</p>
+    <p class="text-xs leading-relaxed text-muted-foreground">无需预装 CLI。分机先校验引导文件和发行签名，再安装。{{ both ? '自动关联模式下只需在 DNS 面板确认配对；手动模式需先授权分机。' : '' }}{{ ['auto','priority'].includes(mode) ? '常规源均失败时使用 ghfast.top 兜底。' : '' }}镜像不接收配对码。仅在本机确认站点授权。</p>
     <details class="text-xs text-muted-foreground"><summary>首次安装信任核对</summary><p class="break-all">请与独立渠道发布的引导 SHA-256 对照：{{launcherHash}}。如不信任当前面板，请使用独立验签的离线包。</p></details>
     <template v-if="command"><textarea ref="output" class="w-full resize-none rounded-md border bg-muted p-2 font-mono text-xs" :value="command" aria-label="在线安装命令" readonly rows="4" @focus="output?.select()"/><Button type="button" @click="copy">复制验签安装命令</Button></template>
     <p v-else class="text-xs text-destructive">请使用 HTTPS 域名访问面板，镜像目录不能含凭据、查询参数或特殊字符。</p>

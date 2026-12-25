@@ -166,7 +166,7 @@ onBeforeUnmount(() => {
         <KeepAlive><FeatureSettings v-if="page==='settings'" ref="settings"/></KeepAlive>
         <NotificationCenter v-if="page==='bot'" :revision="revision" @updated="refresh" @rules="go('settings')"/>
         <SystemPanel v-else-if="page==='system'" :revision="revision" @updated="refresh"/>
-        <Applications v-else-if="page==='apps' && data" :nodes="data.nodes" :revision="revision"/>
+        <Applications v-else-if="page==='apps' && data" :nodes="data.nodes" :revision="revision" :now="data.now" @servers="go('nodes')"/>
         <VisitorTable v-else-if="page==='visitors'" ref="visitors" :revision="revision" :now="data?.now ?? Math.floor(Date.now()/1000)"/>
         <template v-else-if="page!=='settings' && !data && !error"><div class="metrics"><Skeleton v-for="i in 4" :key="i" class="h-[124px]"/></div><Skeleton class="h-80"/></template>
         <template v-else-if="page!=='settings' && data">

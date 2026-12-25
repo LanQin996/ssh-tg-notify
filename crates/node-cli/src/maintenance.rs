@@ -94,16 +94,18 @@ fn ssh_standalone() -> Result<()> {
     guard_ssh_host()
 }
 pub fn repair(ssh: bool, yes: bool) -> Result<()> {
-    ensure!(
-        io::stdin().is_terminal(),
-        "重新配对需在本机终端输入一次性配对码"
-    );
+    ensure!(io::stdin().is_terminal(), "请在分机本机终端确认重新配对");
     if ssh {
         ssh_standalone()?
     } else {
         require_unit(CERT)?
     }
-    if !confirm(yes, "更换当前配对？请同时在旧主控撤销原身份。")? {
+    let prompt = if ssh {
+        "更换当前 SSH 配对？请同时在旧主控撤销原身份。"
+    } else {
+        "重新配对证书？优先从已授权的 SSH 分机发现 DNS 主控，领到新身份后才替换本地配置。"
+    };
+    if !confirm(yes, prompt)? {
         return Ok(());
     }
     let release = verified(Path::new(CACHE))?;

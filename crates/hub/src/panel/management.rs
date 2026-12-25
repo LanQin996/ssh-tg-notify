@@ -8,7 +8,12 @@ use serde_json::Value;
 pub(super) fn routes(p: Shared) -> Router {
     Router::new()
         .route("/ui-api/bot", get(bot_info).post(bot_action))
-        .route("/ui-api/apps", get(app_info).post(app_change))
+        .route(
+            "/ui-api/apps",
+            get(app_info)
+                .post(app_change)
+                .layer(DefaultBodyLimit::max(65536)),
+        )
         .route("/ui-api/system", get(system).post(change))
         .route("/ui-api/nodes/{id}/policy", post(policy))
         .layer(DefaultBodyLimit::max(4096))
@@ -35,7 +40,7 @@ async fn app_change(State(p): State<Shared>, Json(req): Json<crate::apps::Change
     }
     match p.db.run(move |c| crate::apps::change(c, req)).await {
         Ok(v) => Json(v).into_response(),
-        Err(_) => invalid("请选择已配对的分机并检查 DNS HTTPS 地址和操作类型"),
+        Err(_) => invalid("请刷新后检查 DNS HTTPS 地址、分组和分机授权范围"),
     }
 }
 fn otp_error() -> Response {

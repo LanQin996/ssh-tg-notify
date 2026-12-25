@@ -126,16 +126,108 @@ install -d -o root -g root -m 0700 "$base" "$conf"
 install -d -o "$account" -g "$account" -m 0700 "$state"
 id -u "$account" > "$conf/uid"
 if [[ $mode == --cert-update ]]; then [[ -s $conf/sites.json && -s $state/agent.json ]]; fi
+
+# Generate the verifier locally. Only its hash is passed to the Hub, under the
+# SSH service account. The raw verifier goes to the confirmed DNS origin only.
+pair_via_ssh() {
+    local proof hash discovery node dns answer operation=${1:-link}
+    local -a request=(pair-request)
+    case $operation in link|relink) ;; associate) request+=(--associate) ;; *) return 1 ;; esac
+    proof=$(openssl rand -hex 32) || return 1
+    hash=$(printf '%s' "$proof" | sha256sum) || return 1
+    hash=${hash%% *}
+    while ! discovery=$(printf '%s\n' "$hash" | runuser -u ssh-tg-agent -- /usr/local/bin/lanqin-node "${request[@]}"); do
+        printf '请检查 SSH-TG「关联应用」的授权模式、分组和禁止名单。手动模式需先勾选本分机。\n'
+        if [[ $operation == associate ]]; then return 1; fi
+        printf '回车重试，m 手动配对，q 取消。\n'
+        read -r answer || return 1
+        case $answer in m|M) return 2 ;; '') continue ;; *) return 1 ;; esac
+    done
+    read -r node dns <<< "$discovery" || return 1
+    [[ $node =~ ^[1-9][0-9]*$ && $dns =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || return 1
+    if [[ $operation == associate ]]; then
+        printf '将 SSH #%s 关联到现有 DNS 节点：%s。不更换凭据。核对地址后回车继续，其他键取消。\n' "$node" "$dns"
+        read -r answer && [[ -z $answer ]] || return 1
+        printf '请在 %s/#servers 核对分机 #%s、识别码 %s 和原证书节点，点击「确认关联」。\n' "$dns" "$node" "${hash:0:10}"
+        printf '%s\n' "$proof" | runuser -u "$account" -- "$agent" associate "$dns" || return 1
+        printf '已关联原证书节点，凭据和托管计划不变。\n'
+        return 0
+    fi
+    printf 'SSH #%s 发现 DNS 主控：%s。请核对地址，回车继续，m 手动配对，q 取消。\n' "$node" "$dns"
+    read -r answer || return 1
+    case $answer in m|M) return 2 ;; ''|y|Y) ;; *) return 1 ;; esac
+    printf '请在 %s/#servers 核对分机 #%s、识别码 %s，点击「一键配对」或「重新配对」。有效期 10 分钟，无需输入密钥。\n' "$dns" "$node" "${hash:0:10}"
+    printf '%s\n' "$proof" | runuser -u "$account" -- "$agent" "$operation" "$dns" || return 1
+    printf '证书节点已自动配对。\n'
+}
+
+ssh_pairing_available() {
+    [[ -s /etc/ssh-tg/agent.json && ! -e /etc/ssh-tg/hub.json && -x /usr/local/bin/lanqin-node ]]
+}
+
+# Share discovery between first enrollment and explicit repair. Cancellation,
+# timeout or rejection never fall through to a manual prompt or delete a file.
+pair_certificate() {
+    local operation=$1 linked=link result=0 code='' url='' answer
+    if [[ $operation == repair ]]; then linked=relink; fi
+    if [[ $kind == cert && -n ${pair:-} ]]; then
+        url=$origin code=$pair
+        unset pair
+    elif ssh_pairing_available; then
+        pair_via_ssh "$linked" || result=$?
+        case $result in
+            0) return 0 ;;
+            2) ;; # The operator explicitly chose manual pairing.
+            *) printf '自动配对未完成，不会删除原身份或自动改用手动配对。\n' >&2; return 1 ;;
+        esac
+    elif [[ $operation == repair || $mode == --cert-repair ]]; then
+        printf '没有可用的独立 SSH 分机身份。也可在 DNS「服务器管理」复制带配对码的验签安装命令换绑。\n'
+        read -rp '输入 m 手动配对，回车退出并保留原身份：' answer || return 1
+        [[ $answer == m || $answer == M ]] || return 1
+    fi
+    if [[ -z $code ]]; then
+        read -rp 'LanQin-DNS HTTPS 地址: ' url || return 1
+        read -rsp '证书节点一次性配对码: ' code || return 1
+        printf '\n'
+    fi
+    [[ -n $code && -n $url ]] || return 1
+    printf '%s\n' "$code" | runuser -u "$account" -- "$agent" "$operation" "$url"
+}
+
+interactive_terminal() { [[ -t 0 ]]; }
+
+sync_certificate() {
+    local retained=$1 answer status
+    if systemctl start lanqin-cert.service; then return 0; fi
+    status=$(systemctl show -p ExecMainStatus --value lanqin-cert.service) || status=''
+    if [[ $status == 77 ]]; then
+        printf '证书同步被拒绝（HTTP 401）。请核对 DNS 节点是否已撤销、反代是否转发 Authorization。\n' >&2
+        if [[ $retained == yes ]] && interactive_terminal && ssh_pairing_available; then
+            read -rp '是否通过已配对的 SSH 分机重新发现并配对 DNS？[y/N] ' answer || return 1
+            if [[ $answer == y || $answer == Y ]]; then
+                pair_certificate repair || return 1
+                printf '已保存新的配对身份，正在同步。\n'
+                if systemctl start lanqin-cert.service; then return 0; fi
+            fi
+        fi
+    fi
+    printf '证书同步未完成。请运行 sudo lanqin-node logs cert -n 40 检查原因，不要直接删除配对文件。\n' >&2
+    return 1
+}
+
 if [[ $mode == --cert-repair ]]; then
-    [[ -x $agent && -s $conf/sites.json && -f /etc/systemd/system/lanqin-cert.timer ]]
-    read -rp 'LanQin-DNS HTTPS 地址: ' url
-    read -rsp '证书节点一次性配对码: ' code
-    printf '\n'
-    # The agent atomically replaces its own identity only after a successful grant.
-    printf '%s\n' "$code" | runuser -u "$account" -- "$agent" repair "$url"
-    unset code
+    [[ -x $agent && -s $conf/sites.json && -f /etc/systemd/system/lanqin-cert.timer ]] || {
+        printf '证书组件或站点授权不完整，请先执行 sudo lanqin-node components repair cert。\n' >&2
+        exit 1
+    }
+    if [[ -e $state/agent.json ]]; then pair_certificate repair; else pair_certificate enroll; fi
     printf '已保存新的配对身份，正在同步。\n'
-    systemctl start lanqin-cert.service
+    sync_certificate no
+    exit 0
+fi
+if [[ $mode == --cert-associate ]]; then
+    ssh_pairing_available && [[ -x $agent && -s $state/agent.json ]] || { printf '请先接入 SSH 和证书组件。\n' >&2; exit 1; }
+    pair_via_ssh associate
     exit 0
 fi
 # Partial installs can lack a timer, socket or helper. Stop only loaded units;
@@ -158,50 +250,27 @@ if [[ -e $base/journal ]]; then
 fi
 if [[ ! -s $conf/sites.json ]]; then "$helper" configure; fi
 
-# Generate the verifier locally. Only its hash is passed to the Hub, under the
-# SSH service account. The raw verifier goes to the confirmed DNS origin only.
-pair_via_ssh() {
-    local proof hash discovery node dns answer
-    proof=$(openssl rand -hex 32) || return 1
-    hash=$(printf '%s' "$proof" | sha256sum) || return 1
-    hash=${hash%% *}
-    while ! discovery=$(printf '%s\n' "$hash" | runuser -u ssh-tg-agent -- /usr/local/bin/lanqin-node pair-request); do
-        printf '在 SSH-TG「关联应用」中勾选本分机并保存。回车重试，m 手动配对，q 取消。\n'
-        read -r answer || return 1
-        case $answer in m|M) return 2 ;; '') continue ;; *) return 1 ;; esac
-    done
-    read -r node dns <<< "$discovery" || return 1
-    [[ $node =~ ^[1-9][0-9]*$ && $dns =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || return 1
-    printf 'SSH #%s 发现 DNS 主控：%s。请核对地址，回车继续，m 手动配对，q 取消。\n' "$node" "$dns"
-    read -r answer || return 1
-    case $answer in m|M) return 2 ;; ''|y|Y) ;; *) return 1 ;; esac
-    printf '请在 %s/#servers 点击「一键配对」：分机 #%s，识别码 %s，有效期 10 分钟。无需输入密钥。\n' "$dns" "$node" "${hash:0:10}"
-    printf '%s\n' "$proof" | runuser -u "$account" -- "$agent" link "$dns" || return 1
-    printf '证书节点已自动配对。\n'
-}
-if [[ ! -s $state/agent.json ]]; then
-    code='' url=''
-    if [[ $kind == cert && -n ${pair:-} ]]; then
-        url=$origin code=$pair
-        unset pair
-    elif [[ -s /etc/ssh-tg/agent.json && ! -e /etc/ssh-tg/hub.json ]]; then
-        result=0
-        pair_via_ssh || result=$?
-        if [[ $result == 1 ]]; then printf '自动配对未完成。请检查授权后重新运行组件管理。\n' >&2; exit 1; fi
-    fi
-    if [[ ! -s $state/agent.json ]]; then
-        if [[ -z ${code:-} ]]; then
-            read -rp 'LanQin-DNS HTTPS 地址: ' url
-            read -rsp '证书节点一次性配对码: ' code
-            printf '\n'
+retained=no
+if [[ ! -e $state/agent.json ]]; then
+    pair_certificate enroll
+elif [[ $kind == cert && -n ${pair:-} ]]; then
+    printf '已有证书身份。本次安装命令包含 %s 的新配对授权。\n' "$origin"
+    read -rp '使用本次授权换绑？旧节点需在原主控撤销。[y/N] ' replace || replace=n
+    if [[ $replace == y || $replace == Y ]]; then
+        if ! pair_certificate repair; then
+            printf '换绑未完成，恢复原证书组件的定时器和套接字。\n' >&2
+            systemctl start lanqin-cert-helper.socket lanqin-cert.timer
+            exit 1
         fi
-        printf '%s\n' "$code" | runuser -u "$account" -- "$agent" enroll "$url"
-        unset code
+    else
+        printf '保留原配对，未使用本次授权。\n'
     fi
 else
-    printf '已有证书身份，保留原配对。换绑请使用 sudo lanqin-node cert repair。\n'
+    retained=yes
+    printf '已有证书身份，先按原配对同步。\n'
 fi
+unset pair
 systemctl enable "${active[@]}"
 systemctl start lanqin-cert-helper.socket lanqin-cert.timer
-systemctl start lanqin-cert.service
+sync_certificate "$retained"
 printf '%s\n' '证书模块已安装，请在 DNS 面板核对节点及授权站点。'

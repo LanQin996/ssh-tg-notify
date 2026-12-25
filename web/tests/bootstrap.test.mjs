@@ -84,6 +84,59 @@ test('certificate discovery sends only a challenge to the Hub and requires a con
  assert.match(invoke('q'),/stop-1/)
 })
 
+test('certificate repair discovers the linked controller, never silently falls back, and keeps SSH separate',()=>{
+ const installer=readFileSync(new URL('../../deploy/node-install.sh',import.meta.url),'utf8')
+ const functions=installer.slice(installer.indexOf('pair_via_ssh() {'),installer.indexOf('if [[ $mode == --cert-repair ]]; then'))
+ assert.match(installer,/if \[\[ \$mode == --cert-repair \]\]; then[\s\S]*?pair_certificate repair; else pair_certificate enroll; fi/)
+ const runner=String.raw`
+ set -euo pipefail
+ ${functions}
+ mock=$1 expected=$2 scenario=$3
+ agent=cert-agent account=cert-service mode=--cert-repair
+ kind='' pair='' origin=https://panel.example.test
+ openssl(){ printf '%s\n' "$mock"; }
+ ssh_pairing_available(){ [[ $scenario != standalone ]]; }
+ runuser(){
+   local value
+   read -r value || return 1
+   [[ $* != *"$mock"* ]] || return 1
+   case $5 in
+     pair-request) [[ $value == "$expected" ]] || return 1; printf '%s\n' '27 https://dns.example.test' ;;
+     associate) [[ $4 == cert-agent && $6 == https://dns.example.test && $value == "$mock" ]] || return 1; printf 'matched\n' ;;
+     relink|link) [[ $4 == cert-agent && $6 == https://dns.example.test && $value == "$mock" && $scenario != denied ]] || return 1; printf 'grant-%s\n' "$5" ;;
+     repair) [[ $4 == cert-agent && $6 == "$origin" && $value == code.sample ]] || return 1; printf 'manual-grant\n' ;;
+     *) return 1 ;;
+   esac
+ }
+ case $scenario in
+   supplied) kind=cert; pair=code.sample ;;
+   ssh) kind=ssh; pair=not-a-cert-code ;;
+   initial) pair_certificate enroll; exit ;;
+   associate) pair_via_ssh associate || printf 'stopped\n'; exit ;;
+ esac
+ pair_certificate repair || printf 'stopped\n'
+ `
+ const hash=createHash('sha256').update(secret).digest('hex')
+ const invoke=(scenario,input='\n')=>bash(['-c',runner,'test',secret,hash,scenario],input)
+ for(const scenario of ['automatic','ssh']) {
+   const result=invoke(scenario)
+   assert.ok(result.includes(hash.slice(0,10)) && result.includes('grant-relink'))
+   assert.ok(!result.includes(secret) && !result.includes('not-a-cert-code'))
+ }
+ assert.match(invoke('initial'),/grant-link/)
+ assert.match(invoke('associate'),/matched/)
+ assert.match(invoke('associate','q\n'),/stopped/)
+ assert.doesNotMatch(invoke('associate','m\n'),/manual-grant|grant-relink|matched/)
+ assert.match(invoke('supplied',''),/manual-grant/)
+ const manual='https://panel.example.test\ncode.sample\n'
+ assert.match(invoke('automatic','m\n'+manual),/manual-grant/)
+ for (const [scenario,input] of [['automatic','q\n'],['standalone','\n'],['denied','\n']]) {
+   const result=invoke(scenario,input+manual)
+   assert.match(result,/stopped/)
+   assert.doesNotMatch(result,/manual-grant|grant-relink/)
+ }
+})
+
 test('upgrade with a pending transaction does not run recovery or start sync',()=>{
  const installer=readFileSync(new URL('../../deploy/node-install.sh',import.meta.url),'utf8')
  const afterReload=installer.slice(installer.lastIndexOf('systemctl daemon-reload')+'systemctl daemon-reload'.length)
@@ -91,4 +144,31 @@ test('upgrade with a pending transaction does not run recovery or start sync',()
  assert.ok(guard.includes('if [[ -e $base/journal ]]'))
  const run='set -eu; helper=false; systemctl(){ exit 10; }; '+guard.replace('$base/journal','/dev/null')+'printf unexpected'
  assert.equal(bash(['-c',run],''),'')
+})
+
+test('only an interactive retained identity rejected by DNS can offer one confirmed relink',()=>{
+ const installer=readFileSync(new URL('../../deploy/node-install.sh',import.meta.url),'utf8')
+ const sync=installer.slice(installer.indexOf('sync_certificate() {'),installer.indexOf('if [[ $mode == --cert-repair ]]; then'))
+ const runner=String.raw`
+ set -euo pipefail
+ ${sync}
+ result=$1 retained=$2 terminal=$3
+ starts=0 repairs=0
+ interactive_terminal(){ [[ $terminal == yes ]]; }
+ ssh_pairing_available(){ return 0; }
+ pair_certificate(){ [[ $1 == repair ]] || return 1; repairs=$((repairs+1)); }
+ systemctl(){
+   if [[ $1 == show ]]; then printf '%s\n' "$result"; return; fi
+   starts=$((starts+1))
+   [[ $result == 0 || $starts == 2 ]]
+ }
+ sync_certificate "$retained" || printf 'stopped\n'
+ printf 'starts=%s repairs=%s\n' "$starts" "$repairs"
+ `
+ const invoke=(code,retained='yes',tty='yes',answer='y')=>bash(['-c',runner,'test',code,retained,tty],answer+'\n')
+ assert.match(invoke('0'),/starts=1 repairs=0/)
+ assert.match(invoke('77'),/starts=2 repairs=1/)
+ for (const result of [invoke('1'),invoke('77','no'),invoke('77','yes','no'),invoke('77','yes','yes','n')]) {
+   assert.match(result,/stopped\s+starts=1 repairs=0/)
+ }
 })

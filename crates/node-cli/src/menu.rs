@@ -57,7 +57,8 @@ const PAGES: &[(&str, Items)] = &[
         "更换主控与配对",
         &[
             ("更换 SSH Hub", "ssh repair"),
-            ("更换 DNS 主控", "cert repair"),
+            ("重新配对证书（自动发现 DNS）", "cert repair"),
+            ("关联已有 SSH 和证书节点（保留原凭据）", "cert associate"),
         ],
     ),
     (

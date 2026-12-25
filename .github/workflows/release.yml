@@ -181,6 +181,6 @@ jobs:
           extra=(lanqin-node-version.txt lanqin-node-linux-x86_64.tar.gz.sig lanqin-release.pem lanqin-bootstrap.sh)
           notes="已附签名、公钥和首装引导。ghfast.top 仅作为第三方兜底。引导 SHA-256: $(sha256sum lanqin-bootstrap.sh | cut -d ' ' -f1)。"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes "证书分机同步间隔缩短至约 60–70 秒，正式订单提交后短时跟进签发结果。请在已安装证书组件的分机执行 sudo lanqin-node update cert，重载与签发限流保持不变。$notes" "${extra[@]}" \
+            --notes "关联应用新增自动关联、指定分组和禁止名单，已有应用默认保留手动授权。请先升级 DNS 与 Hub，再在分机执行 sudo lanqin-node update cert。已接入两端但缺少映射时使用 sudo lanqin-node cert associate，只有需要换绑时才使用 cert repair。$notes" "${extra[@]}" \
             lanqin-node-linux-x86_64.tar.gz compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
             ssh-tg-notify-{linux,docker}-x86_64.tar.gz
