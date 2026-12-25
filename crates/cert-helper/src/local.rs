@@ -1,4 +1,7 @@
-use crate::{policy, tls};
+use crate::{
+    nginx::{self, CERT, SNIPPET, STUB},
+    policy, tls,
+};
 use anyhow::{Context, Result, ensure};
 use rcgen::KeyPair;
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,6 @@ use std::{
 
 const BASE: &str = "/var/lib/lanqin-helper";
 const CONFIG: &str = "/etc/lanqin-cert/sites.json";
-const CERT: &str = "/www/server/panel/vhost/cert";
 const CONF: &str = "/www/server/panel/vhost/nginx";
 const NGINX: &str = "/www/server/nginx/sbin/nginx";
 const LIMIT: usize = 65536;
@@ -32,6 +34,8 @@ struct Grant {
     conf: PathBuf,
     expected: String,
     initial: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    config_hash: String,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Stats {
@@ -104,35 +108,47 @@ fn field<'a>(text: &'a str, key: &str) -> Result<&'a str> {
         };
         Some(line[key.len()..].trim().trim_end_matches(';').trim())
     });
-    let first = values.next().context("directive")?;
-    ensure!(values.next().is_none(), "ambiguous config");
+    let first = values
+        .next()
+        .with_context(|| format!("缺少独立的 {key} 指令"))?;
+    ensure!(values.next().is_none(), "重复的 {key} 指令");
     Ok(first)
 }
-fn location(p: &Path) -> Result<(PathBuf, String)> {
-    let text = String::from_utf8(bytes(p)?)?;
-    let cert = Path::new(field(&text, "ssl_certificate")?);
+fn location(text: &str) -> Result<(PathBuf, String)> {
+    let cert = Path::new(field(text, "ssl_certificate")?);
     let dir = cert.parent().context("cert directory")?;
     ensure!(
         dir.parent() == Some(Path::new(CERT))
             && cert == dir.join("fullchain.pem")
-            && Path::new(field(&text, "ssl_certificate_key")?) == dir.join("privkey.pem"),
-        "nonstandard layout"
+            && Path::new(field(text, "ssl_certificate_key")?) == dir.join("privkey.pem"),
+        "证书路径不符合宝塔标准目录结构"
     );
-    checked(dir, true)?;
-    let key = checked(&dir.join("privkey.pem"), false)?;
-    ensure!(key.mode() & 0o077 == 0, "privkey.pem must be root only");
-    let host = field(&text, "server_name")?
+    checked(dir, true).context("请检查站点证书目录和父目录权限")?;
+    let key = checked(&dir.join("privkey.pem"), false).context("请检查 privkey.pem 文件及权限")?;
+    ensure!(key.mode() & 0o077 == 0, "privkey.pem 仅限 root 访问");
+    let host = field(text, "server_name")?
         .split_whitespace()
         .find(|s| !s.contains('*') && s.contains('.'))
-        .context("concrete SNI required")?
+        .context("需要至少一个明确的 SNI 域名")?
         .to_ascii_lowercase();
     rustls::pki_types::ServerName::try_from(host.as_str())?;
     Ok((dir.to_owned(), host))
 }
 fn current(g: &Grant) -> Result<Site> {
-    let (d, sni) = location(&g.conf)?;
-    ensure!(d == g.dir && sni == g.sni, "site changed");
-    let site = tls::metadata(&g.id, &bytes(&d.join("fullchain.pem"))?)?;
+    let text = String::from_utf8(bytes(&g.conf)?)?;
+    if g.config_hash.is_empty() {
+        let (d, sni) = location(&text)?;
+        ensure!(d == g.dir && sni == g.sni, "site changed");
+    } else if pending(g, &text)? {
+        return Ok(Site {
+            id: g.id.clone(),
+            names: g.names.clone(),
+            expires: 0,
+            fingerprint: String::new(),
+            first_issue: true,
+        });
+    }
+    let site = tls::metadata(&g.id, &bytes(&g.dir.join("fullchain.pem"))?)?;
     ensure!(site.names == g.names, "SAN drift");
     Ok(site)
 }
@@ -155,6 +171,10 @@ fn inspect(check: bool) -> Result<()> {
             failures += 1;
             continue;
         };
+        if site.first_issue {
+            println!("  HTTP · 等待首次签发，尚未启用 HTTPS");
+            continue;
+        }
         let left = site.expires - now();
         let validity = if left <= 0 {
             "已过期".to_owned()
@@ -224,11 +244,174 @@ fn revoke(id: Option<String>, confirmed: bool) -> Result<()> {
     Ok(())
 }
 
+fn empty_target(dir: &Path) -> Result<()> {
+    for file in ["fullchain.pem", "privkey.pem"] {
+        ensure!(
+            matches!(fs::symlink_metadata(dir.join(file)), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            "已有证书或私钥，拒绝覆盖"
+        );
+    }
+    Ok(())
+}
+
+fn managed_binding(g: &Grant, text: &str) -> Result<()> {
+    ensure!(
+        sha256(text) == g.config_hash,
+        "站点配置已变化，请重新核对授权"
+    );
+    let http = nginx::http(text)?;
+    ensure!(
+        http.prepared == text
+            && http.host == g.sni
+            && http.names == g.names
+            && g.dir == Path::new(CERT).join(&http.host),
+        "首签配置与本机授权不符"
+    );
+    checked(&g.dir, true)?;
+    Ok(())
+}
+
+fn pending(g: &Grant, text: &str) -> Result<bool> {
+    managed_binding(g, text)?;
+    let inc = bytes(&g.dir.join(SNIPPET))?;
+    if inc == STUB.as_bytes() {
+        ensure!(g.expected.is_empty(), "已接管站点不能退回首签");
+        empty_target(&g.dir)?;
+        return Ok(true);
+    }
+    ensure!(
+        inc == nginx::snippet(&g.sni).as_bytes(),
+        "HTTPS include 已修改"
+    );
+    let key = checked(&g.dir.join("privkey.pem"), false)?;
+    ensure!(key.mode() & 0o077 == 0, "privkey.pem must be root only");
+    Ok(false)
+}
+
+fn candidate(p: &Path) -> Result<(Grant, Site)> {
+    let text = String::from_utf8(bytes(p).context("请核对配置文件及父目录权限")?)?;
+    let (dir, sni, names, config_hash, prepared) = if nginx::has_tls(&text) {
+        let (dir, host) = location(&text)?;
+        (dir, host, vec![], String::new(), false)
+    } else {
+        let http = nginx::http(&text)?;
+        let dir = Path::new(CERT).join(&http.host);
+        checked(Path::new(CERT), true)?;
+        if dir.try_exists()? {
+            checked(&dir, true)?;
+        }
+        (
+            dir,
+            http.host,
+            http.names,
+            sha256(&text),
+            http.prepared == text,
+        )
+    };
+    let mut g = Grant {
+        id: sha256(dir.as_os_str().as_encoded_bytes()),
+        names,
+        sni,
+        dir,
+        conf: p.to_owned(),
+        expected: String::new(),
+        initial: false,
+        config_hash,
+    };
+    let first = if g.config_hash.is_empty() {
+        false
+    } else if prepared {
+        pending(&g, &text)?
+    } else {
+        empty_target(&g.dir)?;
+        let inc = g.dir.join(SNIPPET);
+        ensure!(
+            !inc.try_exists()? || bytes(&inc)? == STUB.as_bytes(),
+            "已存在其他 HTTPS include"
+        );
+        true
+    };
+    let site = if first {
+        Site {
+            id: g.id.clone(),
+            names: g.names.clone(),
+            fingerprint: String::new(),
+            expires: 0,
+            first_issue: true,
+        }
+    } else {
+        let chain =
+            bytes(&g.dir.join("fullchain.pem")).context("请检查 fullchain.pem 文件及权限")?;
+        let site = tls::metadata(&g.id, &chain).context("无法识别证书或 SAN")?;
+        ensure!(
+            g.config_hash.is_empty() || site.names == g.names,
+            "域名与证书 SAN 不符"
+        );
+        g.names = site.names.clone();
+        g.expected = site.fingerprint.clone();
+        site
+    };
+    Ok((g, site))
+}
+
+// Runs only after interactive approval, never from the socket service. The
+// service retains its read-only vhost mount and can activate only the snippet.
+fn prepare_http(g: &mut Grant, base: &Path) -> Result<()> {
+    let original = bytes(&g.conf)?;
+    ensure!(sha256(&original) == g.config_hash, "确认期间配置已改变");
+    let http = nginx::http(std::str::from_utf8(&original)?)?;
+    ensure!(http.prepared.len() <= LIMIT, "配置过大");
+    if http.prepared.as_bytes() != original {
+        nginx_cmd(&["-t"])?;
+        if !g.dir.try_exists()? {
+            fs::create_dir(&g.dir)?;
+            File::open(CERT)?.sync_all()?;
+        }
+        checked(&g.dir, true)?;
+        empty_target(&g.dir)?;
+        let inc = g.dir.join(SNIPPET);
+        if !inc.try_exists()? {
+            create_new(&inc, STUB.as_bytes())?;
+        }
+        ensure!(bytes(&inc)? == STUB.as_bytes(), "首签 include 冲突");
+        let backup = base.join(format!("http-{}.bak", g.config_hash));
+        atomic(&backup, &original, 0o600)?;
+        let mode = checked(&g.conf, false)?.mode() & 0o644;
+        ensure!(bytes(&g.conf)? == original, "配置已改变");
+        atomic(&g.conf, http.prepared.as_bytes(), mode)?;
+        if let Err(e) = check_include(g) {
+            ensure!(
+                bytes(&g.conf)? == http.prepared.as_bytes(),
+                "配置被外部修改，请检查备份"
+            );
+            atomic(&g.conf, &original, mode)?;
+            return Err(e.context("已恢复原 HTTP 配置"));
+        }
+        g.config_hash = sha256(&http.prepared);
+        println!("原 HTTP 配置备份：{}", backup.display());
+    } else {
+        check_include(g)?;
+    }
+    ensure!(current(g)?.first_issue, "首签目标已变化");
+    Ok(())
+}
+
+fn create_new(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().context("dir")?;
+    checked(dir, true)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 fn configure(append: bool) -> Result<()> {
     checked(Path::new(CONF), true)?;
     let mut grants = if append { grants()? } else { vec![] };
     let retained = grants.len();
-    println!("仅授权已启用 HTTPS 的宝塔 Nginx 站点。先停用宝塔或其他工具的重复续签。默认不选。");
+    println!("宝塔 Nginx：HTTP 首签或 HTTPS 接管。先停用其他工具的重复续签。默认不选。");
     if append {
         println!("保留 {retained} 个已授权站点及其未完成的请求。")
     } else {
@@ -239,42 +422,40 @@ fn configure(append: bool) -> Result<()> {
         if p.extension().is_none_or(|x| x != "conf") {
             continue;
         }
-        let Ok((dir, sni)) = location(&p) else {
-            continue;
+        let (mut grant, site) = match candidate(&p) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("跳过 {:?}：{err:#}", p.file_name().unwrap_or_default());
+                continue;
+            }
         };
-        if grants.iter().any(|g| g.dir == dir) {
+        if grants.iter().any(|g| g.dir == grant.dir) {
+            println!("{}：已授权相同证书目录", grant.sni);
             continue;
         }
-        let id = sha256(dir.as_os_str().as_encoded_bytes());
-        let Ok(site) = bytes(&dir.join("fullchain.pem")).and_then(|raw| tls::metadata(&id, &raw))
-        else {
-            eprintln!("跳过不支持的证书：{sni}");
-            continue;
-        };
-        println!(
-            "{} · {} · 剩余 {} 天。确认无其他自动续签并授权？[y/N]",
-            sni,
-            site.names.join(", "),
-            (site.expires - now()) / 86400
-        );
+        println!("{:?} · {}", p, site.names.join(", "));
+        if site.first_issue {
+            println!(
+                "HTTP 首签：保存时备份配置并加入空的 HTTPS include。正式签发后将开启公网 443，不改变 HTTP 或反代。确认授权？[y/N]"
+            );
+        } else {
+            println!(
+                "HTTPS · 剩余 {} 天。确认无其他自动续签并授权？[y/N]",
+                (site.expires - now()) / 86400
+            );
+        }
         if !yes()? {
             continue;
         }
-        ensure!(
-            probe(&sni, &site.fingerprint).is_ok(),
-            "当前 127.0.0.1:443 SNI 与文件证书不一致"
-        );
-        println!("允许一次窗口外的首次接管签发？[y/N]");
-        let initial = yes()?;
-        grants.push(Grant {
-            id,
-            names: site.names,
-            sni,
-            dir,
-            conf: p,
-            expected: site.fingerprint,
-            initial,
-        });
+        if !site.first_issue {
+            ensure!(
+                probe(&grant.sni, &site.fingerprint).is_ok(),
+                "当前 127.0.0.1:443 SNI 与文件证书不一致"
+            );
+            println!("允许一次窗口外的首次接管签发？[y/N]");
+            grant.initial = yes()?;
+        }
+        grants.push(grant);
     }
     ensure!(grants.len() <= 64, "最多 64 个站点");
     if append && grants.len() == retained {
@@ -285,10 +466,13 @@ fn configure(append: bool) -> Result<()> {
     ensure!(yes()?, "未保存");
     // A local re-authorization invalidates any outstanding request. Keep
     // the rolling rate limit and previous successful backups intact.
-    for g in &grants[retained..] {
+    for g in &mut grants[retained..] {
         let base = root(&g.id);
         fs::create_dir_all(&base)?;
         checked(&base, true)?;
+        if !g.config_hash.is_empty() && g.expected.is_empty() {
+            prepare_http(g, &base)?;
+        }
         let mut state = stats(g)?;
         state.active.clear();
         state.csr.clear();
@@ -369,7 +553,9 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
         ensure!(state == "csr", "stage");
         if s.active != order {
             let initial = g.initial && !s.initial_used && s.fingerprint.is_empty();
-            if !policy::reserve(&mut s.attempts, ts, old.expires, days, stage, initial) {
+            // An explicitly approved first issuance is due now, with the same rate limit.
+            let due = if old.first_issue { ts } else { old.expires };
+            if !policy::reserve(&mut s.attempts, ts, due, days, stage, initial) {
                 return Ok(Reply::Wait);
             }
             let key = KeyPair::generate()?;
@@ -405,10 +591,12 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     let backup_id = sha256(&order);
     ensure!(!s.history.contains(&backup_id), "reused order");
     let dir = base.join(&backup_id);
-    fs::create_dir_all(&dir)?;
-    File::open(&base)?.sync_all()?;
-    for name in ["fullchain.pem", "privkey.pem"] {
-        atomic(&dir.join(name), &bytes(&g.dir.join(name))?, 0o600)?
+    if !old.first_issue {
+        fs::create_dir_all(&dir)?;
+        File::open(&base)?.sync_all()?;
+        for name in ["fullchain.pem", "privkey.pem"] {
+            atomic(&dir.join(name), &bytes(&g.dir.join(name))?, 0o600)?
+        }
     }
     let journal = Journal {
         id: g.id.clone(),
@@ -418,7 +606,13 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     };
     write_json(&stamp, &ts)?;
     write_json(&root("journal"), &journal)?;
-    if replace(g, &pem, key.serialize_pem().as_bytes(), &new.fingerprint).is_err() {
+    let key_pem = key.serialize_pem();
+    let result = if old.first_issue {
+        activate(g, &pem, key_pem.as_bytes(), &new.fingerprint)
+    } else {
+        replace(g, &pem, key_pem.as_bytes(), &new.fingerprint)
+    };
+    if result.is_err() {
         return Ok(rollback(g, &journal).unwrap_or(Reply::Done {
             state: "rollback_failed".into(),
             fingerprint: String::new(),
@@ -428,7 +622,9 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     s.active.clear();
     s.result = "deployed".into();
     s.fingerprint = new.fingerprint;
-    s.history.push(backup_id);
+    if !old.first_issue {
+        s.history.push(backup_id);
+    }
     let expired = if s.history.len() > 2 {
         Some(s.history.remove(0))
     } else {
@@ -452,6 +648,20 @@ fn clear_journal() -> Result<()> {
     Ok(())
 }
 fn rollback(g: &Grant, j: &Journal) -> Result<Reply> {
+    if j.old.is_empty() && !g.config_hash.is_empty() {
+        restore_http(g, j)?;
+    } else {
+        restore_pair(g, j)?;
+    }
+    let mut s = stats(g)?;
+    s.active.clear();
+    s.finished = j.order.clone();
+    s.result = "rolled_back".into();
+    save(g, &s)?;
+    clear_journal()?;
+    Ok(done(&s))
+}
+fn restore_pair(g: &Grant, j: &Journal) -> Result<()> {
     let dir = root(&g.id).join(sha256(&j.order));
     let current = tls::metadata(&g.id, &bytes(&g.dir.join("fullchain.pem"))?)?;
     ensure!(
@@ -463,38 +673,101 @@ fn rollback(g: &Grant, j: &Journal) -> Result<Reply> {
         &bytes(&dir.join("fullchain.pem"))?,
         &bytes(&dir.join("privkey.pem"))?,
         &j.old,
+    )
+}
+fn restore_http(g: &Grant, j: &Journal) -> Result<()> {
+    managed_binding(g, &String::from_utf8(bytes(&g.conf)?)?)?;
+    let inc = g.dir.join(SNIPPET);
+    let text = bytes(&inc)?;
+    ensure!(
+        text == STUB.as_bytes() || text == nginx::snippet(&g.sni).as_bytes(),
+        "external include change"
+    );
+    let cert = g.dir.join("fullchain.pem");
+    let key = g.dir.join("privkey.pem");
+    if cert.try_exists()? {
+        ensure!(
+            tls::metadata(&g.id, &bytes(&cert)?)?.fingerprint == j.new,
+            "external certificate change"
+        );
+    }
+    if key.try_exists()? {
+        ensure!(
+            bytes(&key)? == bytes(&root(&g.id).join("pending.pem"))?,
+            "external key change"
+        );
+    }
+    atomic(&inc, STUB.as_bytes(), 0o600)?;
+    nginx_cmd(&["-t"])?;
+    nginx_cmd(&["-s", "reload"])?;
+    for path in [cert, key] {
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    File::open(&g.dir)?.sync_all()?;
+    Ok(())
+}
+fn activate(g: &Grant, chain: &[u8], key: &[u8], expected: &str) -> Result<()> {
+    ensure!(current(g)?.first_issue, "not pending");
+    create_new(&g.dir.join("privkey.pem"), key)?;
+    create_new(&g.dir.join("fullchain.pem"), chain)?;
+    atomic(
+        &g.dir.join(SNIPPET),
+        nginx::snippet(&g.sni).as_bytes(),
+        0o600,
     )?;
-    let mut s = stats(g)?;
-    s.active.clear();
-    s.finished = j.order.clone();
-    s.result = "rolled_back".into();
-    save(g, &s)?;
-    clear_journal()?;
-    Ok(done(&s))
+    reload(&g.sni, expected)
 }
 fn replace(g: &Grant, chain: &[u8], key: &[u8], expected: &str) -> Result<()> {
-    let (d, host) = location(&g.conf)?;
-    ensure!(d == g.dir && host == g.sni, "binding");
-    checked(Path::new(NGINX), false)?;
-    let cert = d.join("fullchain.pem");
+    ensure!(!current(g)?.first_issue, "missing original certificate");
+    let cert = g.dir.join("fullchain.pem");
     let mode = checked(&cert, false)?.mode() & 0o644;
-    atomic(&d.join("privkey.pem"), key, 0o600)?;
+    atomic(&g.dir.join("privkey.pem"), key, 0o600)?;
     atomic(&cert, chain, mode)?;
-    for args in [&["-t"][..], &["-s", "reload"]] {
+    reload(&g.sni, expected)
+}
+fn nginx_process() -> Result<Command> {
+    checked(Path::new(NGINX), false)?;
+    let mut cmd = Command::new(NGINX);
+    cmd.args(["-c", "/www/server/nginx/conf/nginx.conf"])
+        .env_clear()
+        .stdin(std::process::Stdio::null());
+    Ok(cmd)
+}
+fn check_include(g: &Grant) -> Result<()> {
+    // -T validates syntax and confirms this isn't an unused vhost file.
+    // Never log the dump: unrelated server blocks can contain credentials.
+    let dump = nginx_process()?.arg("-T").output()?;
+    ensure!(dump.status.success(), "Nginx 配置检查失败");
+    for path in [&g.conf, &g.dir.join(SNIPPET)] {
+        let marker = format!("# configuration file {}:", path.display());
         ensure!(
-            Command::new(NGINX)
-                .args(args)
-                .env_clear()
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .status()?
-                .success(),
-            "nginx failed"
-        )
+            dump.stdout
+                .split(|&b| b == 10)
+                .any(|line| line == marker.as_bytes()),
+            "Nginx 未加载站点或首签 include"
+        );
     }
+    Ok(())
+}
+fn nginx_cmd(args: &[&str]) -> Result<()> {
+    ensure!(
+        nginx_process()?
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()?
+            .success(),
+        "nginx failed"
+    );
+    Ok(())
+}
+fn reload(host: &str, expected: &str) -> Result<()> {
+    nginx_cmd(&["-t"])?;
+    nginx_cmd(&["-s", "reload"])?;
     for _ in 0..8 {
         std::thread::sleep(Duration::from_millis(350));
-        if probe(&host, expected).is_ok() {
+        if probe(host, expected).is_ok() {
             return Ok(());
         }
     }

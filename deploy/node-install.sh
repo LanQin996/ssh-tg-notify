@@ -116,7 +116,7 @@ if [[ $mode == --cert-uninstall ]]; then
     printf '%s\n' '保留线上证书、恢复备份和本地身份。请在 DNS 面板撤销已停用的节点。'
     exit 0
 fi
-[[ -d /www/server/panel/vhost/cert && -x /www/server/nginx/sbin/nginx ]] || { printf '%s\n' '仅支持宝塔 Nginx 已启用 HTTPS 的站点。' >&2; exit 1; }
+[[ -d /www/server/panel/vhost/cert && -x /www/server/nginx/sbin/nginx ]] || { printf '%s\n' '需要宝塔 Nginx 及其 vhost/cert 目录。' >&2; exit 1; }
 if ! id "$account" >/dev/null 2>&1; then useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$(command -v nologin)" "$account"; fi
 IFS=: read -r _ _ account_uid _ _ account_home account_shell < <(getent passwd "$account")
 [[ $account_uid != 0 && $account_home == /nonexistent && ${account_shell##*/} == nologin ]] || { printf '%s\n' '证书账户与现有用户冲突，停止安装。' >&2; exit 1; }

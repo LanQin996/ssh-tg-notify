@@ -63,7 +63,7 @@ sudo lanqin-node source remove cdn
 
 ## 2. 本机验签和安装
 
-仅支持 x86_64 Linux、systemd、Bash、OpenSSL、GNU tar、util-linux、受信任的公网 HTTPS 来源及正确时钟。站点需已启用宝塔 Nginx HTTPS。先将归档与签名复制到全新、仅 root 可写的目录，用可信本机终端在该目录执行以下操作。**不能先运行从主控复制的脚本再依赖它自检。**
+仅支持 x86_64 Linux、systemd、Bash、OpenSSL、GNU tar、util-linux、受信任的公网 HTTPS 来源及正确时钟。宝塔 Nginx 可接管已有证书，或在支持首签的主控下授权纯 HTTP 站点。先将归档与签名复制到全新、仅 root 可写的目录，用可信本机终端在该目录执行以下操作。**不能先运行从主控复制的脚本再依赖它自检。**
 
 ```bash
 # 在 root 自有目录中的 root Bash 执行；每次升级也先完成这一步。
@@ -93,6 +93,12 @@ bash ./install.sh --cert
 需要 SSH 时在 Hub「分机管理」获取单次码，新装可用 `--both --no-hardening`。证书码由 LanQin-DNS「服务器管理」另行生成，有效 10 分钟，按提示输入，不经命令行参数、聊天或日志传递。SSH 分机撤销与证书节点撤销相互独立。
 
 ### 哪些站点可以选
+
+**HTTP 首签**：先更新 DNS 主控以支持 `first_issue`，再升级分机证书组件。仅支持宝塔 Nginx 中一个配置文件对应一个 server、单行公共 IPv4 `listen 80;` 和 1–25 个具体 DNS 域名。不限制网站根目录；反向代理的上游即使使用 HTTPS 也不等于网站已启用 HTTPS。目标证书目录不得已有证书或私钥。
+
+在本机通过 `sudo lanqin-node cert authorize` 逐项确认并保存。原配置备份保存在 `/var/lib/lanqin-helper/<站点 ID>/http-*.bak`。本机写入指向证书目录内 `lanqin-https.inc` 的 include，并通过 Nginx 配置检查确认已加载。初始 include 仅含注释；预演不启用 HTTPS。正式签发校验通过后启用 443、保留原 80 和代理规则、重载并核对本机 SNI。失败尝试回退到空 include。若配置被宝塔重写，需人工复核后重新授权；不要随意删除被引用的 include。撤销授权不关闭已部署的 HTTPS。
+
+**已有 HTTPS 接管**：
 
 - 读取 `/www/server/panel/vhost/nginx/*.conf`，适配明确、单独成行的 `server_name`、`ssl_certificate`、`ssl_certificate_key`，证书和私钥须分别指向 `/www/server/panel/vhost/cert/<站点>/fullchain.pem`、`privkey.pem`。不处理变量、动态路径、多套证书、只给通配符而无具体 SNI 的配置。私钥仅限 root 访问，相关文件和父目录不得为符号链接或对组、其他用户可写；不要为了通过检查而放宽权限。
 - 依赖 `/www/server/nginx/sbin/nginx` 及本地 `127.0.0.1:443` 对所选 SNI 返回实际文件对应的有效、受信任证书。使用内置 WebPKI 公共根，私有 CA、自签证书或已过期站点可能无法接管。一次最多 64 个站点，每站 1–25 个纯 DNS SAN。

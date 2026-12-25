@@ -2,6 +2,8 @@
 #[cfg(target_os = "linux")]
 mod local;
 #[cfg(any(target_os = "linux", test))]
+mod nginx;
+#[cfg(any(target_os = "linux", test))]
 mod policy;
 #[cfg(any(target_os = "linux", test))]
 mod tls;

@@ -6,6 +6,8 @@ pub struct Site {
     pub names: Vec<String>,
     pub expires: i64,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_issue: bool,
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +37,21 @@ pub enum Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_issue_is_explicit_and_old_reports_are_unchanged() {
+        let original = serde_json::json!({
+            "id": "example", "names": ["www.example.test"],
+            "expires": 1800000000, "fingerprint": "a".repeat(64)
+        });
+        let mut site: Site = serde_json::from_value(original.clone()).unwrap();
+        assert!(!site.first_issue);
+        assert_eq!(serde_json::to_value(&site).unwrap(), original);
+        site.first_issue = true;
+        site.expires = 0;
+        site.fingerprint.clear();
+        assert_eq!(serde_json::to_value(site).unwrap()["first_issue"], true);
+    }
+
     #[test]
     fn fixed_ipc() {
         for raw in [r#"{"op":"shell"}"#, r#"{"op":"install","path":"extra"}"#] {
