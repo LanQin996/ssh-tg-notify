@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Separator } from '@/components/ui/separator'
 import { api, clock, errorText, type Overview } from '@/lib/api'
+import { filterDefaults } from '@/lib/serverList'
 import Brand from './Brand.vue'
 import ThemeToggle from './ThemeToggle.vue'
 import LogTable from './LogTable.vue'
@@ -45,7 +46,7 @@ const nodeDialog = ref<InstanceType<typeof NodeDialog>>()
 const visitors = ref<InstanceType<typeof VisitorTable>>()
 const settings = ref<InstanceType<typeof FeatureSettings>>()
 const descriptions = {
-  nodes: '管理服务器接入、配对和授权状态',
+  nodes: '查看连接状态、管理分组与通知',
   logs: '查询 SSH 认证成功事件与 Telegram 投递状态',
   visitors: '查看 Telegram 访客、验证状态和私聊限制',
   settings: '配置机器人私聊、消息过滤与分机通知',
@@ -54,7 +55,9 @@ const descriptions = {
   system: '账户安全、数据保留、备份恢复与操作审计',
 }
 const serverId = ref('all')
-const state = ref('all')
+const nodeFilters = ref(filterDefaults())
+const nodePage = ref(1)
+const fromServers = ref(false)
 const delivery = ref('all')
 const host = computed(()=>data.value ? new URL(data.value.public_url).host : '')
 const servers = computed(()=>data.value?.nodes.filter(n=>n.status!=='revoked') ?? [])
@@ -77,13 +80,21 @@ async function refresh() {
 }
 function go(target: Page, filter='all', sent='all') {
   serverId.value = target==='logs' ? filter : 'all'
-  state.value = target==='nodes' ? filter : 'all'
+  if (target==='nodes' && !fromServers.value) {
+    nodeFilters.value=filterDefaults(filter==='online'||filter==='offline' ? filter : 'all')
+    nodePage.value=1
+  }
+  fromServers.value=target==='logs' && page.value==='nodes'
   delivery.value = sent
   page.value = target
   mobileOpen.value = false
   window.scrollTo({top:0})
 }
 function handleEscape(e: KeyboardEvent) { if(e.key==='Escape') mobileOpen.value=false }
+function nodeUpdated(issued: boolean) {
+  if (issued) {nodeFilters.value=filterDefaults();nodePage.value=1}
+  void refresh()
+}
 function resume() { if (!document.hidden) void refresh() }
 onMounted(() => {
   void refresh()
@@ -137,6 +148,7 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <main class="page-main">
+        <button v-if="fromServers" class="flex w-fit items-center gap-1 text-sm text-muted-foreground hover:text-foreground" @click="go('nodes')"><ChevronRight class="size-4 rotate-180"/>返回分机列表</button>
         <div class="heading-row">
           <div><h1>{{ title }}</h1><p v-if="page !== 'overview'">{{ descriptions[page] }}</p></div>
           <div class="flex shrink-0 items-center gap-2">
@@ -206,11 +218,11 @@ onBeforeUnmount(() => {
               </Card>
             </div>
           </template>
-          <Servers v-if="page==='nodes'" :key="state" :data="data" :initial="state" @updated="refresh" @edit="(action,node)=>nodeDialog?.show(action,node)" @logs="id=>go('logs',String(id))"/>
+          <Servers v-if="page==='nodes'" v-model:filters="nodeFilters" v-model:page="nodePage" :data="data" @updated="refresh" @add="nodeDialog?.show('add')" @edit="(action,node)=>nodeDialog?.show(action,node)" @logs="id=>go('logs',String(id))"/>
           <LogTable v-else :days="data.days" :compact="page==='overview'" :servers="data.nodes" :revision="revision" :server-id="serverId" :delivery="delivery" @more="go('logs')"/>
         </template>
       </main>
     </div>
-    <NodeDialog ref="nodeDialog" @updated="refresh"/>
+    <NodeDialog ref="nodeDialog" :nodes="data?.nodes ?? []" @updated="nodeUpdated"/>
   </div>
 </template>

@@ -137,7 +137,6 @@
 .surface tr { border-color:var(--line); }
 .click-row {cursor:pointer;}
 .cell-sub {margin-top:3px;color:var(--muted-foreground);font-size:11px;max-width:170px;}
-.server-table .cell-sub {display:block;}
 .ip-address,.user-tag {font-family:ui-monospace,Consolas,monospace;font-size:12.5px;display:block;max-width:183px;}
 .user-tag { display:inline-block; border-radius:5px; background:var(--muted); padding:1px 6px; font-size:12px; max-width:110px; overflow:hidden; text-overflow:ellipsis; vertical-align:middle; }
 .delivery {display:inline-flex;align-items:center;gap:6px;color:var(--primary);font-size:12px;}
@@ -198,9 +197,6 @@
   .log-table td {font-size:12px;}
   .log-table td>span {max-width:100%;}
   .ip-address {font-size:11.5px;}
-  .server-table th:first-child {width:45%;}
-  .server-table td:first-child span {max-width:100%;}
-  .server-table td:last-child,.server-table th:last-child {width:58px;}
   .metric strong {font-size:25px;}
   .metric>div {font-size:12px;}
   .server-icon {width:30px;height:30px;}

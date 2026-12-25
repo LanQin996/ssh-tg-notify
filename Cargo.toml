@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/common", "crates/agent", "crates/hub", "crates/cert-agent", "crates/cert-helper", "crates/node-cli"]
 
 [workspace.package]
-version = "1.11.0"
+version = "1.11.1"
 edition = "2024"
 license = "MIT"
 

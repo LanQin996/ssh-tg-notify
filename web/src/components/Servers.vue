@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Ellipsis, FileClock, KeyRound, Pencil, Search, Server, Unplug } from '@lucide/vue'
+import { computed, ref, watch } from 'vue'
+import { Archive, ArrowDownUp, BellOff, Check, ChevronLeft, ChevronRight, Ellipsis, FileClock, Folder, KeyRound, LoaderCircle, Pencil, Plus, RotateCcw, Search, SearchX, Server, Settings2, Unplug, X } from '@lucide/vue'
+import { SwitchRoot, SwitchThumb } from 'reka-ui'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
@@ -9,71 +10,338 @@ import { Dialog, DialogContent, DialogTitle, DialogHeader, DialogDescription } f
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Select, SelectTrigger, SelectContent, SelectValue, SelectItem } from '@/components/ui/select'
 import { ago, api, errorText, clock, labels, type Overview, type Server as Machine } from '@/lib/api'
+import { filterDefaults, serverList, type NodeFilter, type NodeFilters } from '@/lib/serverList'
 import StatePill from './StatePill.vue'
-const props=defineProps<{ data: Overview; initial: string }>()
-const emit=defineEmits<{ edit: [kind:'rename'|'revoke'|'pair', item:Machine]; logs: [id:number]; updated:[] }>()
-const search=ref('')
-const state=ref(props.initial)
-const team=ref('')
-const teams=computed(()=>Array.from(new Set(props.data.nodes.map(n=>n.team).filter(Boolean))).sort())
-const visible=computed(()=>props.data.nodes.filter(n=>(!team.value||team.value===n.team)&&(state.value==='all'||state.value===n.status) && [n.name,n.hostname,n.os,n.team].join(' ').toLowerCase().includes(search.value.toLowerCase().trim())))
+
+const props = defineProps<{ data: Overview }>()
+const filters = defineModel<NodeFilters>('filters', {required:true})
+const emit = defineEmits<{
+  edit: [kind:'rename'|'revoke'|'pair'|'reconnect', item:Machine]
+  add: []
+  logs: [id:number]
+  updated: []
+}>()
+const statuses = ['all','online','offline','pending','expired','revoked'] as const
+const tabLabels = {all:'当前分机',...labels}
+const list = computed(()=>serverList(props.data.nodes,filters.value))
+const counts = computed(()=>list.value.counts)
+const tabs = computed(()=>statuses.filter(tab=>tab==='all' || tab==='revoked' || counts.value.all || tab===filters.value.state))
+const archive = computed(()=>filters.value.state==='revoked')
+const filtered = computed(()=>!!filters.value.search || filters.value.group!=='all')
+const teams = computed(()=>Array.from(new Set(props.data.nodes.map(n=>n.team).filter(Boolean))).sort())
+const page = defineModel<number>('page',{required:true})
+const lastSeenRevoked = computed(()=>props.data.nodes.filter(n=>n.status==='revoked').sort((a,b)=>(b.seen??0)-(a.seen??0)||b.id-a.id)[0])
+const size = 15
+const pages = computed(()=>Math.max(1, Math.ceil(list.value.visible.length/size)))
+const rows = computed(()=>list.value.visible.slice((page.value-1)*size,page.value*size))
+watch(filters,()=>page.value=1,{deep:true})
+watch(pages,n=>{if(page.value>n) page.value=n},{immediate:true})
+watch(teams,values=>{
+  if (filters.value.group!=='all' && filters.value.group!=='team:' && !values.includes(filters.value.group.slice(5))) filters.value.group='all'
+},{immediate:true})
+function switchTo(state: NodeFilter) {
+  if (archive.value !== (state==='revoked')) filters.value=filterDefaults(state)
+  else filters.value.state=state
+}
+function waiting(node: Machine){return node.status==='pending'||node.status==='expired'}
+function heartbeat(node: Machine){
+  if (waiting(node)) return node.status==='pending'?'等待安装':'配对码已失效'
+  return node.seen ? ago(node.seen,props.data.now) : '暂无心跳'
+}
 const selected=ref<Machine>()
+const current=computed(()=>props.data.nodes.find(n=>n.id===selected.value?.id))
 const saving=ref(false)
 const error=ref('')
+const notice=ref('')
+const rules=[{key:'login',title:'SSH 登录'},{key:'offline',title:'分机离线'},{key:'recovery',title:'恢复在线'}] as const
+function show(node:Machine) {
+  error.value=notice.value=''
+  selected.value={...node}
+}
 async function save(){
-  if(!selected.value)return
+  if(!selected.value || saving.value || !current.value || current.value.status==='revoked')return
   const {id,team,login,offline,recovery}=selected.value
+  if(new TextEncoder().encode(team.trim()).length>64){error.value='分组名称最长 64 字节，请缩短后再试。';return}
   saving.value=true;error.value=''
   try{
-    await api('nodes/'+id+'/policy',{team,login,offline,recovery})
-    selected.value=undefined;emit('updated')
+    await api('nodes/'+id+'/policy',{team:team.trim(),login,offline,recovery})
+    if(filters.value.group!=='all' && filters.value.group!=='team:'+team.trim()) filters.value.group='all'
+    notice.value=selected.value.name+' 的分组与通知已保存'
+    selected.value=undefined
+    emit('updated')
   }catch(e){error.value=errorText(e)}finally{saving.value=false}
 }
 </script>
 <template>
-  <Card class="surface gap-0 overflow-hidden py-0">
-    <div class="flex flex-wrap items-center gap-3 p-5">
-      <div class="relative w-full max-w-[300px] flex-1"><Search class="form-icon"/><Input v-model="search" class="pl-10" placeholder="搜索名称、主机名或系统" aria-label="搜索分机"/></div>
-      <Select v-model="state"><SelectTrigger aria-label="分机状态"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部状态</SelectItem><SelectItem v-for="(value,key) of labels" :key="key" :value="key">{{ value }}</SelectItem></SelectContent></Select>
-      <select v-model="team" class="h-9 max-w-44 rounded-lg border bg-card px-3 text-sm" aria-label="筛选分组"><option value="">全部分组</option><option v-for="name in teams" :key="name">{{name}}</option></select>
-      <span class="ml-auto text-xs text-muted-foreground">共 {{ visible.length }} 台</span>
+  <Card class="surface server-list min-w-0 gap-0 overflow-hidden py-0">
+    <div v-if="data.nodes.length || filters.state!=='all'" class="filters" :class="{'archive-only':tabs.length===2}" role="group" aria-label="分机状态">
+      <button v-for="tab in tabs" :key="tab" :aria-pressed="filters.state===tab" :class="['filter',tab]" @click="switchTo(tab)">
+        <Archive v-if="tab==='revoked'" class="size-4"/>
+        {{tabLabels[tab]}}<span>{{counts[tab]}}</span>
+      </button>
     </div>
-    <Table class="server-table">
-      <TableHeader><TableRow><TableHead>分机名称</TableHead><TableHead class="hidden sm:table-cell">系统</TableHead><TableHead>状态</TableHead><TableHead class="hidden md:table-cell">最后心跳</TableHead><TableHead class="text-right">操作</TableHead></TableRow></TableHeader>
+    <div v-if="counts[filters.state] || filtered" class="toolbar">
+      <div class="search-box relative min-w-0">
+        <Search class="form-icon"/>
+        <Input v-model="filters.search" class="pr-9 pl-10" placeholder="搜索名称、主机名或 ID" aria-label="搜索分机" @keydown.esc="filters.search=''"/>
+        <Button v-if="filters.search" variant="ghost" size="icon-xs" aria-label="清空搜索" class="absolute top-1/2 right-2 -translate-y-1/2" @click="filters.search=''"><X/></Button>
+      </div>
+      <Select v-model="filters.group">
+        <SelectTrigger aria-label="筛选分组" class="team-filter min-w-0"><Folder/><SelectValue class="min-w-0 flex-1 truncate"/></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部分组</SelectItem>
+          <SelectItem value="team:">未分组</SelectItem>
+          <SelectItem v-for="name in teams" :key="name" :value="'team:'+name"><span class="max-w-52 truncate">{{name}}</span></SelectItem>
+        </SelectContent>
+      </Select>
+      <Button v-if="filtered" variant="ghost" size="sm" class="reset text-muted-foreground" @click="filters=filterDefaults(filters.state)"><RotateCcw/>重置</Button>
+      <span class="result-count text-xs text-muted-foreground" role="status">{{filtered?'匹配 ':'共 '}}{{list.visible.length}} 台</span>
+      <Select v-model="filters.sort">
+        <SelectTrigger aria-label="分机排序" class="sort-filter"><ArrowDownUp/><SelectValue class="flex-1"/></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="newest">最新添加</SelectItem>
+          <SelectItem value="heartbeat">最近心跳</SelectItem>
+          <SelectItem value="name">名称排序</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+    <div v-if="notice" role="status" class="inline-message"><Check class="size-4 shrink-0"/><span class="min-w-0 flex-1 truncate">{{notice}}</span><Button size="icon-xs" variant="ghost" aria-label="关闭提示" @click="notice=''"><X/></Button></div>
+    <div v-if="archive && rows.length" class="inline-message"><Archive class="size-4 shrink-0"/>旧凭据已失效，登录记录仍可查看。重新接入会创建新的分机身份。</div>
+    <Table v-if="rows.length" class="server-table">
+      <TableHeader><TableRow>
+        <TableHead class="identity">分机名称</TableHead><TableHead class="status">状态</TableHead>
+        <TableHead class="group-cell">分组</TableHead><TableHead class="system">系统 / 版本</TableHead>
+        <TableHead class="heartbeat">最后心跳</TableHead><TableHead class="actions text-right">操作</TableHead>
+      </TableRow></TableHeader>
       <TableBody>
-        <TableRow v-for="node in visible" :key="node.id">
-          <TableCell><div class="flex items-center gap-3"><span class="server-icon"><Server/></span><div class="min-w-0"><span class="block max-w-[230px] truncate font-medium">{{ node.name }}</span><small class="cell-sub">#{{ node.id }} · {{ node.hostname || '尚未接入' }}</small></div></div></TableCell>
-          <TableCell class="hidden sm:table-cell">{{ node.os || '—' }}<small class="cell-sub">{{node.version?'v'+node.version:'版本未知'}} {{node.version&&node.version!==data.version?'· 与主控不同':''}}</small></TableCell><TableCell><StatePill :status="node.status"/><small class="cell-sub max-w-32 truncate">{{node.team||'未分组'}}{{!node.login?' · 登录静音':''}}</small></TableCell>
-          <TableCell class="hidden text-muted-foreground md:table-cell" :title="node.seen?clock(node.seen):''">{{ ago(node.seen,data.now) }}</TableCell>
-          <TableCell class="text-right"><DropdownMenu>
-            <DropdownMenuTrigger as-child><Button variant="ghost" size="icon-sm" :aria-label="node.name+' 的操作'"><Ellipsis/></Button></DropdownMenuTrigger>
-            <DropdownMenuContent align="end" class="w-48">
-              <DropdownMenuItem @select="emit('logs',node.id)"><FileClock/>查看登录记录</DropdownMenuItem>
-              <template v-if="node.status!=='revoked'">
-                <DropdownMenuItem @select="error='';selected={...node}"><Server/>分组与通知</DropdownMenuItem>
-                <DropdownMenuItem @select="emit('edit','rename',node)"><Pencil/>重命名</DropdownMenuItem>
-                <DropdownMenuItem v-if="node.status==='pending'||node.status==='expired'" @select="emit('edit','pair',node)"><KeyRound/>重新生成安装命令</DropdownMenuItem>
-                <DropdownMenuSeparator/><DropdownMenuItem variant="destructive" @select="emit('edit','revoke',node)"><Unplug/>撤销分机</DropdownMenuItem>
+        <TableRow v-for="node in rows" :key="node.id">
+          <TableCell class="identity">
+            <button class="node-name" :aria-label="'查看分机详情：'+node.name" @click="show(node)">
+              <span class="server-icon"><Server/></span>
+              <span class="min-w-0"><strong class="block truncate" :title="node.name">{{node.name}}</strong>
+                <small class="meta truncate" :title="node.hostname??undefined">#{{node.id}} · {{node.hostname || '尚未接入'}}</small>
+              </span>
+            </button>
+          </TableCell>
+          <TableCell class="status"><StatePill :status="node.status"/></TableCell>
+          <TableCell class="group-cell">
+            <span class="group-name" :class="{'text-muted-foreground':!node.team}" :title="node.team||'未分组'"><Folder class="size-3.5 shrink-0 text-muted-foreground"/><span class="truncate">{{node.team||'未分组'}}</span></span>
+            <small v-if="!node.login && !archive" class="meta flex items-center gap-1"><BellOff class="size-3"/>登录静音</small>
+          </TableCell>
+          <TableCell class="system">
+            <span class="block truncate" :title="node.os??undefined">{{node.os || '—'}}</span>
+            <small v-if="!waiting(node)" class="meta truncate">{{node.version?'v'+node.version:'版本未知'}}<span v-if="!archive && node.version && node.version!==data.version" :title="'主控 v'+data.version"> · 主控 v{{data.version}}</span></small>
+          </TableCell>
+          <TableCell class="heartbeat" :title="node.seen?clock(node.seen)+'（北京时间）':undefined">
+            <span :class="{'text-muted-foreground':archive||!node.seen}"><span v-if="node.seen" class="beat-label">心跳 · </span>{{heartbeat(node)}}</span>
+            <small v-if="node.seen" class="meta">{{clock(node.seen).slice(5,16)}}</small>
+          </TableCell>
+          <TableCell class="actions">
+            <div class="actions-inner">
+              <Button v-if="waiting(node)" size="sm" variant="outline" @click="emit('edit','pair',node)"><KeyRound/>重新发码</Button>
+              <Button v-else size="sm" variant="ghost" @click="emit('logs',node.id)"><FileClock/>登录记录</Button>
+              <Button v-if="archive" size="sm" variant="outline" @click="emit('edit','reconnect',node)"><RotateCcw/>重新接入</Button>
+              <template v-else>
+                <Button size="sm" variant="outline" @click="show(node)"><Settings2/>设置</Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger as-child><Button variant="ghost" size="icon-sm" :aria-label="node.name+' 的更多操作'"><Ellipsis/></Button></DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" class="w-44">
+                    <DropdownMenuItem @select="emit('edit','rename',node)"><Pencil/>重命名</DropdownMenuItem>
+                    <DropdownMenuSeparator/><DropdownMenuItem variant="destructive" @select="emit('edit','revoke',node)"><Unplug/>撤销分机</DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </template>
-            </DropdownMenuContent>
-          </DropdownMenu></TableCell>
+            </div>
+          </TableCell>
         </TableRow>
       </TableBody>
     </Table>
-    <div v-if="!visible.length" class="empty-state"><Server/>暂无符合条件的分机</div>
+    <div v-else-if="filters.state==='all' && !filtered && lastSeenRevoked" class="archive-start">
+      <div class="flex items-start gap-3">
+        <span class="empty-icon shrink-0"><Archive class="size-5"/></span>
+        <div><h2 class="text-base font-semibold">暂无在用分机</h2>
+          <p class="mt-1 text-sm text-muted-foreground">已撤销的分机不再上报。你可以查看历史记录，或用新配对码重新接入。</p>
+        </div>
+      </div>
+      <div class="archived-node">
+        <button class="node-name min-w-0 flex-1" @click="show(lastSeenRevoked)">
+          <span class="server-icon"><Server/></span>
+          <span class="min-w-0"><strong class="block truncate">{{lastSeenRevoked.name}}</strong><small class="meta truncate">#{{lastSeenRevoked.id}} · {{lastSeenRevoked.hostname || '尚未接入'}}</small></span>
+          <StatePill status="revoked"/>
+        </button>
+        <div class="actions-inner">
+          <Button size="sm" variant="ghost" @click="emit('logs',lastSeenRevoked.id)"><FileClock/>登录记录</Button>
+          <Button size="sm" @click="emit('edit','reconnect',lastSeenRevoked)"><RotateCcw/>重新接入</Button>
+        </div>
+      </div>
+      <button v-if="counts.revoked>1" class="text-sm underline underline-offset-4" @click="switchTo('revoked')">查看全部 {{counts.revoked}} 台已撤销分机</button>
+    </div>
+    <div v-else class="node-empty">
+      <span class="empty-icon"><SearchX v-if="filtered"/><Archive v-else-if="archive"/><Server v-else/></span>
+      <template v-if="filtered">
+        <h2>没有匹配的分机</h2><p>试试其他名称、编号或分组。</p>
+        <Button variant="outline" size="sm" @click="filters=filterDefaults(filters.state)"><RotateCcw/>清空筛选</Button>
+      </template>
+      <template v-else-if="filters.state==='all'">
+        <h2>接入第一台服务器</h2>
+        <p>添加分机并复制安装命令，在目标服务器运行后，即可在这里查看连接状态。</p>
+        <Button size="sm" @click="emit('add')"><Plus/>添加分机</Button>
+      </template>
+      <template v-else>
+        <h2>{{archive?'暂无撤销记录':'暂无'+labels[filters.state]+'分机'}}</h2>
+        <Button variant="outline" size="sm" @click="switchTo('all')">返回当前分机</Button>
+      </template>
+    </div>
+    <div v-if="pages>1" class="page-controls">
+      <span>第 {{page}} / {{pages}} 页</span>
+      <div class="flex gap-2"><Button size="icon-sm" variant="outline" :disabled="page===1" aria-label="上一页" @click="page--"><ChevronLeft/></Button><Button size="icon-sm" variant="outline" aria-label="下一页" :disabled="page===pages" @click="page++"><ChevronRight/></Button></div>
+    </div>
   </Card>
-  <Dialog :open="!!selected" @update:open="!$event && (selected=undefined)">
-    <DialogContent v-if="selected" class="sm:max-w-[410px]">
-      <DialogHeader><DialogTitle>分组与通知 · {{selected.name}}</DialogTitle><DialogDescription>全局与分机规则都开启才会投递。关闭将取消对应待发消息，不会删除登录记录。</DialogDescription></DialogHeader>
-      <form class="grid gap-4" @submit.prevent="save">
-        <label>分组<Input v-model.trim="selected.team" list="teams" class="mt-2" placeholder="选择或输入分组，留空取消分组"/></label>
+  <Dialog :open="!!selected" @update:open="!$event && !saving && (selected=undefined)">
+    <DialogContent v-if="selected && current" class="max-h-[90dvh] min-w-0 grid-cols-1 gap-5 overflow-y-auto p-5 sm:max-w-[450px] sm:p-6" :show-close-button="!saving">
+      <DialogHeader class="text-left">
+        <DialogTitle class="flex min-w-0 items-center gap-2 pr-6"><span class="truncate">{{current.name}}</span><StatePill :status="current.status"/></DialogTitle>
+        <DialogDescription>分机 #{{current.id}} · {{current.status==='revoked'?'历史信息':'分机详情与通知设置'}}</DialogDescription>
+      </DialogHeader>
+      <dl class="detail-list text-sm">
+        <dt>主机名</dt><dd>{{current.hostname||'尚未接入'}}</dd>
+        <dt>操作系统</dt><dd>{{current.os||'—'}}</dd>
+        <dt>分机版本</dt><dd>{{current.version?'v'+current.version:'暂无上报'}} · 主控 v{{data.version}}</dd>
+        <dt>最后心跳</dt><dd>{{current.seen?clock(current.seen)+'（北京时间）':heartbeat(current)}}</dd>
+        <template v-if="current.status==='revoked'"><dt>原分组</dt><dd>{{current.team||'未分组'}}</dd></template>
+      </dl>
+      <template v-if="current.status==='revoked'">
+        <p class="text-sm text-muted-foreground">旧凭据已失效，重新接入不会恢复旧身份。</p>
+        <Button variant="outline" @click="selected=undefined">关闭</Button>
+      </template>
+      <form v-else class="grid min-w-0 gap-4 border-t pt-4" @submit.prevent="save">
+        <label class="grid gap-2 font-medium">分组<Input v-model="selected.team" list="teams" placeholder="输入新分组，留空表示未分组" :disabled="saving"/></label>
         <datalist id="teams"><option v-for="name in teams" :key="name" :value="name"/></datalist>
-        <label><input v-model="selected.login" type="checkbox"/> SSH 登录通知</label>
-        <label><input v-model="selected.offline" type="checkbox"/> 分机离线通知</label>
-        <label><input v-model="selected.recovery" type="checkbox"/> 恢复在线通知</label>
-        <p v-if="error" role="alert" class="text-destructive">{{error}}</p>
-        <Button :disabled="saving">保存规则</Button>
+        <div v-if="teams.length" class="-mt-2 flex flex-wrap gap-1">
+          <Button v-for="name in teams.slice(0,5)" :key="name" type="button" size="xs" :variant="selected.team===name?'default':'secondary'" class="max-w-full" :disabled="saving" @click="selected.team=name"><span class="truncate">{{name}}</span></Button>
+        </div>
+        <div class="divide-y rounded-lg border px-4">
+          <div v-for="rule in rules" :key="rule.key" class="flex items-center justify-between py-3 text-sm">
+            <label :for="'rule-'+rule.key" class="grow cursor-pointer">{{rule.title}}通知</label>
+            <SwitchRoot :id="'rule-'+rule.key" v-model="selected[rule.key]" class="rule-switch" :aria-label="rule.title+'通知'" :disabled="saving"><SwitchThumb/></SwitchRoot>
+          </div>
+        </div>
+        <p class="text-xs leading-5 text-muted-foreground">全局规则也需开启。关闭会取消对应的待发通知，不会删除登录记录。</p>
+        <p v-if="error" role="alert" class="text-sm text-destructive">{{error}}</p>
+        <div class="flex justify-end gap-2"><Button type="button" variant="outline" :disabled="saving" @click="selected=undefined">取消</Button><Button :disabled="saving"><LoaderCircle v-if="saving" class="animate-spin"/>保存设置</Button></div>
       </form>
     </DialogContent>
   </Dialog>
 </template>
+
+<style scoped>
+.server-list { container-type:inline-size; --online:#087650; }
+:global(.dark .server-list) { --online:#52d6a2; }
+.archive-start { padding:24px; }
+.archived-node { display:flex;align-items:center;gap:16px;padding:16px;margin-block:20px 0;border:1px solid var(--line);border-radius:10px;background:var(--subtle); }
+.archive-start>button { margin-top:16px; }
+.beat-label { display:none; }
+.filters,.filter,.toolbar,.inline-message,.node-name,.group-name,.actions-inner { display:flex;align-items:center; }
+.filters { padding:0 18px;gap:20px;border-bottom:1px solid var(--border); }
+.filter { position:relative;gap:7px;min-height:52px;font-size:13px;white-space:nowrap;color:var(--muted-foreground); }
+.filter:hover,.filter[aria-pressed=true] { color:var(--foreground); }
+.filter[aria-pressed=true] { font-weight:600; }
+.filter[aria-pressed=true]::after { content:'';height:2px;position:absolute;bottom:-1px;inset-inline:0;background:currentColor; }
+.filter span { background:var(--muted);border-radius:6px;min-width:21px;padding:1px 6px;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums; }
+.filter[aria-pressed=true] span { background:var(--primary);color:var(--primary-fg); }
+.filter.revoked { margin-left:auto; }
+.filter.online::before,.filter.offline::before { content:'';width:6px;height:6px;border-radius:50%;background:var(--online); }
+.filter.offline::before { background:var(--destructive); }
+.toolbar { gap:10px;padding:16px 18px; }
+.search-box { flex:1 1 300px;max-width:350px; }
+.team-filter { width:145px; }
+.result-count { margin-left:auto;white-space:nowrap; }
+.sort-filter { min-width:128px; }
+.inline-message { gap:8px;background:var(--subtle);font-size:12px;line-height:1.65;padding:10px 18px;border-top:1px solid var(--line);color:var(--muted-foreground); }
+.server-list :deep(.server-table) { table-layout:fixed; }
+.server-list :deep(.server-table th),.server-list :deep(.server-table td) { padding:12px; }
+.server-list :deep(.server-table th) { padding-block:8px; }
+.server-list :deep(.server-table .identity) { padding-left:18px; }
+.server-list :deep(.server-table .actions) { padding-right:18px; }
+.server-list :deep(.server-table tr:last-child) { border-bottom:0; }
+.server-list :deep(.state-pill.online) { background:color-mix(in srgb,var(--online) 9%,transparent);color:var(--online); }
+.identity { width:27%; }
+.status { width:106px; }
+.group-cell { width:14%; }
+.heartbeat { width:126px; font-variant-numeric:tabular-nums; }
+.actions { width:240px; }
+.actions-inner { justify-content:flex-end;gap:5px; }
+.actions-inner button { font-size:13px; }
+.group-name { gap:5px; }
+.node-name { width:100%;gap:11px;text-align:left; }
+.node-name strong { font-size:14px;font-weight:550; }
+.node-name:hover strong { text-decoration:underline;text-underline-offset:3px; }
+.meta { display:block;font-size:12px;color:var(--muted-foreground);margin-top:3px; }
+.group-cell .meta { display:flex; }
+.node-empty { display:grid;justify-items:center;gap:12px;text-align:center;padding:52px 18px 58px;color:var(--muted-foreground);font-size:13px; }
+.empty-icon { display:grid;place-items:center;width:46px;height:46px;border:1px solid var(--border);border-radius:13px;background:var(--subtle);box-shadow:var(--lift); }
+.node-empty h2 { font-weight:600;color:var(--foreground);font-size:16px; }
+.node-empty p { max-width:36ch;line-height:1.75;margin:-6px 0 6px; }
+.rule-switch { width:36px;background:var(--input);border-radius:10px;padding:3px; }
+.rule-switch[data-state=checked] { background:var(--primary); }
+.rule-switch :deep(span) { display:block;background:var(--primary-fg);width:14px;height:14px;border-radius:50%;transition:transform .15s; }
+.rule-switch[data-state=checked] :deep(span) { transform:translateX(16px); }
+@container (max-width: 990px) {
+  .identity { width:24%; }
+  .group-cell { width:13%; }
+  .status { width:90px; }
+  .heartbeat { width:105px; }
+  .actions { width:204px; }
+  .server-list :deep(.server-table th),.server-list :deep(.server-table td) { padding-inline:7px; }
+  .actions-inner button { font-size:12px;padding-inline:8px; }
+  .actions-inner :deep(svg) { width:14px; }
+  .actions-inner { gap:3px; }
+  .filters { gap:14px; }
+}
+@container (max-width: 795px) {
+  .toolbar { flex-wrap:wrap;padding:12px;gap:8px; }
+  .search-box { max-width:none;flex:1 1 220px; }
+  .team-filter { width:130px; }
+  .server-list :deep(.server-table thead) { display:none; }
+  .server-list :deep(.server-table),.server-list :deep(.server-table tbody) { display:block; }
+  .server-list :deep(.server-table tbody tr) { display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:'identity status' 'system heartbeat' 'group actions';gap:10px 8px;align-items:center;padding:16px;border:0;border-top:1px solid var(--line); }
+  .server-list :deep(.server-table tbody tr td[data-slot]) { display:block;width:auto;min-width:0;padding:0;white-space:nowrap; }
+  .beat-label { display:inline; }
+  .identity { grid-area:identity; }
+  .status { grid-area:status;justify-self:end; }
+  .group-cell { grid-area:group;font-size:12px; }
+  .system { grid-area:system;font-size:12px;color:var(--muted-foreground); }
+  .heartbeat { grid-area:heartbeat;text-align:right;font-size:12px; }
+  .actions { grid-area:actions; }
+  .actions-inner button { height:34px; }
+  .meta { font-size:11px; }
+  .filters { padding-inline:12px;gap:12px; }
+}
+@container (max-width: 635px) {
+  .filters { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:9px; }
+  .filters.archive-only { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .filter { justify-content:center;min-height:36px;font-size:12px;gap:4px;border-radius:7px; }
+  .filter.revoked { margin:0; }
+  .filter[aria-pressed=true] { background:var(--muted); }
+  .filter[aria-pressed=true]::after,.filter.revoked svg { display:none; }
+  .filter span { font-size:11px;padding-inline:4px;min-width:18px; }
+  .search-box { flex:1 0 100%; }
+  .team-filter,.sort-filter { flex:1 1 40%;width:0;min-width:0; }
+  .result-count { margin:0;order:3; }
+  .reset { order:4;margin-left:auto; }
+  .toolbar:not(:has(.reset)) .result-count { display:none; }
+  .server-list :deep(.server-table tbody tr) { padding:14px;grid-template-columns:minmax(0,1fr) minmax(0,auto);grid-template-areas:'identity status' 'system heartbeat' 'group group' 'actions actions';gap:9px; }
+  .server-list :deep(.server-table tbody tr td.group-cell[data-slot]) { display:flex;gap:10px;align-items:center; }
+  .archive-start { padding:16px; }
+  .archive-start .empty-icon { display:none; }
+  .archived-node { display:grid;grid-template-columns:minmax(0,1fr);padding:13px;gap:10px; }
+  .archived-node .node-name { justify-content:start; }
+  .archived-node .node-name :deep(.state-pill) { margin-left:auto; }
+  .group-name { min-width:0; }
+  .group-cell .meta { flex-shrink:0;margin:0; }
+  .actions-inner { border-top:1px solid var(--line);padding-top:10px;gap:8px; }
+  .actions-inner button:not([aria-haspopup]) { flex:1; }
+  .actions-inner button { border:1px solid var(--border);height:36px; }
+  .node-empty { padding-block:36px; }
+}
+</style>
