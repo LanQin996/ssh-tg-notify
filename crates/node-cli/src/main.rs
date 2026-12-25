@@ -138,7 +138,9 @@ enum Cert {
     Check,
     /// 按证书服务的隔离策略检查 Nginx 和未完成事务，不部署
     Preflight,
-    /// 本机交互迁移已授权反代站点的公开信任证书
+    /// 扫描已授权站点，本机一次确认批量迁移、恢复、检查并启动同步
+    Auto,
+    /// 本机交互迁移单个或多个反代站点的公开信任证书，不重载
     Trust,
     /// 确认后在隔离恢复服务内处理遗留事务，可能重载 Nginx
     Recover,
@@ -341,6 +343,16 @@ fn execute(action: Action, yes: bool) -> Result<()> {
             run(fixed(CTL).args(["restart", SSH]))
         }
         Action::Cert(Cert::Preflight) => run(fixed(HELPER).arg("preflight")),
+        Action::Cert(Cert::Auto) => {
+            ensure!(
+                !yes && io::stdin().is_terminal(),
+                "必须本机交互确认，不接受 --yes"
+            );
+            for unit in [TIMER, SOCKET, CERT, "lanqin-cert-recover.service"] {
+                require_unit(unit)?;
+            }
+            run(fixed(HELPER).arg("auto"))
+        }
         Action::Cert(Cert::Trust) => {
             ensure!(
                 !yes && io::stdin().is_terminal(),
@@ -459,6 +471,9 @@ mod tests {
             "ssh restart sshd",
             "cert revoke ../site",
             "cert sync --force",
+            "cert auto --path /tmp/cert",
+            "cert auto --force",
+            "cert auto example.org",
             "cert trust --path /tmp/key",
             "cert trust /etc/example",
             "cert recover --force",

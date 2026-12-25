@@ -26,6 +26,7 @@ const PAGES: &[(&str, Items)] = &[
             ("部署环境预检", "cert preflight"),
             ("上游公开信任证书迁移（本机确认）", "cert trust"),
             ("恢复未完成的证书事务（本机确认）", "cert recover"),
+            ("一键检查与修复全部已授权站点", "cert auto"),
         ],
     ),
     (

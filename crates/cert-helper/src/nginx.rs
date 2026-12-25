@@ -78,7 +78,7 @@ pub fn http(text: &str) -> Result<HttpSite> {
     let mut at = 0;
     let mut names = vec![];
     let mut managed = None;
-    for raw in text.split_inclusive('\n') {
+    for (index, raw) in text.split_inclusive('\n').enumerate() {
         offset += raw.len();
         let line = directive(raw);
         if line.is_empty() {
@@ -86,6 +86,21 @@ pub fn http(text: &str) -> Result<HttpSite> {
         }
         if depth == 0 {
             ensure!(!opened, "仅支持单个 server 块");
+            // BaoTa puts cache zones before the vhost. Keep their bytes in
+            // the original buffer so the include offset and grant hash agree.
+            if !pending && line.split_whitespace().next() == Some("proxy_cache_path") {
+                ensure!(
+                    line.strip_suffix(';').is_some_and(|body| {
+                        body.split_whitespace().nth(1).is_some()
+                            && !body.contains([';', '{', '}', '\\'])
+                            && body.matches('"').count() % 2 == 0
+                            && body.matches('\'').count() % 2 == 0
+                    }),
+                    "第 {} 行：proxy_cache_path 需要独立成行并以分号结束",
+                    index + 1
+                );
+                continue;
+            }
             if line == "server" && !pending {
                 pending = true;
                 continue;
@@ -93,7 +108,8 @@ pub fn http(text: &str) -> Result<HttpSite> {
             ensure!(
                 (pending && line == "{")
                     || (!pending && line.strip_prefix("server").is_some_and(|v| v.trim() == "{")),
-                "需要独立的 server 块"
+                "第 {} 行：需要独立的 server 块，前面仅支持单行 proxy_cache_path",
+                index + 1
             );
             opened = true;
             depth = 1;
@@ -204,6 +220,65 @@ mod tests {
         assert_eq!(http(&site.prepared).unwrap().prepared, site.prepared);
         assert!(!STUB.contains("listen"));
         assert!(has_tls(&snippet(&site.host)));
+    }
+
+    #[test]
+    fn baota_cache_before_http_reverse_proxy() {
+        for host in ["s3.example.test", "oss.example.test"] {
+            let input = format!(
+                "proxy_cache_path /cache/{host} levels=1:2 keys_zone=cache:10m inactive=60m; # panel\n\
+                 server {{\n\
+                 listen 80;\n\
+                 server_name {host};\n\
+                 root /custom/{host};\n\
+                 include /panel/extension/{host}/*.conf;\n\
+                 include /panel/rewrite/{host}.conf;\n\
+                 location / {{\n proxy_pass https://127.0.0.1:8443;\n proxy_set_header Host $host;\n }}\n\
+                 location /health\n {{\n return 200;\n }}\n\
+                 location /private {{\n return 403;\n }}\n\
+                 location /status {{\n allow 127.0.0.1;\n }}\n\
+                 if ($request_method = OPTIONS) {{\n return 204;\n }}\n\
+                 access_log /logs/{host}.log;\n error_log /logs/{host}.error.log;\n}}\n"
+            );
+            assert!(!has_tls(&input));
+            let site = http(&input).unwrap();
+            assert_eq!(site.host, host);
+            assert_eq!(site.names, [host]);
+            let expected = input.replace(
+                &format!("server_name {host};\n"),
+                &format!("server_name {host};\n    include {CERT}/{host}/{SNIPPET};\n"),
+            );
+            assert_eq!(site.prepared, expected);
+            assert_eq!(http(&expected).unwrap().prepared, expected);
+        }
+    }
+
+    #[test]
+    fn cache_prefix_must_not_hide_another_directive_or_server() {
+        let cache = "proxy_cache_path /cache keys_zone=zone:10m;";
+        let ok = format!(
+            "# cache\n{cache}\nproxy_cache_path /other keys_zone=other:10m; # second zone\n{PROXY}"
+        );
+        assert!(
+            http(&ok)
+                .unwrap()
+                .prepared
+                .starts_with(&ok[..ok.find("server_name").unwrap()])
+        );
+        for bad in [
+            "proxy_cache_path /cache keys_zone=a:10m",
+            "proxy_cache_path /cache; include /other.conf;",
+            "proxy_cache_path /cache { } ;",
+            "proxy_cache_path /cache\\;",
+            "proxy_cache_path \"/cache;",
+            "proxy_cache_path_extra /cache;",
+            "include /other.conf;",
+        ] {
+            assert!(http(&format!("{bad}\n{PROXY}")).is_err());
+        }
+        assert!(http(&format!("{cache}\n{PROXY}{PROXY}")).is_err());
+        assert!(http(&format!("{PROXY}{cache}\n")).is_err());
+        assert!(http(&PROXY.replace("server\n{", &format!("server\n{cache}\n{{"))).is_err());
     }
 
     #[test]

@@ -65,37 +65,49 @@ fn input() -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-pub(super) fn wizard() -> Result<()> {
+struct Plan<'a> {
+    grant: &'a Grant,
+    original: Vec<u8>,
+    updated: String,
+    mode: u32,
+    source: String,
+    pem: String,
+    fingerprint: String,
+    dest: String,
+    old_record: Option<Vec<u8>>,
+}
+
+fn plan(g: &Grant) -> Result<Option<Plan<'_>>> {
     ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "仅允许本机交互终端操作"
-    );
-    let sites = grants()?;
-    ensure!(!sites.is_empty(), "无已授权站点，不能通过本向导修改配置");
-    for (i, site) in sites.iter().enumerate() {
-        println!("{}. {}", i + 1, site.sni);
-    }
-    println!("选择已授权站点序号（回车取消）。仅迁移上游公开信任证书，不重载、不恢复事务：");
-    let answer = input()?;
-    if answer.is_empty() {
-        return Ok(());
-    }
-    let g = answer
-        .parse::<usize>()?
-        .checked_sub(1)
-        .and_then(|i| sites.get(i))
-        .context("无效站点")?;
-    ensure!(
-        g.conf.parent() == Some(Path::new(CONF))
-            && g.conf.extension().is_some_and(|s| s == "conf")
-            && g.config_hash.is_empty(),
-        "仅支持已授权的普通 HTTPS 配置；不自动改写绑定了首签配置指纹的站点"
+        g.conf.parent() == Some(Path::new(CONF)) && g.conf.extension().is_some_and(|s| s == "conf"),
+        "不支持的站点配置位置"
     );
     let original = bytes(&g.conf)?;
     let text = std::str::from_utf8(&original)?;
+    if !text.lines().any(|s| {
+        s.split('#')
+            .next()
+            .unwrap_or_default()
+            .contains(trust::DIRECTIVE)
+    }) {
+        return Ok(None);
+    }
+    let from = field(text, trust::DIRECTIVE)?;
+    if !from.starts_with("/home/") && !from.starts_with(trust::STORE) {
+        ensure!(
+            !from.starts_with("/root/") && !from.starts_with("/run/user/"),
+            "不支持自动迁移此受保护路径"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        g.config_hash.is_empty(),
+        "不自动改写绑定了首签配置指纹的站点"
+    );
     let (dir, sni) = location(text)?;
     ensure!(dir == g.dir && sni == g.sni, "授权站点已变化");
-    let from = field(text, trust::DIRECTIVE)?;
+    let record = source_record(g);
+    let old_record = record.try_exists()?.then(|| bytes(&record)).transpose()?;
     let source = if trust::source_path(from) {
         from.to_owned()
     } else {
@@ -105,8 +117,7 @@ pub(super) fn wizard() -> Result<()> {
             from.starts_with(trust::STORE),
             "仅支持 /home/<项目>/certs/server.crt 或本向导创建的副本"
         );
-        let saved = bytes(&source_record(g))?;
-        let saved = std::str::from_utf8(&saved)?;
+        let saved = std::str::from_utf8(old_record.as_deref().context("无可信来源记录")?)?;
         let (pin, src) = saved.split_once(' ').context("无可信来源记录")?;
         ensure!(
             ssh_tg_common::hex_id(pin)
@@ -124,53 +135,284 @@ pub(super) fn wizard() -> Result<()> {
             bytes(Path::new(&dest))? == pem.as_bytes(),
             "信任副本与来源不符，请人工检查"
         );
-        println!("当前公开信任副本已是最新，未修改配置。");
-        return Ok(());
+        return Ok(None);
     }
     ensure!(updated.len() <= LIMIT, "配置过大");
+    let mode = checked(&g.conf, false)?.mode() & 0o644;
+    Ok(Some(Plan {
+        grant: g,
+        original,
+        updated,
+        mode,
+        source,
+        pem,
+        fingerprint,
+        dest,
+        old_record,
+    }))
+}
+
+impl Plan<'_> {
+    fn record(&self) -> String {
+        format!("{} {}", self.fingerprint, self.source)
+    }
+
+    fn prepare(&self) -> Result<()> {
+        ensure!(
+            trust::public_pem(&read_public(&self.source)?)?.0 == self.pem,
+            "来源证书已变化"
+        );
+        store_public(Path::new(&self.dest), self.pem.as_bytes())?;
+        let backup = root(&format!("trust-{}.bak", sha256(&self.original)));
+        if !backup.try_exists()? {
+            create_new(&backup, &self.original)?;
+        }
+        ensure!(bytes(&backup)? == self.original, "备份校验失败");
+        println!("{} · 配置备份：{}", self.grant.sni, backup.display());
+        Ok(())
+    }
+
+    fn apply(&self) -> Result<()> {
+        let path = &self.grant.conf;
+        let record = source_record(self.grant);
+        ensure!(
+            bytes(path)? == self.original
+                && record.try_exists()?.then(|| bytes(&record)).transpose()? == self.old_record,
+            "{}：配置或来源记录发生变化",
+            self.grant.sni
+        );
+        atomic(&record, self.record().as_bytes(), 0o600)?;
+        atomic(path, self.updated.as_bytes(), self.mode)
+    }
+
+    fn restore(&self) -> Result<()> {
+        let path = &self.grant.conf;
+        let now = bytes(path)?;
+        if now != self.original {
+            ensure!(
+                now == self.updated.as_bytes(),
+                "{path:?} 已被外部改动，保留现场"
+            );
+            atomic(path, &self.original, self.mode)?;
+        }
+        let record = source_record(self.grant);
+        let saved = record.try_exists()?.then(|| bytes(&record)).transpose()?;
+        if saved != self.old_record {
+            ensure!(
+                saved.as_deref() == Some(self.record().as_bytes()),
+                "{path:?} 来源记录已变化"
+            );
+            if let Some(old) = &self.old_record {
+                atomic(&record, old, 0o600)?;
+            } else {
+                fs::remove_file(record)?;
+                File::open(BASE)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate() -> Result<()> {
+    nginx_cmd(&["-t"]).context("宿主机 Nginx 配置检查失败")?;
+    preflight(true).map_err(|_| anyhow::anyhow!("Nginx 隔离预检未通过"))
+}
+
+fn apply_batch(plans: &[Plan<'_>]) -> Result<()> {
+    if plans.is_empty() {
+        return validate();
+    }
+    nginx_cmd(&["-t"]).context("原配置在宿主机检查失败，未修改配置")?;
+    for p in plans {
+        p.prepare()
+            .with_context(|| format!("{}：准备失败，未改写站点", p.grant.sni))?;
+    }
+    trust::batch(plans, Plan::apply, validate, Plan::restore)?;
+    println!("已更新 {} 个站点并通过 Nginx 检查。", plans.len());
+    Ok(())
+}
+
+fn scan(sites: &[Grant]) -> Result<Vec<Plan<'_>>> {
+    let mut plans = Vec::new();
+    let mut skipped = 0;
+    let mut seen = std::collections::HashSet::new();
+    for g in sites {
+        ensure!(seen.insert(&g.conf), "站点配置重复，请先核对授权");
+        match plan(g) {
+            Ok(None) => (),
+            Ok(Some(p)) => {
+                println!(
+                    "待更新：{} · {:?}\n来源：{}\n公开证书 SHA-256：{}",
+                    g.sni, g.conf, p.source, p.fingerprint
+                );
+                plans.push(p);
+            }
+            Err(err) => {
+                skipped += 1;
+                eprintln!("需人工核对：{} · {err:#}", g.sni);
+            }
+        }
+    }
     println!(
-        "{} · {:?}\n来源：{source}\n目标：{dest}\n公开证书 SHA-256：{fingerprint}",
-        g.sni, g.conf
+        "已扫描 {} 个授权站点：待更新 {}，无需变更 {}，需人工核对 {skipped}。",
+        sites.len(),
+        plans.len(),
+        sites.len() - plans.len() - skipped
     );
-    println!("请通过可信渠道核对证书，确认后输入上述指纹最后 12 位以备份并修改此站点。回车取消：");
-    if input()? != fingerprint[52..] {
+    if !plans.is_empty() {
+        println!(
+            "请独立核对来源和完整指纹。仅备份并更新上述站点的上游信任路径，公开副本存放在 {}。",
+            trust::STORE
+        );
+    }
+    Ok(plans)
+}
+
+pub(super) fn wizard() -> Result<()> {
+    let sites = interactive_sites()?;
+    for (i, site) in sites.iter().enumerate() {
+        println!("{}. {}", i + 1, site.sni);
+    }
+    println!(
+        "输入 a 批量扫描，或输入单个站点序号（回车取消）。仅处理信任证书，不重载、不恢复事务："
+    );
+    let answer = input()?;
+    if answer.is_empty() {
+        return Ok(());
+    }
+    let selected = if answer.eq_ignore_ascii_case("a") {
+        &sites[..]
+    } else {
+        let site = answer
+            .parse::<usize>()?
+            .checked_sub(1)
+            .and_then(|i| sites.get(i))
+            .context("无效站点")?;
+        std::slice::from_ref(site)
+    };
+    let plans = scan(selected)?;
+    if plans.is_empty() {
+        return Ok(());
+    }
+    println!("确认更新上述 {} 个站点？[y/N]", plans.len());
+    if !yes()? {
         println!("已取消，未修改文件。");
         return Ok(());
     }
-    nginx_cmd(&["-t"]).context("原配置在宿主机检查失败，请先人工检查")?;
+    apply_batch(&plans)?;
+    println!("尚未重载。有遗留事务请执行 sudo lanqin-node cert auto，否则请按维护流程重载 Nginx。");
+    Ok(())
+}
+
+fn interactive_sites() -> Result<Vec<Grant>> {
     ensure!(
-        trust::public_pem(&read_public(&source)?)?.0 == pem,
-        "来源证书已变化"
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "仅允许本机交互终端操作"
     );
-    store_public(Path::new(&dest), pem.as_bytes())?;
-    let backup = root(&format!("trust-{}.bak", sha256(&original)));
-    if !backup.try_exists()? {
-        create_new(&backup, &original)?;
-    }
-    ensure!(bytes(&backup)? == original, "备份校验失败");
-    println!("配置备份：{}", backup.display());
-    let mode = checked(&g.conf, false)?.mode() & 0o644;
-    ensure!(bytes(&g.conf)? == original, "配置已变化，未写入");
-    atomic(&g.conf, updated.as_bytes(), mode)?;
-    if nginx_cmd(&["-t"]).is_err()
-        || preflight(true).is_err()
-        || atomic(
-            &source_record(g),
-            format!("{fingerprint} {source}").as_bytes(),
-            0o600,
-        )
-        .is_err()
-    {
-        ensure!(
-            bytes(&g.conf)? == updated.as_bytes(),
-            "配置被外部改动，停止自动恢复，请核对备份"
+    let sites = grants()?;
+    ensure!(!sites.is_empty(), "无已授权站点，请先在本机确认站点授权");
+    Ok(sites)
+}
+
+// Only local, fixed commands. No unit name, argument or path comes from DNS.
+fn systemctl(args: &[&str]) -> Result<()> {
+    let result = Command::new("/usr/bin/systemctl")
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .args(args)
+        .status()?;
+    ensure!(
+        result.success(),
+        "systemctl {} 失败，请检查本机服务日志",
+        args.join(" ")
+    );
+    Ok(())
+}
+
+fn state(unit: &str) -> Result<String> {
+    let output = Command::new("/usr/bin/systemctl")
+        .env_clear()
+        .args(["show", "--property=ActiveState", "--value", unit])
+        .output()?;
+    ensure!(output.status.success(), "无法检查 {unit}");
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+pub(super) fn automatic(lock: File) -> Result<()> {
+    const TIMER: &str = "lanqin-cert.timer";
+    const SYNC: &str = "lanqin-cert.service";
+    const RECOVER: &str = "lanqin-cert-recover.service";
+    let sites = interactive_sites()?;
+    let plans = scan(&sites)?;
+    let journal = root("journal");
+    let pending = journal.try_exists()?;
+    let timer = state(TIMER)?;
+    ensure!(
+        matches!(timer.as_str(), "active" | "inactive" | "failed"),
+        "定时器状态变化中，请稍后重试"
+    );
+    if pending {
+        let j: Journal = read_json(&journal)?;
+        let site = sites
+            .iter()
+            .find(|g| g.id == j.id)
+            .context("未找到遗留事务的授权站点")?;
+        println!(
+            "{} 有未完成的事务。请确认已核对备份、无其他程序写入。恢复可能还原旧证书并重载 Nginx。",
+            site.sni
         );
-        atomic(&g.conf, &original, mode)?;
-        anyhow::bail!("校验失败，已还原原配置，未重载");
+    } else if !plans.is_empty() {
+        println!("配置检查通过后将重载 Nginx。");
+    }
+    if plans.is_empty() {
+        validate()?;
+        if !pending && timer == "active" {
+            inspect(true)?;
+            println!("预检通过，无遗留事务，定时器已运行。未改动配置或服务。");
+            return Ok(());
+        }
     }
     println!(
-        "配置已更新并通过检查，尚未重载。若有遗留事务，请先核对备份并执行 sudo lanqin-node cert recover；否则请按维护流程重载 Nginx。上游证书轮换时需重新核对信任副本。"
+        "确认执行以上操作？将暂停定时器，检查通过后启动自动同步并立即同步一次（可能部署已批准的证书）。[y/N]"
     );
+    if !yes()? {
+        println!("已取消，未修改配置或服务。");
+        return Ok(());
+    }
+    if timer != "inactive" {
+        systemctl(&["stop", TIMER])?;
+    }
+    println!("定时器已暂停，若中途失败请先检查提示，不要删除 journal。");
+    for unit in [SYNC, RECOVER] {
+        ensure!(
+            matches!(state(unit)?.as_str(), "inactive" | "failed"),
+            "{unit} 正在运行，请等待结束后重新执行 cert auto"
+        );
+    }
+    apply_batch(&plans)?;
+    // Both services acquire the same lock. Do not start them while holding it.
+    if pending {
+        drop(lock);
+        systemctl(&["start", RECOVER])?;
+        ensure!(!journal.try_exists()?, "恢复未完成，已停止自动处理");
+        println!("遗留事务已处理。若主控计划已暂停，仍需在主控核对后恢复。");
+    } else {
+        if !plans.is_empty() {
+            nginx_cmd(&["-s", "reload"])?;
+        }
+        drop(lock);
+    }
+    inspect(true).context("站点检查未通过，定时器保持暂停")?;
+    ensure!(!journal.try_exists()?, "发现新的未完成事务，未启动同步");
+    systemctl(&["start", "lanqin-cert-helper.socket"])?;
+    systemctl(&["start", SYNC])
+        .context("同步未成功，定时器保持暂停。请检查 sudo lanqin-node logs cert -n 40")?;
+    ensure!(
+        !journal.try_exists()?,
+        "同步后仍有未完成事务，定时器保持暂停"
+    );
+    systemctl(&["start", TIMER])?;
+    println!("本轮检查和同步完成，自动同步已启动。是否部署新证书以主控站点状态为准。");
     Ok(())
 }
 

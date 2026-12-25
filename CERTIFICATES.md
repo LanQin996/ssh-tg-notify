@@ -96,6 +96,8 @@ bash ./install.sh --cert
 
 **HTTP 首签**：先更新 DNS 主控以支持 `first_issue`，再升级分机证书组件。仅支持宝塔 Nginx 中一个配置文件对应一个 server、单行公共 IPv4 `listen 80;` 和 1–25 个具体 DNS 域名。不限制网站根目录；反向代理的上游即使使用 HTTPS 也不等于网站已启用 HTTPS。目标证书目录不得已有证书或私钥。
 
+宝塔反向代理在 `server` 前生成的 `proxy_cache_path` 无需删除。支持一条或多条独立成行、以分号结束的缓存声明，原缓存和代理配置保留不变。其他前置指令、多个 `server` 或不能明确判定边界的配置不会自动改写。
+
 在本机通过 `sudo lanqin-node cert authorize` 逐项确认并保存。原配置备份保存在 `/var/lib/lanqin-helper/<站点 ID>/http-*.bak`。本机写入指向证书目录内 `lanqin-https.inc` 的 include，并通过 Nginx 配置检查确认已加载。初始 include 仅含注释；预演不启用 HTTPS。正式签发校验通过后启用 443、保留原 80 和代理规则、重载并核对本机 SNI。失败尝试回退到空 include。若配置被宝塔重写，需人工复核后重新授权；不要随意删除被引用的 include。撤销授权不关闭已部署的 HTTPS。
 
 **已有 HTTPS 接管**：
@@ -130,7 +132,8 @@ bash ./install.sh --cert
 | `sudo lanqin-node cert status`、`sudo lanqin-node cert sync` | 定时器、Helper 套接字、最近执行结果；触发一次同步，仍受本地策略限制 |
 | `sudo lanqin-node cert list`、`sudo lanqin-node cert check` | 列出站点 ID、SAN、到期时间及指纹，或验证本地 HTTPS、证书链和指纹 |
 | `sudo lanqin-node cert preflight` | 使用临时 systemd 单元模拟随包 Helper 的隔离策略，检查 Nginx 并提示未完成事务，不安装证书。实际部署还会在真正的 Helper 环境中检查，包括本机 drop-in。 |
-| `sudo lanqin-node cert trust` | 仅本机终端可操作的上游信任证书迁移和轮换，需核对指纹。不是站点 TLS 私钥导入。 |
+| `sudo lanqin-node cert auto` | 一次扫描本机全部已授权站点，按需批量迁移、隔离预检、恢复遗留事务、检查证书并启动同步。仅本机交互确认。 |
+| `sudo lanqin-node cert trust` | 仅修改上游信任证书，输入序号选择单站，或输入 `a` 批量扫描。不重载、不恢复事务、不启动同步。 |
 | `sudo lanqin-node cert recover` | 定时器已停止且没有同步运行时，由本机管理员确认后启动隔离恢复服务，可能回滚和重载。不是重新签发。 |
 | `sudo lanqin-node cert authorize` | 逐项追加新授权，保留已授权站点及在途请求；不同于 `--cert-sites` 全量重选 |
 | `sudo lanqin-node cert revoke` | 选择一个站点并确认，只撤销本地授权，不吊销 CA 证书或删除文件。也可指定完整站点 ID |
@@ -173,12 +176,16 @@ Hub 只读取授权分机的证书摘要，不收站点域名和证书内容。T
 
 ### Nginx 信任文件与 ProtectHome
 
+**推荐：一台服务器执行一次 `sudo lanqin-node cert auto`**，也可从「SSL 证书管理 → 一键检查与修复全部已授权站点」进入。它只处理本机已有授权，不会给新站点授权或更改主控的暂停状态。已经迁移且指纹一致的站点自动略过。无变更、无遗留事务且定时器正常时，只做检查。
+
+如有待办，先核对清单、完整指纹、站点和备份，确认没有其他写入程序后，输入一次 `y`；直接回车取消。工具会暂停定时器，先为整批站点准备备份，再统一检查宿主机及隔离环境。写入或检查失败时尝试逆序恢复本批配置，不覆盖外部改动。通过后若有遗留事务，会启动隔离恢复服务（可能还原旧证书并重载 Nginx）；否则本次有配置变更时会重载 Nginx。站点检查通过后，启动套接字并立即同步一次，成功后启动定时器。若中途失败，排除原因后重新运行；不要删除 journal。上游证书变化仍须本机确认，日常网站证书续签由原定时器负责。以下是需要单独操作时的分步流程。
+
 如果普通 `nginx -t` 正常但隔离预检失败，先核对受保护目录的引用。不要关闭 `ProtectHome`、放开整个 home 或关闭 `proxy_ssl_verify`。预检失败不会写入线上证书、重载时间戳或部署日志文件 journal。先升级 DNS 主控使其能够记录新增的固定状态码，再升级分机。已签发订单在临时阻塞时保留；不要通过暂停再恢复计划来重试临时故障，这会清空订单。
 
 1. 对遗留事务，先停止 `lanqin-cert.timer` 并等待当前同步结束。备份网站配置、证书文件对及 Helper 状态。升级遇到 journal 时安装器只更新程序和服务文件，保留现场，不自动恢复或启动同步。已有的 systemd 开机恢复策略仍生效。
 2. 在目标机器执行 `sudo lanqin-node cert preflight`。若有 journal，即使预检通过也会提示仍需恢复。该命令只模拟出厂单元；本机额外限制可能让实际检查更严格。
 3. 如果已授权的普通 HTTPS 站点具有单独成行的 `proxy_ssl_verify on;` 和唯一的 `proxy_ssl_trusted_certificate /home/<项目>/certs/server.crt;`，使用 `sudo lanqin-node cert trust` 选择站点。只接受 /home 下单层项目目录、无符号链接、可信目录、单张有效期内的公开 PEM 证书。上级目录须归 root，末两级允许容器 UID 65532。多证书链、私钥、动态路径、通过 include 定义的指令和首签绑定配置交由管理员核对。向导不接受路径或远程授权，不支持 --yes。
-4. 与可信来源独立比对完整 SHA-256，确认后输入末 12 位。副本写到 `/etc/lanqin/trust/<指纹>.crt`，原配置备份位于 `/var/lib/lanqin-helper/trust-*.bak`；向导只改动该条信任路径，检查失败且没有外部改动时恢复配置，不重载。更新上游证书后需要再次运行向导、独立核对新指纹；不会自动信任新文件。
+4. 与可信来源独立比对完整 SHA-256，输入 `y` 确认，直接回车取消。副本写到 `/etc/lanqin/trust/<指纹>.crt`，原配置备份位于 `/var/lib/lanqin-helper/trust-*.bak`；向导只改动该条信任路径，检查失败且没有外部改动时恢复配置，不重载。更新上游证书后需要再次运行向导、独立核对新指纹；不会自动信任新文件。
 5. 有遗留事务时，在确认无其他写入后运行 `sudo lanqin-node cert recover`；无事务时由管理员按维护流程检查并重载 Nginx。核对 `sudo lanqin-node cert check`、真实业务入口、上游 HTTPS 和主控状态后，再启动 `sudo systemctl start lanqin-cert-helper.socket lanqin-cert.timer`。若原计划因回滚失败已暂停，需单独核对再恢复；恢复旧证书不代表部署了新证书。
 
 ```bash

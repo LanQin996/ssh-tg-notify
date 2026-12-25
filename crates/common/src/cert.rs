@@ -59,6 +59,7 @@ mod tests {
         for raw in [
             r#"{"op":"shell"}"#,
             r#"{"op":"trust"}"#,
+            r#"{"op":"auto"}"#,
             r#"{"op":"recover"}"#,
             r#"{"op":"install","path":"extra"}"#,
         ] {

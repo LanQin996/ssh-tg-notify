@@ -7,6 +7,40 @@ use x509_parser::prelude::*;
 pub const STORE: &str = "/etc/lanqin/trust";
 pub const DIRECTIVE: &str = "proxy_ssl_trusted_certificate";
 
+// A global nginx -t must run *after* all selected sites have been updated.
+// Running it between writes makes two inaccessible trust files unfixable.
+pub fn batch<T>(
+    plans: &[T],
+    apply: impl Fn(&T) -> Result<()>,
+    validate: impl FnOnce() -> Result<()>,
+    restore: impl Fn(&T) -> Result<()>,
+) -> Result<()> {
+    let mut started = 0;
+    let result = plans
+        .iter()
+        .try_for_each(|plan| {
+            // An atomic rename may have completed even if the final fsync failed.
+            started += 1;
+            apply(plan)
+        })
+        .and_then(|()| validate());
+    if let Err(err) = result {
+        let mut failed = 0;
+        for plan in plans[..started].iter().rev() {
+            if let Err(e) = restore(plan) {
+                eprintln!("还原失败：{e:#}");
+                failed += 1;
+            }
+        }
+        ensure!(
+            failed == 0,
+            "{err:#}；{failed} 项未能自动还原，请保留备份并人工核对，未重载"
+        );
+        return Err(err.context("本批配置已还原，未重载"));
+    }
+    Ok(())
+}
+
 pub fn home_error(stderr: &[u8]) -> bool {
     let message = String::from_utf8_lossy(stderr);
     message.lines().any(|line| {
@@ -109,6 +143,54 @@ pub fn public_pem(input: &[u8]) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validate_once_after_all_sites_and_undo_in_reverse_order() {
+        let events = std::cell::RefCell::new(Vec::new());
+        for fail_at in [0, 2, 4] {
+            events.borrow_mut().clear();
+            let r = batch(
+                &[1, 2, 3],
+                |&n| {
+                    events.borrow_mut().push(n);
+                    ensure!(fail_at != n, "write");
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push(4);
+                    ensure!(fail_at != 4, "test");
+                    Ok(())
+                },
+                |&n| {
+                    events.borrow_mut().push(-n);
+                    Ok(())
+                },
+            );
+            assert_eq!(r.is_ok(), fail_at == 0);
+            let expected: &[i32] = match fail_at {
+                0 => &[1, 2, 3, 4],
+                2 => &[1, 2, -2, -1],
+                _ => &[1, 2, 3, 4, -3, -2, -1],
+            };
+            assert_eq!(&*events.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn restore_conflict_does_not_prevent_other_restores() {
+        let restored = std::cell::Cell::new(false);
+        let result = batch(
+            &[1, 2],
+            |_| Ok(()),
+            || anyhow::bail!("check"),
+            |&n| {
+                ensure!(n != 2, "conflict");
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert!(restored.get());
+        assert!(result.unwrap_err().to_string().contains("1 项未能自动还原"));
+    }
     const SRC: &str = "/home/example-project/certs/server.crt";
     #[test]
     fn narrowly_scoped() {

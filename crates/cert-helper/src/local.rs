@@ -977,6 +977,7 @@ pub fn run() -> Result<()> {
                     | "revoke"
                     | "preflight"
                     | "trust"
+                    | "auto"
             ),
             "mode"
         );
@@ -985,6 +986,9 @@ pub fn run() -> Result<()> {
     checked(Path::new(BASE), true)?;
     let lock = File::create(root("lock"))?;
     lock.lock()?;
+    if cmd == "auto" {
+        return upstream::automatic(lock);
+    }
     let unfinished = root("journal").try_exists()?;
     if cmd == "preflight" || cmd == "trust" {
         if unfinished {
