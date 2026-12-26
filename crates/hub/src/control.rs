@@ -92,8 +92,11 @@ pub fn profile(c: &Connection, base: &Config, activate: bool) -> Result<Config> 
     Ok(cfg)
 }
 fn reset_delivery(c: &Connection) -> Result<()> {
+    // Keep completed IDs for deduplication, but never hand pending alerts
+    // to a replacement bot or recipient.
     c.execute_batch(
         "UPDATE logins SET sent=0 WHERE sent IS NULL;
+    UPDATE cert_queue SET sent=1 WHERE sent=0;
     DELETE FROM presence_outbox; DELETE FROM bot_state;",
     )?;
     crate::presence::set_enabled(c, true)

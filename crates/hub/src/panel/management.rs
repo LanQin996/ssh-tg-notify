@@ -213,7 +213,8 @@ async fn system(State(p): State<Shared>) -> Response {
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({
                 "days":control::days(c)?,"audit":audit,
-                "snapshots":snapshots::list(c).ok(),"version":env!("CARGO_PKG_VERSION")
+                "snapshots":snapshots::list(c).ok(),"snapshot_limit":snapshots::LIMIT,
+                "version":env!("CARGO_PKG_VERSION")
             }))
         })
         .await;
@@ -289,6 +290,10 @@ async fn change(
             let id = match input.action.as_str() {
                 "backup" => snapshots::create(c)?,
                 "restore" => snapshots::restore(c, &input.id)?,
+                "delete_snapshot" => {
+                    snapshots::delete(c, &input.id)?;
+                    input.id
+                }
                 "retention" if matches!(input.days, 7 | 30 | 90 | 180) => {
                     let tx = c.transaction()?;
                     tx.execute("UPDATE console SET days=?", [input.days])?;

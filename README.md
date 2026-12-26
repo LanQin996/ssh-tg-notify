@@ -1,4 +1,6 @@
-# SSH-TG Notify · Rust Edition 1.11.6
+# SSH-TG Notify · Rust Edition 1.11.7
+
+[版本变更](CHANGELOG.md) · [验证记录](VERIFICATION.md)
 
 **新分机**：在 HTTPS 面板添加分机，选择「复制验签安装命令」。无需预装 CLI 或公钥。支持主控缓存、自定义镜像和 GitHub，常规源均失败后才尝试 ghfast.top。包含一次性码的命令不要转发，执行前请核对[独立引导摘要和信任说明](CERTIFICATES.md)。
 
@@ -20,7 +22,7 @@ sudo bash docker-hub.sh
 
 以上是终端向导方式，后续在原目录运行 `sudo bash docker-hub.sh --update` 备份后重建。也可以在**新部署**中直接 `docker compose up -d`，在终端获取一次性初始化码，打开 HTTPS 面板完成设置。两种方式使用不同的数据目录，不要混用。当前源码尚未发布到镜像时，请按 [Docker 部署说明](DOCKER.md) 从源码构建。
 
-**升级前同步代理规则**：[Nginx](deploy/nginx.conf) / [Caddy](deploy/Caddyfile) 需放行新增的 `/ui-api/setup`、`/ui-api/setup/finish`、`/ui-api/bot`、`/ui-api/system` 和 `/ui-api/nodes/{id}/policy`。测试机器人可能连续访问 Telegram 四次；示例将管理接口的反代读取超时设置为 65 秒。
+**升级前同步代理规则**：[Nginx](deploy/nginx.conf) / [Caddy](deploy/Caddyfile) 需放行 `/ui-api/setup`、`/ui-api/setup/finish`、`/ui-api/bot`、`/ui-api/system`、`/ui-api/apps` 和 `/ui-api/nodes/{id}/policy`。从 1.11.6 升级时，请同步 Nginx 的 `location = /ui-api/apps`，仅该接口的请求体上限改为 64 KiB，避免批量授权返回 413。检查配置后重载反代。测试机器人可能连续访问 Telegram 四次；示例将管理接口的反代读取超时设置为 65 秒。
 
 **可以先启动，后配 Telegram。** 全新安装时，在 Bot Token 提示处直接回车即可跳过管理员 ID 和 Chat ID。Hub 仍支持分机配对、心跳、30 天登录记录和可选管理面板，不连接 Telegram。此时收到的登录标为「仅记录」，绑定后不补发。稍后在主控上选择对应命令，按提示输入机器人信息即可，脚本会备份配置并重启主控，无需重新配对分机。
 
@@ -164,7 +166,8 @@ sudo bash install.sh --setup-admin
 - **分机管理 → 分组与通知**：可自定义分组，逐机开启登录、离线与恢复通知。全局与单机开关必须同时开启。关掉规则将取消相应的待投递消息，不会停止登录记录。旧版分机未上报版本时显示「版本未知」，升级后下一次心跳自动更新。
 - **运行概览 / 登录记录**：今日统计以北京时间零点为界。CSV 按当前已查询的筛选条件导出，最多 10,000 条，超出时请缩小范围。登录行中的投递状态专指 Telegram；其他渠道在通知中心查看。
 - **系统设置**：支持修改管理员密码并注销全部会话、手动查询 GitHub Releases、查看最近 100 条审计事件。登录与投递记录可保留 7 / 30 / 90 / 180 天，缩短期限会立即清理。分机离线补报期限、Telegram 重试队列和访客记录仍最多 30 天。修改后的密码摘要与机器人配置存入私有 SQLite；原安装文件仍为只读。重新绑定管理员或更改基础主控配置会分别使对应的 Web 覆盖失效。
-- **本机快照**：在数据库同级 `snapshots/` 下创建完整 SQLite 快照，不包含外置 JSON。快照可能包含凭据，切勿暴露给网站；定期离线加密归档，保留足够磁盘空间，最多 20 个（建议为自动回滚快照预留一个位置）。在线恢复会先备份，再恢复名称、分组、规则和保留期，合并历史登录、清空待发队列并注销会话；不回滚账号、机器人、访客限制或分机凭据。分机集合、配对状态或撤销状态不匹配时拒绝恢复。灾难恢复请停服还原同一时间的完整数据目录与外置配置，不要混用不同时间点的 SQLite/WAL 文件。
+- **本机快照**：数据库同级的 `snapshots/` 目录保存完整 SQLite 快照，不含外置 JSON。面板显示总大小和剩余名额，最多 20 份，最后一份仅供恢复前自动备份。满额时先归档旧快照，再输入新动态码、确认删除指定快照。删除不可撤销，操作会记入审计。快照可能包含凭据，切勿暴露给网站，请定期离线加密归档。
+- **在线恢复**：先检查快照完整性、分机集合、配对及撤销状态；预检查失败不占名额。通过后自动备份，恢复名称、分组、规则和保留期，合并历史登录、清空待发队列并注销会话；不回滚账号、机器人、访客限制或分机凭据。**恢复会解除 LanQin-DNS 应用授权，清空证书摘要和配对申请，需重新关联。** 灾难恢复请停服还原同一时间的完整数据目录与外置配置，不要混用不同时间点的 SQLite/WAL 文件。
 
 ### 可选的扩展通知渠道
 
@@ -284,14 +287,16 @@ sudo bash install.sh --uninstall          # 移除 Rust 程序和服务，保留
 源码使用 Rust stable、Cargo Workspace 和 Vue 3。仅构建机需要 Node.js（建议 22.12+ 或 24）和 npm，目标服务器不需要。先构建前端，让 Rust 可以嵌入 `web/dist/index.html`，再执行工作区检查、测试与编译。在 Ubuntu 构建机的项目根目录执行：
 
 ```bash
-sudo apt-get install -y musl-tools
+sudo apt-get install -y musl-tools nginx-light
 rustup target add x86_64-unknown-linux-musl
 npm ci --prefix web && npm run build --prefix web
+npm test --prefix web
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 python3 -B tests/test_hardening.py
 python3 -B tests/test_image.py
+python3 -B tests/test_nginx.py    # 仅在隔离构建机执行，需空闲回环端口 8787、18787
 cargo build --workspace --release --locked --target x86_64-unknown-linux-musl
 GITHUB_REPOSITORY=OWNER/REPO bash deploy/package.sh
 bash deploy/package-docker.sh    # 构建机 Python 3.11+，生成主控容器离线包
@@ -301,7 +306,7 @@ bash deploy/package-docker.sh    # 构建机 Python 3.11+，生成主控容器�
 
 ### GitHub 容器镜像（GHCR）
 
-- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.11.6 && git push origin v1.11.6`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.11.6`、`:v1.11.6` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后发布 Release。统一分机包必须在独立环境签名，不能用 SHA256SUMS 代替签名。
+- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.11.7 && git push origin v1.11.7`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.11.7`、`:v1.11.7` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后发布 Release。统一分机包必须在独立环境签名，不能用 SHA256SUMS 代替签名。
 - **构建触发**：普通分支推送不构建。推送 `v*` 标签只构建一次，PR 和手动运行 **Rust CI and release** 仅验证及打包，不发布。
 - **手动预览**：在 GitHub 的 **Actions → Publish Hub image to GHCR → Run workflow** 选择分支。使用 `Dockerfile` 构建 `linux/amd64`，只发布 `:preview-<12 位提交号>`，默认分支还会更新 `:edge`。不创建 Release，不覆盖正式版。
 - **权限与拉取**：工作流使用内置 `GITHUB_TOKEN`，需要允许 `packages: write`，不需要配置 Docker Hub 密钥。包名为小写的 GitHub 仓库路径。首次发布后如需匿名拉取，在 GitHub Packages 中将该包设为 Public。实际拉取命令见工作流运行摘要和 [GHCR 部署说明](DOCKER.md#从-ghcr-拉取主控镜像)。分机不拉镜像。

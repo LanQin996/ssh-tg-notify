@@ -105,6 +105,8 @@ pub fn cleanup(db: &Connection) -> Result<()> {
     )?;
     db.execute("DELETE FROM delivery_history WHERE at < ?", [logs_cutoff])?;
     db.execute("DELETE FROM audit WHERE at < ?", [cutoff])?;
+    db.execute("DELETE FROM cert_queue WHERE created<?", [now() - 7 * DAY])?;
+    db.execute("DELETE FROM cert_requests WHERE expires<=?", [now()])?;
     db.execute(
         "DELETE FROM channel_queue WHERE at < ?",
         [logs_cutoff.max(cutoff)],

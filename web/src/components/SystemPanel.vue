@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { DatabaseBackup, RefreshCw, ShieldCheck } from '@lucide/vue'
+import { computed, ref, watch } from 'vue'
+import { DatabaseBackup, RefreshCw, ShieldCheck, Trash2 } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -9,10 +9,14 @@ interface SystemInfo {
   days:number;version:string
   audit:{at:number;action:string;node:number|null}[]
   snapshots:{id:string;at:number;bytes:number}[]|null
+  snapshot_limit:number
 }
 const props=defineProps<{revision:number}>()
 const emit=defineEmits<{updated:[]}>()
 const data=ref<SystemInfo>()
+const slots=computed(()=>Math.max(0,(data.value?.snapshot_limit??0)-(data.value?.snapshots?.length??0)))
+const totalBytes=computed(()=>data.value?.snapshots?.reduce((total,item)=>total+item.bytes,0)??0)
+const mib=(bytes:number)=>(bytes/1048576).toFixed(2)+' MiB'
 const days=ref(30)
 const code=ref('')
 const busy=ref(false)
@@ -38,13 +42,19 @@ async function change(action:string,id=''){
   if(!data.value||busy.value)return
   if(action==='password'&&password.value!==confirmPassword.value){error.value='两次输入的新密码不一致。';return}
   if(action==='retention'&&days.value<data.value.days&&!confirm('缩短保留期会立即清理过期记录，建议先创建快照。继续吗？'))return
-  if(action==='restore'&&!confirm('将先创建回滚快照，再恢复分机名称、规则和历史登录，取消所有待投递通知并退出登录。确认恢复 '+id+'？'))return
+  if(action==='restore'&&!confirm('确认恢复 '+id+'？\n\n预检查通过后会创建回滚快照，恢复分机名称、规则和保留期，合并历史登录，取消待发通知并退出登录。\n\n当前 LanQin-DNS 应用授权将被解除，证书摘要和配对申请会被清除，恢复后需要重新关联。'))return
+  if(action==='delete_snapshot'&&!confirm('永久删除本机快照 '+id+'？\n\n仅删除这一份快照，不影响运行中的数据。删除后无法撤销。'))return
   busy.value=true;error.value=message.value=''
   try{
     const result=await api<{id?:string;tag?:string}>('system',action==='updates'?{action}:action==='password'?{action,code:code.value,current:current.value,password:password.value}:{action,code:code.value,id,days:days.value})
     if(result.tag)message.value=(newer(result.tag,data.value.version)?'发现新版本：':'最新发布：')+result.tag
     else if(action==='restore'||action==='password')location.reload()
-    else{message.value=action==='backup'?'快照已创建：'+result.id:'保留期限已更新。';await load();emit('updated')}
+    else{
+      message.value=action==='backup'?'快照已创建：'+result.id:
+        action==='delete_snapshot'?'快照已删除：'+result.id:'保留期限已更新。'
+      await load()
+      emit('updated')
+    }
   }catch(e){error.value=errorText(e)}finally{busy.value=false;if(action!=='updates')code.value=''}
 }
 </script>
@@ -77,11 +87,20 @@ async function change(action:string,id=''){
             <div class="flex flex-wrap gap-2"><Button v-for="n in [7,30,90,180]" :key="n" :variant="days===n?'default':'outline'" @click="days=n">{{n}} 天</Button></div>
             <Button :disabled="busy||code.length!==6||days===data.days" variant="outline" @click="change('retention')">保存保留期</Button>
           </div>
-          <div class="section-title border-t"><h2>本机快照</h2><Button size="sm" :disabled="busy||code.length!==6||!data.snapshots||data.snapshots.length>=19" @click="change('backup')"><DatabaseBackup/>创建备份</Button></div>
-          <p class="px-5 pb-5 text-xs leading-5 text-muted-foreground">{{data.snapshots?'保存在主控数据目录 snapshots/，不经浏览器下载。恢复会合并登录记录，不回滚身份凭据、撤销状态或机器人。分机配对发生变化时须离线恢复。':'快照目录不可用。'}}</p>
-          <div v-for="item in data.snapshots" :key="item.id" class="flex items-center justify-between gap-3 border-t px-5 py-3">
-            <div>{{clock(item.at)}}<small class="cell-sub">{{(item.bytes/1024/1024).toFixed(2)}} MB · {{item.id.slice(11,19)}}</small></div>
-            <Button size="sm" variant="outline" :disabled="busy||code.length!==6" @click="change('restore',item.id)">恢复</Button>
+          <div class="section-title border-t"><h2>本机快照</h2><Button size="sm" :disabled="busy||code.length!==6||!data.snapshots||slots<=1" @click="change('backup')"><DatabaseBackup/>创建备份</Button></div>
+          <div v-if="data.snapshots" class="grid gap-2 px-5 pb-5 text-xs leading-5 text-muted-foreground">
+            <p class="font-medium tabular-nums text-foreground">已用 {{data.snapshots.length}} / {{data.snapshot_limit}} 份 · 共 {{mib(totalBytes)}} · 剩余 {{slots}} 个名额</p>
+            <p v-if="!slots" role="alert" class="text-destructive">快照已满，请先删除旧快照，为在线恢复腾出至少一个名额。</p>
+            <p v-else-if="slots===1" role="status" class="font-medium text-foreground">最后一个名额预留给恢复前的自动备份。</p>
+            <p>快照保存在主控数据目录 snapshots/，不经浏览器下载。恢复会合并登录记录，解除 DNS 应用授权，不回滚分机凭据、撤销状态或机器人。分机配对发生变化时须离线恢复。</p>
+          </div>
+          <p v-else class="px-5 pb-5 text-xs text-muted-foreground">快照目录不可用。</p>
+          <div v-for="item in data.snapshots" :key="item.id" class="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3">
+            <div>{{clock(item.at)}}<small class="cell-sub">{{mib(item.bytes)}} · {{item.id.slice(11,19)}}</small></div>
+            <div class="flex gap-1">
+              <Button size="sm" variant="outline" :disabled="busy||code.length!==6||!slots" @click="change('restore',item.id)">恢复</Button>
+              <Button size="sm" variant="ghost" class="text-destructive" :aria-label="'删除快照 '+item.id" :disabled="busy||code.length!==6" @click="change('delete_snapshot',item.id)"><Trash2/>删除</Button>
+            </div>
           </div>
         </Card>
         <Card class="surface gap-0 py-0">

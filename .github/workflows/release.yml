@@ -37,7 +37,7 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           rustup component add rustfmt clippy
           sudo apt-get update
-          sudo apt-get install -y musl-tools shellcheck
+          sudo apt-get install -y musl-tools shellcheck nginx-light
       - name: Verify
         run: |
           cargo fmt --all --check
@@ -48,12 +48,13 @@ jobs:
           bash -n deploy/node-install.sh
           shellcheck deploy/node-install.sh
           shellcheck deploy/lanqin-bootstrap.sh
-          node --test web/tests/bootstrap.test.mjs
+          npm test --prefix web
           bash -n docker-hub.sh
           bash -n deploy/package-docker.sh
           shellcheck install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
           python3 -B tests/test_hardening.py
           python3 -B tests/test_image.py
+          python3 -B tests/test_nginx.py
       - name: Build static x86_64 binaries
         run: |
           cargo build --release --locked --workspace --target x86_64-unknown-linux-musl

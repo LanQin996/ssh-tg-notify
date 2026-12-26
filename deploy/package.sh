@@ -41,6 +41,7 @@ tar -czf "$out/lanqin-node-linux-x86_64.tar.gz" --owner=0 --group=0 --numeric-ow
     lanqin-cert-helper.socket lanqin-cert-helper@.service lanqin-cert-recover.service \
     ssh-tg-agent-linux-x86_64.tar.gz SHA256SUMS
 tar -czf "$dest/ssh-tg-notify-linux-x86_64.tar.gz" --owner=0 --group=0 --numeric-owner \
-    --transform='s,^,ssh-tg-notify/,' README.md DOCKER.md LICENSE deploy/nginx.conf deploy/Caddyfile \
+    --transform='s,^,ssh-tg-notify/,' README.md DOCKER.md CERTIFICATES.md CHANGELOG.md VERIFICATION.md \
+    LICENSE deploy/nginx.conf deploy/Caddyfile \
     -C "$PWD/$out" install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz
 (cd "$out" && sha256sum lanqin-node-linux-x86_64.tar.gz lanqin-node-version.txt lanqin-bootstrap.sh >> SHA256SUMS)

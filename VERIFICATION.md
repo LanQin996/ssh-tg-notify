@@ -1,4 +1,11 @@
-# SSH-TG Notify 1.5.0 验证记录
+# SSH-TG Notify 验证记录
+
+## 1.11.7 本地回归
+
+- Windows、Git Bash、Rust Windows GNU、Node.js 25.9.0。126 项 Rust 测试、17 项前端测试、5 项离线镜像测试和 8 项加固安装器测试通过。Rust 格式、Clippy（拒绝警告）、Vue 类型检查和单文件构建通过。
+- 通过内存 SQLite 和回环模拟 Telegram 验证：切换 Chat ID 后旧证书提醒不会投给新目标；暂停和恢复不补发，新提醒正常记录投递结果。
+- 通过临时磁盘数据库验证：19 份快照时，分机集合不符的恢复不占用最后一个名额；合法恢复可创建第 20 份，删除后可以再次恢复。面板 HTTP 测试覆盖动态码缺失、重复使用、删除及审计。
+- Hub 回环 HTTP 测试覆盖 500 个中文分组、超过 64 KiB 的请求和其他管理路由的独立限制。Linux CI 新增 `tests/test_nginx.py` 验证代理边界，本机未运行 Nginx。未连接真实 Telegram、DNS 主控或生产服务，未进行本版 Linux 部署和镜像发布。以下为历史版本记录。
 
 ## 1.5.0 Docker 主控与原生分机
 

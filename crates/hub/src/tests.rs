@@ -92,7 +92,34 @@ fn snapshot_rolls_back_business_state_not_credentials_or_revocations() -> Result
     assert!(database::next_pending(&mut c)?.is_none());
     nodes::revoke(&c, 1)?;
     assert!(snapshots::restore(&mut c, &id).is_err());
+    assert_eq!(snapshots::list(&c)?.len(), 2);
     assert!(!nodes::heartbeat(&c, &digest, &host(), true)?);
+    Ok(())
+}
+
+#[test]
+fn snapshot_preflight_preserves_the_last_slot_and_deletion_releases_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = database::open(&dir.path().join("hub.db"))?;
+    let obsolete = snapshots::create(&c)?;
+    register(&c, "edge");
+    let current = snapshots::create(&c)?;
+    for _ in 2..snapshots::LIMIT - 1 {
+        snapshots::create(&c)?;
+    }
+    assert!(snapshots::create(&c).is_err());
+    assert!(snapshots::restore(&mut c, &obsolete).is_err());
+    assert_eq!(snapshots::list(&c)?.len(), snapshots::LIMIT - 1);
+    let rollback = snapshots::restore(&mut c, &current)?;
+    assert_eq!(snapshots::list(&c)?.len(), snapshots::LIMIT);
+    assert!(snapshots::restore(&mut c, &current).is_err());
+    assert!(snapshots::delete(&mut c, "../hub.db").is_err());
+    assert!(snapshots::delete(&mut c, &format!("{current}.partial")).is_err());
+    snapshots::delete(&mut c, &obsolete)?;
+    assert!(snapshots::delete(&mut c, &obsolete).is_err());
+    assert_eq!(snapshots::list(&c)?.len(), snapshots::LIMIT - 1);
+    snapshots::restore(&mut c, &rollback)?;
+    assert_eq!(snapshots::list(&c)?.len(), snapshots::LIMIT);
     Ok(())
 }
 

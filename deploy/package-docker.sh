@@ -16,14 +16,15 @@ while IFS= read -r line; do
     esac
     printf '%s\n' "$line"
 done < compose.yml > "$out/compose.yaml"
-cp docker-hub.sh README.md DOCKER.md LICENSE "$out/"
+cp docker-hub.sh README.md DOCKER.md CERTIFICATES.md CHANGELOG.md VERIFICATION.md LICENSE "$out/"
 cp deploy/nginx.conf deploy/Caddyfile "$out/deploy/"
 (
     cd "$out"
     sha256sum ssh-tg-hub-image.tar IMAGE_ID MANIFEST_ID compose.yaml docker-hub.sh > SHA256SUMS
     sha256sum -c SHA256SUMS
     tar -czf ../ssh-tg-notify-docker-x86_64.tar.gz --owner=0 --group=0 --numeric-owner \
-        --transform='s,^,ssh-tg-docker/,' README.md DOCKER.md LICENSE deploy/nginx.conf deploy/Caddyfile \
+        --transform='s,^,ssh-tg-docker/,' README.md DOCKER.md CERTIFICATES.md CHANGELOG.md VERIFICATION.md \
+        LICENSE deploy/nginx.conf deploy/Caddyfile \
         docker-hub.sh compose.yaml SHA256SUMS IMAGE_ID MANIFEST_ID ssh-tg-hub-image.tar
 )
 sha256sum dist/ssh-tg-notify-docker-x86_64.tar.gz

@@ -239,46 +239,177 @@ struct Alert {
     kind: String,
 }
 async fn alert(State(db): State<Db>, h: HeaderMap, Json(a): Json<Alert>) -> Reply {
-    run(db,h,Some(a.node),move|c,_|{
- ensure!((16..=64).contains(&a.id.len())&&a.id.bytes().all(|b|b.is_ascii_alphanumeric())&&title(&a.kind).is_some(),"event");
- let ts=now();c.execute("DELETE FROM cert_queue WHERE created<?",[ts-7*86400])?;
- c.execute("INSERT OR IGNORE INTO cert_queue(id,node,kind,created,due) SELECT ?1,?2,?3,?4,?4 WHERE NOT EXISTS(SELECT 1 FROM cert_queue WHERE node=?2 AND kind=?3 AND created>?4-600)",params![a.id,a.node,a.kind,ts])?;Ok(json!({}))}).await
+    let enabled = db.telegram_enabled;
+    run(db, h, Some(a.node), move |c, _| {
+        ensure!(
+            (16..=64).contains(&a.id.len())
+                && a.id.bytes().all(|b| b.is_ascii_alphanumeric())
+                && title(&a.kind).is_some(),
+            "event"
+        );
+        // Also check the connection-local flag: a pause may have committed
+        // while this request was waiting for the database.
+        if enabled {
+            c.execute(
+                "INSERT OR IGNORE INTO cert_queue(id,node,kind,created,due)
+                 SELECT ?1,?2,?3,?4,?4 WHERE (SELECT tg FROM runtime_flags)=1
+                 AND NOT EXISTS(SELECT 1 FROM cert_queue WHERE node=?2 AND kind=?3 AND created>?4-600)",
+                params![a.id, a.node, a.kind, now()],
+            )?;
+        }
+        Ok(json!({}))
+    })
+    .await
 }
 // Separate queue and rate budget: one template every 10 seconds; no Telegram controls.
 pub async fn deliver(db: Db, bot: Telegram, chat: String) -> Result<()> {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let job=db.run(|c|Ok(c.query_row("SELECT q.id,n.name,q.kind FROM cert_queue q JOIN nodes n ON n.id=q.node JOIN cert_scope s ON s.node=q.node WHERE n.revoked=0 AND q.sent=0 AND q.due<=?1 AND q.created>?1-86400 ORDER BY q.due LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?)).await?;
-        if let Some((id, name, kind)) = job {
-            let msg = format!(
-                "【LanQin DNS】{}\n服务器：{}",
-                title(&kind).unwrap_or("证书通知"),
-                name
-            );
-            let res = bot
-                .call(
-                    "sendMessage",
-                    json!({"chat_id":chat,"text":msg,"disable_web_page_preview":true}),
-                )
-                .await;
-            let (done, delay) = match res {
-                Ok(_) => (true, 0),
-                Err(e) => (e.permanent(), e.retry_after.unwrap_or(60).clamp(30, 3600)),
-            };
-            db.run(move |c| {
-                c.execute(
-                    "UPDATE cert_queue SET sent=?,due=? WHERE id=?",
-                    params![done, now() + delay as i64, id],
-                )?;
-                Ok(())
-            })
-            .await?;
-        }
+        deliver_one(&db, &bot, &chat).await?;
     }
+}
+
+async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
+    let job = db
+        .run(|c| {
+            Ok(c.query_row(
+                "SELECT q.id,n.name,q.kind,q.node FROM cert_queue q
+                 JOIN nodes n ON n.id=q.node JOIN cert_scope s ON s.node=q.node
+                 WHERE n.revoked=0 AND q.sent=0 AND q.due<=?1 AND q.created>?1-86400
+                 ORDER BY q.due LIMIT 1",
+                [now()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?)
+        })
+        .await?;
+    if let Some((id, name, kind, node)) = job {
+        let msg = format!(
+            "【LanQin DNS】{}\n服务器：{}",
+            title(&kind).unwrap_or("证书通知"),
+            name
+        );
+        let res = bot
+            .call(
+                "sendMessage",
+                json!({"chat_id":chat,"text":msg,"disable_web_page_preview":true}),
+            )
+            .await;
+        let (code, retry) = match res {
+            Ok(_) => (200, None),
+            Err(e) if e.permanent() => (e.code, None),
+            Err(e) => (e.code, Some(e.retry_after.unwrap_or(60).clamp(30, 3600))),
+        };
+        db.run(move |c| {
+            let tx = c.transaction()?;
+            if tx.execute(
+                "UPDATE cert_queue SET sent=?,due=? WHERE id=? AND node=? AND sent=0",
+                params![retry.is_none(), now() + retry.unwrap_or(0) as i64, id, node],
+            )? == 1
+            {
+                crate::control::history(&tx, "Telegram", "证书", code, retry, Some(node))?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cert_alerts_never_follow_a_recipient_change_or_pause() -> Result<()> {
+        use crate::{config::Config, control};
+        let c = crate::database::open(std::path::Path::new(":memory:"))?;
+        let mut cfg = Config::from_input(&b"https://test.example.org\n\n\n\nlocal\n"[..], None)?;
+        cfg.bot_token = "123:test".into();
+        cfg.admin_id = 42;
+        cfg.chat_id = "42".into();
+        control::profile(&c, &cfg, true)?;
+        c.execute(
+            "INSERT INTO nodes(id,name,secret_hash) VALUES(1,'one','a')",
+            [],
+        )?;
+        let token = "a".repeat(64);
+        c.execute(
+            "INSERT INTO cert_app VALUES('test',?,'https://dns.example.test')",
+            [sha256(&token)],
+        )?;
+        c.execute("INSERT INTO cert_scope(node) VALUES(1)", [])?;
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {token}").parse()?);
+        let db = Db::new(c);
+        let send = |kind: &str| {
+            alert(
+                State(db.clone()),
+                h.clone(),
+                Json(Alert {
+                    node: 1,
+                    kind: kind.into(),
+                    id: sha256(kind),
+                }),
+            )
+        };
+        let save = |cfg: Config| db.run(move |c| control::save_bot(c, &cfg, None));
+        let pending = || {
+            db.run(|c| {
+                Ok(
+                    c.query_row("SELECT count(*) FROM cert_queue WHERE sent=0", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+        };
+        assert!(send("expiring").await.is_ok());
+        assert_eq!(pending().await?, 1);
+        cfg.chat_id = "43".into();
+        save(cfg.clone()).await?;
+        assert_eq!(pending().await?, 0);
+        assert!(send("offline").await.is_ok());
+        assert_eq!(pending().await?, 1);
+        cfg.paused = true;
+        save(cfg.clone()).await?;
+        assert!(send("failed").await.is_ok());
+        assert_eq!(pending().await?, 0);
+        cfg.paused = false;
+        save(cfg.clone()).await?;
+        assert_eq!(pending().await?, 0);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/sendMessage",
+            post(move |Json(v): Json<Value>| async move {
+                tx.send(v).unwrap();
+                Json(json!({"ok":true,"result":{"message_id":1}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bot = Telegram::mock(format!("http://{}", listener.local_addr()?));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        deliver_one(&db, &bot, &cfg.chat_id).await?;
+        assert!(rx.try_recv().is_err());
+        assert!(send("recovered").await.is_ok());
+        deliver_one(&db, &bot, &cfg.chat_id).await?;
+        let received = rx.try_recv()?;
+        assert_eq!(received["chat_id"], "43");
+        assert!(received["text"].as_str().unwrap().contains("恢复同步"));
+        assert_eq!(pending().await?, 0);
+        let status = db.run(move |c| control::status(c, &cfg)).await?;
+        assert_eq!(status["events"][0]["kind"], "证书");
+        assert_eq!(status["events"][0]["code"], 200);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pairing_is_scoped_expiring_and_single_use() -> Result<()> {
         let mut conn = crate::database::open(std::path::Path::new(":memory:"))?;

@@ -122,6 +122,78 @@ fn db() -> Db {
     Db::new(database::open(Path::new(":memory:")).unwrap())
 }
 
+async fn signed_in(db: Db) -> Result<(Browser, String)> {
+    let session = random_hex()?;
+    db.sessions
+        .lock()
+        .await
+        .insert(sha256(&session), Instant::now() + Duration::from_secs(60));
+    Ok((Browser::open(db).await, format!("{COOKIE}={session}")))
+}
+
+#[tokio::test]
+async fn snapshot_delete_requires_a_fresh_code_and_is_audited() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = database::open(&dir.path().join("hub.db"))?;
+    let first = crate::snapshots::create(&c)?;
+    let second = crate::snapshots::create(&c)?;
+    let (web, cookie) = signed_in(Db::new(c)).await?;
+    let delete = |id: &str, code: &str| {
+        web.post("/ui-api/system")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"action":"delete_snapshot","id":id,"code":code}))
+            .send()
+    };
+    assert_eq!(delete(&first, "").await?.status(), 403);
+    let code = otp().generate(now() as u64);
+    assert_eq!(delete(&first, &code).await?.status(), 200);
+    assert_eq!(delete(&second, &code).await?.status(), 403);
+    let data = web
+        .get("/ui-api/system")
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(data["snapshot_limit"], crate::snapshots::LIMIT);
+    assert_eq!(data["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(data["snapshots"][0]["id"], second);
+    assert_eq!(data["audit"][0]["action"], format!("删除本地快照 {first}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_dns_scope_accepts_large_management_requests() -> Result<()> {
+    let (web, cookie) = signed_in(db()).await?;
+    let teams: Vec<_> = (0..500)
+        .map(|n| format!("华东生产环境应用服务部署分组{n}"))
+        .collect();
+    let mut body = json!({
+        "action":"create","code":otp().generate(now() as u64),
+        "origin":"https://dns.example.test","nodes":[],
+        "policy":{"mode":"teams","teams":teams,"blocked":[]}
+    });
+    let size = serde_json::to_vec(&body)?.len();
+    assert!((8193..65536).contains(&size));
+    let submit = |input: &Value| {
+        web.post("/ui-api/apps")
+            .header(header::COOKIE, &cookie)
+            .json(input)
+            .send()
+    };
+    assert_eq!(submit(&body).await?.status(), 200);
+    body["origin"] = json!("a".repeat(65536));
+    assert_eq!(submit(&body).await?.status(), 413);
+    let other = web
+        .post("/ui-api/nodes/1/policy")
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"team":"a".repeat(5000),"login":true,"offline":true,"recovery":true}))
+        .send()
+        .await?;
+    assert_eq!(other.status(), 413);
+    Ok(())
+}
+
 #[tokio::test]
 async fn panel_stays_available_without_telegram_but_visitor_verification_does_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -275,6 +347,7 @@ async fn public_site_key_only_and_no_guest_access_to_private_routes() {
     for path in [
         "/ui-api/overview",
         "/ui-api/logs",
+        "/ui-api/apps",
         "/ui-api/system",
         "/ui-api/bot",
         "/ui-api/settings",
@@ -291,6 +364,7 @@ async fn public_site_key_only_and_no_guest_access_to_private_routes() {
         "/ui-api/nodes/1/rename",
         "/ui-api/nodes/1/revoke",
         "/ui-api/nodes/1/policy",
+        "/ui-api/apps",
         "/ui-api/bot",
         "/ui-api/system",
         "/ui-api/settings",
