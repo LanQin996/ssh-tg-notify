@@ -40,7 +40,7 @@ openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
 
 首装先核对命令来源和引导摘要，后检查引导内的公钥、包签名及版本。已有不同公钥时停止，不静默换钥。若主控不可信，不要执行其提供的任何命令；请在独立可信环境核验下列指纹并使用离线安装。更换签名密钥时需同步更新两端引导和指纹。
 
-- v1.14.0 引导 SHA-256：`51ecbc0434c1892d2badd12a134d27c3d8cba185696b8c083ed36e36a7a50ce4`
+- v1.14.2 引导 SHA-256：`b9165ea188ff89660e19eefa958676af1d76fab3c6cfc4920139d897eeb1b6e1`
 - 发行公钥 SHA-256（DER SPKI）：`725b882cb66814f0973e0a89e86dd5700f427eb7bfb60a7bc09daf5c87e55342`
 
 自动和优先级模式仅在常规源全部失败时访问 `https://ghfast.top/https://github.com/…`，不会把第三方镜像参与正常竞速。固定源模式不回退。`source test` 主动检查所有来源，包括 ghfast；单次 `update --source ghfast` 可直接指定。镜像不接收分机身份或主控凭据，不能跳过验签。

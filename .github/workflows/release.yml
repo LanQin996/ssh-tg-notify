@@ -49,18 +49,17 @@ jobs:
           sudo apt-get install -y musl-tools shellcheck nginx-light
       - name: Verify
         run: |
+          shellcheck --version
+          shellcheck deploy/node-install.sh deploy/lanqin-bootstrap.sh install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
           bash -n install.sh
           bash -n deploy/package.sh
           bash -n deploy/node-install.sh
-          shellcheck deploy/node-install.sh
-          shellcheck deploy/lanqin-bootstrap.sh
           npm test --prefix web
           bash -n docker-hub.sh
           bash -n deploy/package-docker.sh
-          shellcheck install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
           python3 -B tests/test_hardening.py
           python3 -B tests/test_image.py
           python3 -B tests/test_nginx.py

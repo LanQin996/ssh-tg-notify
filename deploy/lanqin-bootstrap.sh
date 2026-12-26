@@ -12,7 +12,9 @@ origin=$1 kind=$2 modules=$3 strategy=$4 mirror=$5 hardening=$6
 valid_url() {
     [[ $1 =~ ^https://[a-zA-Z0-9._-]+(:[0-9]+)?(/[a-zA-Z0-9_~.-]+)*$ && $1 != */../* && $1 != */.. && $1 != */./* && $1 != */. ]]
 }
-valid_url "$origin" && [[ $origin =~ ^https://[a-zA-Z0-9._-]+(:[0-9]+)?$ ]] || fail '主控地址无效'
+if ! valid_url "$origin" || [[ ! $origin =~ ^https://[a-zA-Z0-9._-]+(:[0-9]+)?$ ]]; then
+    fail '主控地址无效'
+fi
 [[ -z $mirror ]] || valid_url "$mirror" || fail '镜像地址无效'
 case "$kind:$modules" in ssh:ssh|ssh:all|cert:cert|cert:all) ;; *) fail '组件选择无效' ;; esac
 [[ $hardening == auto || $hardening == skip ]] || fail '防护参数无效'
@@ -21,7 +23,9 @@ case $(uname -sm) in
     'Linux aarch64'|'Linux arm64') arch=aarch64 ;;
     *) fail '需要 x86_64 或 ARM64 Linux' ;;
 esac
-(( EUID == 0 )) && [[ -d /run/systemd/system ]] || fail '需要 root 和 systemd'
+if (( EUID != 0 )) || [[ ! -d /run/systemd/system ]]; then
+    fail '需要 root 和 systemd'
+fi
 for cmd in curl openssl tar gzip sha256sum sort flock; do command -v "$cmd" >/dev/null || fail "缺少 $cmd"; done
 IFS= read -r pair || fail '请复制完整安装命令'
 if [[ -n $pair ]]; then

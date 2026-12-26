@@ -1,7 +1,7 @@
-// Pinned to the LF bytes of v1.14.0. The script includes the DER
+// Pinned to the LF bytes of v1.14.2. The script includes the DER
 // public key; the source serving a bundle cannot choose its own verification key.
-export const launcherHash = '51ecbc0434c1892d2badd12a134d27c3d8cba185696b8c083ed36e36a7a50ce4'
-const official = 'https://github.com/LanQin996/ssh-tg-notify/releases/download/v1.14.0'
+export const launcherHash = 'b9165ea188ff89660e19eefa958676af1d76fab3c6cfc4920139d897eeb1b6e1'
+const official = 'https://github.com/LanQin996/ssh-tg-notify/releases/download/v1.14.2'
 const modes = ['auto','priority','hub','cdn1','github','ghfast']
 const safe = (s: string) => {
   if (!/^https:\/\/[A-Za-z0-9._-]+(:[0-9]+)?(?:\/[A-Za-z0-9_~.-]+)*$/.test(s) || s.length > 480 || s.split('/').some(p => p === '..' || p === '.')) return false

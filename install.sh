@@ -246,7 +246,8 @@ f2b_apply() (
     f2b_pristine || fail '检测到自定义 Fail2ban 配置，保留原策略。'
     ports=$(ssh_ports) || fail '无法可靠确认 SSH 端口，未更改防火墙。'
     tmp=$(mktemp -d /run/ssh-tg-guard.XXXXXXXX) || fail '无法创建防护暂存目录。'
-    # shellcheck disable=SC2329 # EXIT trap in this function's subshell
+    # ShellCheck 0.9 and newer versions use different codes for this EXIT-only callback.
+    # shellcheck disable=SC2317,SC2329
     cleanup_guard() {
         local rc=$?
         trap - EXIT
