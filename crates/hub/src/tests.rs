@@ -309,6 +309,120 @@ async fn console_profile_uses_explicit_replacements_and_never_returns_tokens() -
 }
 
 #[test]
+fn upgrade_old_business_tables_and_restore_pre_schedule_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("hub.db");
+    let snap = "1700000000-0123456789abcdef.db";
+    let folder = dir.path().join("snapshots");
+    std::fs::create_dir(&folder)?;
+    // Recreate the pre-1.12 columns without relying on any production data.
+    let legacy = Connection::open(&file)?;
+    legacy.execute_batch("
+        CREATE TABLE nodes(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,pair_hash TEXT UNIQUE,
+          expires INTEGER,secret_hash TEXT UNIQUE,hostname TEXT,os TEXT,seen INTEGER,revoked INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE node_policy(node INTEGER PRIMARY KEY, team TEXT,login INTEGER,offline INTEGER,recovery INTEGER,version TEXT);
+        CREATE TABLE console(id INTEGER PRIMARY KEY,base TEXT,bot TEXT,days INTEGER,username TEXT);
+        CREATE TABLE runtime_settings(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
+        CREATE TABLE logins(seq INTEGER PRIMARY KEY,node INTEGER,event_id TEXT,occurred INTEGER,
+          utc_offset INTEGER,username TEXT,ip TEXT,port INTEGER,method TEXT,sent INTEGER,
+          attempts INTEGER DEFAULT 0,due INTEGER DEFAULT 0,UNIQUE(node,event_id));
+        CREATE TABLE channel_queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,channel TEXT,node INTEGER,
+          kind TEXT,at INTEGER,body TEXT,attempts INTEGER DEFAULT 0,due INTEGER DEFAULT 0);
+        CREATE TABLE cert_queue(id TEXT PRIMARY KEY,node INTEGER,kind TEXT,created INTEGER,due INTEGER,sent INTEGER DEFAULT 0);
+        INSERT INTO console VALUES(1,'',NULL,30,NULL);
+        INSERT INTO nodes(id,name,secret_hash) VALUES(1,'old','fixture');
+        INSERT INTO node_policy VALUES(1,'legacy',1,1,1,'1.11.6');
+        INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method)
+          VALUES(1,'prior',unixepoch(),0,'user','192.0.2.1',22,'publickey');")?;
+    let mut prefs = serde_json::to_value(settings::Settings::default())?;
+    prefs.as_object_mut().unwrap().remove("login_rules");
+    legacy.execute(
+        "INSERT INTO runtime_settings VALUES(1,?)",
+        [prefs.to_string()],
+    )?;
+    legacy.execute("VACUUM INTO ?", [folder.join(snap).to_str().unwrap()])?;
+    drop(legacy);
+    let upgraded = database::open(&file)?;
+    assert_eq!(snapshots::schedule(&upgraded)?["hours"], 0);
+    assert_eq!(settings::load(&upgraded)?, settings::Settings::default());
+    assert_eq!(
+        upgraded.query_row("SELECT version FROM node_observation", [], |r| r
+            .get::<_, String>(0))?,
+        "1.11.6"
+    );
+    upgraded.execute_batch("DELETE FROM logins; UPDATE nodes SET name='new';")?;
+    drop(upgraded);
+    let mut db = database::open(&file)?;
+    snapshots::configure(&mut db, 24, 3)?;
+    snapshots::restore(&mut db, snap)?;
+    assert_eq!(snapshots::schedule(&db)?["keep"], 3);
+    assert_eq!(
+        db.query_row("SELECT name FROM nodes", [], |r| r.get::<_, String>(0))?,
+        "old"
+    );
+    assert_eq!(
+        db.query_row("SELECT sent FROM logins WHERE event_id='prior'", [], |r| {
+            r.get::<_, i64>(0)
+        })?,
+        0
+    );
+    assert!(database::next_pending(&mut db)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn scheduled_backups_survive_restart_and_only_rotate_managed_copies() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub.db");
+    let mut c = database::open(&path)?;
+    let manual = snapshots::create(&c)?;
+    assert!(snapshots::configure(&mut c, 1, 10).is_err());
+    assert!(snapshots::configure(&mut c, 24, 0).is_err());
+    snapshots::configure(&mut c, 6, 2)?;
+    let start = snapshots::schedule(&c)?["due"].as_i64().unwrap();
+    snapshots::tick(&mut c, start - 1)?;
+    assert_eq!(snapshots::list(&c)?.len(), 1);
+    snapshots::tick(&mut c, start)?;
+    drop(c);
+    let mut c = database::open(&path)?;
+    snapshots::tick(&mut c, start)?;
+    let fallback = snapshots::restore(&mut c, &manual)?;
+    snapshots::tick(&mut c, start + 21600)?;
+    snapshots::tick(&mut c, start + 43200)?;
+    let rows = snapshots::list(&c)?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.iter().filter(|r| r["automatic"] == true).count(), 2);
+    assert!(rows.iter().any(|r| r["id"] == manual));
+    assert!(rows.iter().any(|r| r["id"] == fallback));
+    assert!(!rows.iter().any(|r| r["at"] == start));
+    snapshots::configure(&mut c, 0, 1)?;
+    snapshots::tick(&mut c, start + DAY)?;
+    assert_eq!(snapshots::list(&c)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn backup_limit_preserves_manual_files_on_failure_and_retries_later() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = database::open(&dir.path().join("hub.db"))?;
+    snapshots::configure(&mut c, 24, 1)?;
+    let first = snapshots::create(&c)?;
+    for _ in 1..snapshots::LIMIT - 1 {
+        snapshots::create(&c)?;
+    }
+    let due = snapshots::schedule(&c)?["due"].as_i64().unwrap();
+    assert!(snapshots::tick(&mut c, due).is_err());
+    assert_eq!(snapshots::schedule(&c)?["failed"], due);
+    assert_eq!(snapshots::list(&c)?.len(), 19);
+    snapshots::delete(&mut c, &first)?;
+    snapshots::tick(&mut c, due + 3600)?;
+    snapshots::tick(&mut c, due + 3600 + DAY)?;
+    assert!(snapshots::schedule(&c)?["failed"].is_null());
+    assert_eq!(snapshots::list(&c)?.len(), 19);
+    Ok(())
+}
+
+#[test]
 fn snapshot_rolls_back_business_state_not_credentials_or_revocations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut c = database::open(&dir.path().join("hub.db"))?;

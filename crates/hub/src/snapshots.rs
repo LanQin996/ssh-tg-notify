@@ -1,7 +1,7 @@
 //! Server-local SQLite snapshots only. No download/upload of credentials over the panel.
 use crate::{control, settings};
 use anyhow::{Context, Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use ssh_tg_common::now;
 use std::{
@@ -10,6 +10,102 @@ use std::{
 };
 
 pub const LIMIT: usize = 20;
+
+pub fn init(c: &Connection) -> Result<()> {
+    c.execute_batch("
+        CREATE TABLE IF NOT EXISTS snapshot_schedule(
+            id INTEGER PRIMARY KEY CHECK(id=1), hours INTEGER NOT NULL,
+            keep INTEGER NOT NULL, due INTEGER, last_ok INTEGER, failed INTEGER);
+        INSERT OR IGNORE INTO snapshot_schedule(id,hours,keep) VALUES(1,0,7);
+        CREATE TABLE IF NOT EXISTS automatic_snapshots(name TEXT PRIMARY KEY, created INTEGER NOT NULL);
+    ")?;
+    Ok(())
+}
+
+pub fn schedule(c: &Connection) -> Result<Value> {
+    Ok(c.query_row(
+        "SELECT hours,keep,due,last_ok,failed FROM snapshot_schedule WHERE id=1",
+        [],
+        |r| {
+            Ok(
+                json!({"hours":r.get::<_,i64>(0)?, "keep":r.get::<_,i64>(1)?,
+            "due":r.get::<_,Option<i64>>(2)?, "last_ok":r.get::<_,Option<i64>>(3)?,
+            "failed":r.get::<_,Option<i64>>(4)?}),
+            )
+        },
+    )?)
+}
+
+pub fn configure(c: &mut Connection, hours: i64, keep: i64) -> Result<()> {
+    ensure!(
+        matches!(hours, 0 | 6 | 12 | 24 | 168) && (1..=14).contains(&keep),
+        "无效备份策略"
+    );
+    let tx = c.transaction()?;
+    tx.execute(
+        "UPDATE snapshot_schedule SET hours=?,keep=?,due=?,failed=NULL WHERE id=1",
+        params![hours, keep, (hours > 0).then(|| now() + hours * 3600)],
+    )?;
+    control::audit(
+        &tx,
+        &format!("自动快照：间隔 {hours} 小时，保留 {keep} 份"),
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Only the Hub service runs this timer. Never rotate by filename alone; manual
+// and recovery copies have no entry in the automatic snapshot inventory.
+pub fn tick(c: &mut Connection, at: i64) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let due = c
+        .query_row(
+            "SELECT hours,keep FROM snapshot_schedule
+        WHERE id=1 AND hours>0 AND due<=?",
+            [at],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?)),
+        )
+        .optional()?;
+    let Some((hours, keep)) = due else {
+        return Ok(());
+    };
+    ensure!(
+        matches!(hours, 6 | 12 | 24 | 168) && (1..=14).contains(&keep),
+        "自动备份配置无效"
+    );
+    let result = rotate(c, keep, at);
+    if result.is_err() {
+        c.execute(
+            "UPDATE snapshot_schedule SET failed=?,due=? WHERE id=1",
+            params![at, at + 3600],
+        )?;
+        control::audit(c, "自动快照失败，请检查磁盘和快照名额", None)?;
+    } else {
+        c.execute(
+            "UPDATE snapshot_schedule SET last_ok=?,due=?,failed=NULL WHERE id=1",
+            params![at, at + hours * 3600],
+        )?;
+    }
+    result
+}
+
+fn rotate(c: &mut Connection, keep: usize, at: i64) -> Result<()> {
+    let rows = list(c)?;
+    let old: Vec<_> = rows.iter().filter(|v| v["automatic"] == true).collect();
+    // Make a complete replacement before removing any previous good copy.
+    // At 19 slots, only a rotation that frees a slot may stage the 20th.
+    let limit = if old.len() >= keep { LIMIT } else { LIMIT - 1 };
+    let name = save(c, limit, at)?;
+    c.execute(
+        "INSERT INTO automatic_snapshots(name,created) VALUES(?,?)",
+        params![name, at],
+    )?;
+    for item in old.into_iter().skip(keep - 1) {
+        delete(c, item["id"].as_str().context("快照名称异常")?)?;
+    }
+    control::audit(c, "完成自动快照", None)
+}
 
 fn folder(c: &Connection) -> Result<PathBuf> {
     let file = Path::new(c.path().context("缺少数据库路径")?);
@@ -40,12 +136,14 @@ fn valid(name: &str) -> bool {
 }
 pub fn list(c: &Connection) -> Result<Vec<Value>> {
     let mut rows = vec![];
+    let mut automatic = c.prepare("SELECT 1 FROM automatic_snapshots WHERE name=?")?;
     for entry in fs::read_dir(folder(c)?)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if valid(&name) && entry.file_type()?.is_file() {
             rows.push(
-                json!({"id":name,"at":name[..10].parse::<i64>()?,"bytes":entry.metadata()?.len()}),
+                json!({"id":name,"at":name[..10].parse::<i64>()?,"bytes":entry.metadata()?.len(),
+                    "automatic":automatic.exists([&name])?}),
             );
         }
     }
@@ -54,15 +152,19 @@ pub fn list(c: &Connection) -> Result<Vec<Value>> {
 }
 pub fn create(c: &Connection) -> Result<String> {
     // The last slot is exclusively for the automatic rollback copy.
-    save(c, LIMIT - 1)
+    save(c, LIMIT - 1, now())
 }
 
-fn save(c: &Connection, limit: usize) -> Result<String> {
+fn save(c: &Connection, limit: usize, at: i64) -> Result<String> {
     ensure!(list(c)?.len() < limit, "快照已达上限");
-    let name = format!("{}-{}.db", now(), &crate::panel::random_hex()?[..16]);
+    let name = format!("{at}-{}.db", &crate::panel::random_hex()?[..16]);
     let dir = folder(c)?;
-    let temp = dir.join(format!("{name}.partial"));
-    ensure!(!temp.try_exists()?, "快照已存在");
+    // VACUUM INTO accepts an empty file. TempPath removes incomplete copies
+    // on failure; never sacrifice an older backup before validating the new one.
+    let temp = tempfile::Builder::new()
+        .suffix(".partial")
+        .tempfile_in(&dir)?
+        .into_temp_path();
     c.execute(
         "VACUUM main INTO ?",
         [temp.to_str().context("目录编码错误")?],
@@ -72,7 +174,13 @@ fn save(c: &Connection, limit: usize) -> Result<String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
     }
-    fs::rename(temp, dir.join(&name))?;
+    {
+        let copy = Connection::open_with_flags(&temp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let result: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(result == "ok", "新快照完整性检查失败");
+    }
+    fs::File::options().write(true).open(&temp)?.sync_all()?;
+    temp.persist_noclobber(dir.join(&name))?;
     control::audit(c, "创建本地快照", None)?;
     Ok(name)
 }
@@ -87,6 +195,7 @@ fn existing(c: &Connection, name: &str) -> Result<PathBuf> {
 pub fn delete(c: &mut Connection, name: &str) -> Result<()> {
     let path = existing(c, name)?;
     let tx = c.transaction()?;
+    tx.execute("DELETE FROM automatic_snapshots WHERE name=?", [name])?;
     control::audit(&tx, &format!("删除本地快照 {name}"), None)?;
     fs::remove_file(path)?;
     tx.commit()?;
@@ -120,7 +229,7 @@ pub fn restore(c: &mut Connection, name: &str) -> Result<String> {
         let ok: String = c.query_row("PRAGMA snapshot.quick_check", [], |r| r.get(0))?;
         ensure!(ok == "ok", "快照校验失败");
         check_nodes(c)?;
-        let fallback = save(c, LIMIT)?;
+        let fallback = save(c, LIMIT, now())?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // A separate CLI could have changed a node during the backup.
         check_nodes(&tx)?;

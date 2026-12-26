@@ -256,6 +256,7 @@ async fn system(State(p): State<Shared>) -> Response {
             Ok(json!({
                 "days":control::days(c)?,"audit":audit,
                 "snapshots":snapshots::list(c).ok(),"snapshot_limit":snapshots::LIMIT,
+                "schedule":snapshots::schedule(c)?,
                 "version":env!("CARGO_PKG_VERSION")
             }))
         })
@@ -266,6 +267,8 @@ async fn system(State(p): State<Shared>) -> Response {
 #[serde(default, deny_unknown_fields)]
 struct SystemRequest {
     action: String,
+    hours: Option<i64>,
+    keep: Option<i64>,
     days: i64,
     code: String,
     id: String,
@@ -331,6 +334,10 @@ async fn change(
         p.db.run(move |c| {
             let id = match input.action.as_str() {
                 "backup" => snapshots::create(c)?,
+                "schedule" => {
+                    snapshots::configure(c, input.hours.unwrap_or(-1), input.keep.unwrap_or(0))?;
+                    String::new()
+                }
                 "restore" => snapshots::restore(c, &input.id)?,
                 "delete_snapshot" => {
                     snapshots::delete(c, &input.id)?;

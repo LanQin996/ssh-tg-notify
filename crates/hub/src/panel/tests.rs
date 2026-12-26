@@ -183,6 +183,34 @@ async fn delivery_filters_and_retry_use_the_live_job_and_a_fresh_otp() -> Result
 }
 
 #[tokio::test]
+async fn configuring_scheduled_backups_requires_a_fresh_code() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Db::new(database::open(&dir.path().join("hub.db"))?);
+    let (web, cookie) = signed_in(db).await?;
+    let save = |code: &str| {
+        web.post("/ui-api/system")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"action":"schedule","hours":12,"keep":4,"code":code}))
+            .send()
+    };
+    assert_eq!(save("").await?.status(), 403);
+    let code = otp().generate(now() as u64);
+    assert_eq!(save(&code).await?.status(), 200);
+    assert_eq!(save(&code).await?.status(), 403);
+    let state = web
+        .get("/ui-api/system")
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(state["schedule"]["hours"], 12);
+    assert_eq!(state["schedule"]["keep"], 4);
+    assert!(state["schedule"]["due"].is_number());
+    Ok(())
+}
+
+#[tokio::test]
 async fn snapshot_delete_requires_a_fresh_code_and_is_audited() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let c = database::open(&dir.path().join("hub.db"))?;

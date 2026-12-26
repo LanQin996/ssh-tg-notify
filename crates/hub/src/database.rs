@@ -67,6 +67,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::login_rules::init(&tx)?;
     crate::delivery::init(&tx)?;
+    crate::snapshots::init(&tx)?;
     tx.commit()?;
     Ok(db)
 }
@@ -141,9 +142,19 @@ pub fn cleanup(db: &Connection) -> Result<()> {
 }
 
 pub async fn maintain(db: Db) -> Result<()> {
+    let mut cleanup_timer = tokio::time::interval(Duration::from_secs(3600));
+    cleanup_timer.tick().await; // serve() already cleaned up at startup.
+    let mut backups = tokio::time::interval(Duration::from_secs(60));
+    backups.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::time::sleep(Duration::from_secs(3600)).await;
-        db.run(|c| cleanup(c)).await?;
+        tokio::select! {
+            _ = cleanup_timer.tick() => db.run(|c|cleanup(c)).await?,
+            _ = backups.tick() => {
+                if db.run(|c|crate::snapshots::tick(c,now())).await.is_err() {
+                    eprintln!("自动快照失败，请检查磁盘、权限及剩余名额。");
+                }
+            }
+        }
     }
 }
 

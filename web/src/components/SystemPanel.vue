@@ -8,7 +8,8 @@ import { api, clock, errorText } from '@/lib/api'
 interface SystemInfo {
   days:number;version:string
   audit:{at:number;action:string;node:number|null}[]
-  snapshots:{id:string;at:number;bytes:number}[]|null
+  snapshots:{id:string;at:number;bytes:number;automatic:boolean}[]|null
+  schedule:{hours:number;keep:number;due:number|null;last_ok:number|null;failed:number|null}
   snapshot_limit:number
 }
 const props=defineProps<{revision:number}>()
@@ -18,6 +19,9 @@ const slots=computed(()=>Math.max(0,(data.value?.snapshot_limit??0)-(data.value?
 const totalBytes=computed(()=>data.value?.snapshots?.reduce((total,item)=>total+item.bytes,0)??0)
 const mib=(bytes:number)=>(bytes/1048576).toFixed(2)+' MiB'
 const days=ref(30)
+const hours=ref(0), keep=ref(7)
+const changed=computed(()=>hours.value!==data.value?.schedule.hours || keep.value!==data.value?.schedule.keep)
+const schedules=[{value:0,label:'关闭'},{value:6,label:'每 6 小时'},{value:12,label:'每 12 小时'},{value:24,label:'每天'},{value:168,label:'每 7 天'}]
 const code=ref('')
 const busy=ref(false)
 const error=ref('')
@@ -25,14 +29,21 @@ const message=ref('')
 const current=ref('')
 const password=ref('')
 const confirmPassword=ref('')
-async function load(){
+let seq=0
+async function load(reset=false){
+  const request=++seq
   try {
     const next=await api<SystemInfo>('system')
+    if(request!==seq)return
+    if(reset||!data.value||!changed.value){
+      hours.value=next.schedule.hours
+      keep.value=next.schedule.keep
+    }
     if(!data.value||days.value===data.value.days)days.value=next.days
     data.value=next
   }catch(e){error.value=errorText(e)}
 }
-watch(()=>props.revision,load,{immediate:true})
+watch(()=>props.revision,()=>{if(!busy.value)void load()},{immediate:true})
 function newer(tag:string,version:string){
   const parts=tag.replace(/^v/,'').split('.').map(Number)
   for(const [i,n] of version.split('.').map(Number).entries())if(parts[i]!==n)return parts[i]>n
@@ -42,17 +53,19 @@ async function change(action:string,id=''){
   if(!data.value||busy.value)return
   if(action==='password'&&password.value!==confirmPassword.value){error.value='两次输入的新密码不一致。';return}
   if(action==='retention'&&days.value<data.value.days&&!confirm('缩短保留期会立即清理过期记录，建议先创建快照。继续吗？'))return
+  if(action==='schedule' && hours.value && !confirm('将定期在主控磁盘创建含敏感配置的快照。新备份成功后仅轮换自动快照，保留最近 '+keep.value+' 份。继续吗？'))return
   if(action==='restore'&&!confirm('确认恢复 '+id+'？\n\n预检查通过后会创建回滚快照，恢复分机名称、规则和保留期，合并历史登录，取消待发通知并退出登录。\n\n当前 LanQin-DNS 应用授权将被解除，证书摘要和配对申请会被清除，恢复后需要重新关联。'))return
   if(action==='delete_snapshot'&&!confirm('永久删除本机快照 '+id+'？\n\n仅删除这一份快照，不影响运行中的数据。删除后无法撤销。'))return
   busy.value=true;error.value=message.value=''
   try{
-    const result=await api<{id?:string;tag?:string}>('system',action==='updates'?{action}:action==='password'?{action,code:code.value,current:current.value,password:password.value}:{action,code:code.value,id,days:days.value})
+    const result=await api<{id?:string;tag?:string}>('system',action==='updates'?{action}:action==='password'?{action,code:code.value,current:current.value,password:password.value}:action==='schedule'?{action,code:code.value,hours:hours.value,keep:keep.value}:{action,code:code.value,id,days:days.value})
     if(result.tag)message.value=(newer(result.tag,data.value.version)?'发现新版本：':'最新发布：')+result.tag
     else if(action==='restore'||action==='password')location.reload()
     else{
       message.value=action==='backup'?'快照已创建：'+result.id:
+        action==='schedule'?'自动备份计划已更新。':
         action==='delete_snapshot'?'快照已删除：'+result.id:'保留期限已更新。'
-      await load()
+      await load(action==='schedule')
       emit('updated')
     }
   }catch(e){error.value=errorText(e)}finally{busy.value=false;if(action!=='updates')code.value=''}
@@ -95,8 +108,23 @@ async function change(action:string,id=''){
             <p>快照保存在主控数据目录 snapshots/，不经浏览器下载。恢复会合并登录记录，解除 DNS 应用授权，不回滚分机凭据、撤销状态或机器人。分机配对发生变化时须离线恢复。</p>
           </div>
           <p v-else class="px-5 pb-5 text-xs text-muted-foreground">快照目录不可用。</p>
+          <div class="grid gap-3 border-t px-5 py-4">
+            <div class="flex flex-wrap items-center gap-2">
+              <label for="snapshot-hours" class="font-medium">自动备份</label>
+              <select id="snapshot-hours" v-model.number="hours" class="rounded-md border bg-background p-2" :disabled="busy">
+                <option v-for="opt in schedules" :key="opt.value" :value="opt.value">{{opt.label}}</option>
+              </select>
+              <label class="flex items-center gap-2">保留<select v-model.number="keep" aria-label="自动快照保留数量" class="rounded-md border bg-background p-2" :disabled="busy||!hours">
+                <option v-for="count in 14" :key="count" :value="count">{{count}}</option>
+              </select>份</label>
+            </div>
+            <p class="text-xs leading-5 text-muted-foreground">只轮换自动快照，不清理手动备份和恢复前的回滚快照。请预留额外磁盘空间。关闭计划不会删除已有快照。</p>
+            <p v-if="data.schedule.failed" class="text-xs text-destructive" role="alert">{{clock(data.schedule.failed)}} 备份失败，请检查磁盘、目录权限和剩余名额。</p>
+            <p class="text-xs text-muted-foreground">最近成功：{{data.schedule.last_ok?clock(data.schedule.last_ok):'暂无'}} · 下次：{{data.schedule.due?clock(data.schedule.due):'未安排'}}</p>
+            <Button variant="outline" size="sm" :disabled="busy||code.length!==6||!changed||(!data.snapshots&&hours>0)" @click="change('schedule')">保存备份计划</Button>
+          </div>
           <div v-for="item in data.snapshots" :key="item.id" class="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3">
-            <div>{{clock(item.at)}}<small class="cell-sub">{{mib(item.bytes)}} · {{item.id.slice(11,19)}}</small></div>
+            <div>{{clock(item.at)}}<small class="cell-sub">{{item.automatic?'自动':'手动 / 回滚'}} · {{mib(item.bytes)}} · {{item.id.slice(11,19)}}</small></div>
             <div class="flex gap-1">
               <Button size="sm" variant="outline" :disabled="busy||code.length!==6||!slots" @click="change('restore',item.id)">恢复</Button>
               <Button size="sm" variant="ghost" class="text-destructive" :aria-label="'删除快照 '+item.id" :disabled="busy||code.length!==6" @click="change('delete_snapshot',item.id)"><Trash2/>删除</Button>
