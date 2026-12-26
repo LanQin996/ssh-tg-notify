@@ -10,12 +10,13 @@ SSH Agent、证书 Agent 各自配对并使用不同账户。证书 Agent 通过
 set -euo pipefail
 npm ci --prefix web
 npm run build --prefix web
-rustup target add x86_64-unknown-linux-musl
-cargo build --locked --release --workspace --target x86_64-unknown-linux-musl
+arch=$(uname -m) # x86_64 或 aarch64
+rustup target add "$arch-unknown-linux-musl"
+CC_aarch64_unknown_linux_musl=musl-gcc cargo build --locked --release --workspace --target "$arch-unknown-linux-musl"
 bash deploy/package.sh
 ```
 
-将 `dist/rust/lanqin-node-linux-x86_64.tar.gz` 交给与两个主控隔离的发布方。仅打包或发布 SHA256SUMS 不代表已签名。核对构建来源、版本和包内容后，在独立签名机使用发布方已有的签名密钥（支持 OpenSSL SHA-256 签名，例如 RSA）生成同名 `.sig` 文件。下列变量指向受保护的发布密钥，不是站点 TLS 密钥：
+将 `dist/rust/lanqin-node-linux-<架构>.tar.gz` 交给与两个主控隔离的发布方。两个架构分别签名，下例以 x86_64 为例，ARM64 使用 aarch64。仅打包或发布 SHA256SUMS 不代表已签名。核对构建来源、版本和包内容后，在独立签名机使用发布方已有的签名密钥（支持 OpenSSL SHA-256 签名，例如 RSA）生成同名 `.sig` 文件。下列变量指向受保护的发布密钥，不是站点 TLS 密钥：
 
 ```bash
 set -euo pipefail
@@ -31,15 +32,15 @@ openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
 
 ### 国内下载与镜像加速
 
-镜像目录保持以下三个固定文件名：`lanqin-node-version.txt`（纯版本号如 `1.8.0`）、`lanqin-node-linux-x86_64.tar.gz`、`lanqin-node-linux-x86_64.tar.gz.sig`。版本文件由新版打包脚本生成，必须匹配签名压缩包内版本。发布工作流构建的 Hub 镜像在启用签名后自带三件套。原生 Hub 或自建镜像可以把三件套放入 `/usr/local/share/lanqin-node/`（容器可只读映射），然后重启。两端代理允许 `GET /api/v1/node-files/` 下这三个文件。面板只显示文件齐备状态，并不代替分机验签。
+镜像目录共用一个 `lanqin-node-version.txt`，每种架构提供 `lanqin-node-linux-<架构>.tar.gz` 和同名 `.sig`，架构为 `x86_64` 或 `aarch64`。所有压缩包内版本必须与版本文件一致。正式镜像内置两套签名包；原生 Hub 或自建镜像可将这些文件放入 `/usr/local/share/lanqin-node/`（容器可只读映射）后重启。请同步 Nginx / Caddy 的下载白名单和引导文件。面板显示的缓存版本仅表示至少有一套完整包；固定来源必须包含分机所需架构。分机独立验签并核对架构。
 
-**首次安装**：在任一 HTTPS 面板选择「复制验签安装命令」，在 Linux x86_64 的交互式 Bash 终端执行。需要 systemd、curl、OpenSSL、GNU tar、coreutils 和 sudo 或 root，不要求预装 CLI 或公钥。更新反代规则，额外允许 `GET /api/v1/node-files/lanqin-bootstrap.sh`，固定 CDN 时也要同步该文件。引导摘要与版本绑定，升级主控时同步更新。旧版仅 SSH 下载命令不属于此流程。
+**首次安装**：在已更新引导的 HTTPS 面板选择「复制验签安装命令」，在 Linux x86_64 或 ARM64 的交互式 Bash 终端执行。需要 systemd、curl、OpenSSL、GNU tar、coreutils 和 sudo 或 root，不要求预装 CLI 或公钥。更新反代规则，额外允许 `GET /api/v1/node-files/lanqin-bootstrap.sh`，固定 CDN 时也要同步该文件。引导摘要与版本绑定，升级主控时同步更新。旧版仅 SSH 下载命令不属于此流程。
 
 命令默认包含当前面板 10 分钟单次配对码，可能留在剪贴板或历史记录中。可关闭自动配对并在本机单独输入。安装器通过标准输入传递配对码，不向下载源发送。已授权的 SSH 分机可一键配对 DNS；已有身份默认保留。使用 DNS 面板提供的带码命令时，已有证书身份需要明确确认后才会使用新授权，无需重新手填。证书站点由管理员在本机逐项确认。
 
 首装先核对命令来源和引导摘要，后检查引导内的公钥、包签名及版本。已有不同公钥时停止，不静默换钥。若主控不可信，不要执行其提供的任何命令；请在独立可信环境核验下列指纹并使用离线安装。更换签名密钥时需同步更新两端引导和指纹。
 
-- v1.10.0 引导 SHA-256：`e9e315b591ca5e9fad34333d045889950a4bdb1cf79716634e922823c476aa3e`
+- v1.14.0 引导 SHA-256：`51ecbc0434c1892d2badd12a134d27c3d8cba185696b8c083ed36e36a7a50ce4`
 - 发行公钥 SHA-256（DER SPKI）：`725b882cb66814f0973e0a89e86dd5700f427eb7bfb60a7bc09daf5c87e55342`
 
 自动和优先级模式仅在常规源全部失败时访问 `https://ghfast.top/https://github.com/…`，不会把第三方镜像参与正常竞速。固定源模式不回退。`source test` 主动检查所有来源，包括 ghfast；单次 `update --source ghfast` 可直接指定。镜像不接收分机身份或主控凭据，不能跳过验签。
@@ -63,13 +64,14 @@ sudo lanqin-node source remove cdn
 
 ## 2. 本机验签和安装
 
-仅支持 x86_64 Linux、systemd、Bash、OpenSSL、GNU tar、util-linux、受信任的公网 HTTPS 来源及正确时钟。宝塔 Nginx 可接管已有证书，或在支持首签的主控下授权纯 HTTP 站点。先将归档与签名复制到全新、仅 root 可写的目录，用可信本机终端在该目录执行以下操作。**不能先运行从主控复制的脚本再依赖它自检。**
+需要 x86_64 或 ARM64 Linux、systemd、Bash、OpenSSL、GNU tar、util-linux、受信任的公网 HTTPS 来源及正确时钟。宝塔 Nginx 可接管已有证书，或在支持首签的主控下授权纯 HTTP 站点。先将归档与签名复制到全新、仅 root 可写的目录，用可信本机终端在该目录执行以下操作。**不能先运行从主控复制的脚本再依赖它自检。**
 
 ```bash
 # 在 root 自有目录中的 root Bash 执行；每次升级也先完成这一步。
 set -euo pipefail
 umask 077
-pkg=lanqin-node-linux-x86_64.tar.gz
+case $(uname -m) in x86_64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 1 ;; esac
+pkg=lanqin-node-linux-$arch.tar.gz
 openssl dgst -sha256 -verify /etc/lanqin-release.pem -signature "$pkg.sig" "$pkg"
 # 仅在 Verified OK 后，从刚刚验证的同一归档提取安装器。
 tar -xzf "$pkg" --no-same-owner install.sh
@@ -127,6 +129,7 @@ bash ./install.sh --cert
 | --- | --- |
 | `lanqin-node status`、`lanqin-node version` | 查看本机名称、组件状态或工具版本，不需要 root |
 | `sudo lanqin-node doctor` | 检查已安装模块、HTTPS 入口和发行签名，不发起证书同步 |
+| `sudo lanqin-node doctor --json` | 脱敏报告：仅含工具版本、架构、布尔检查结果和队列计数，不包含主机名、IP、站点、日志或命令原文；检查异常时仍打印 JSON 并返回非零退出码 |
 | `sudo lanqin-node logs cert -n 80` | 按组件查看 systemd 日志；可选 `ssh`、`cert`、`all`，行数 1–1000 |
 | `sudo lanqin-node ssh status`、`sudo lanqin-node ssh restart` | 查询或重启 SSH 监控，不是重启 sshd |
 | `sudo lanqin-node cert status`、`sudo lanqin-node cert sync` | 定时器、Helper 套接字、最近执行结果；触发一次同步，仍受本地策略限制 |

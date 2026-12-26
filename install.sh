@@ -5,10 +5,16 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf '错误：%s\n' "$1" >&2; exit 1; }
+case $(uname -sm) in
+    'Linux x86_64') arch=x86_64 ;;
+    'Linux aarch64'|'Linux arm64') arch=aarch64 ;;
+    *) arch=unsupported ;;
+esac
 case ${1:-} in
     --cli|--cert|--both|--cert-update|--cert-uninstall|--cert-sites|--cert-repair|--signed-ssh|--signed-ssh-update)
         bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
-        archive=lanqin-node-linux-x86_64.tar.gz
+        [[ $arch != unsupported ]] || fail '仅支持 x86_64 或 ARM64 Linux。'
+        archive=lanqin-node-linux-$arch.tar.gz
         (( EUID == 0 )) || fail '请使用 sudo 执行'
         [[ -f /etc/lanqin-release.pem && ! -L /etc/lanqin-release.pem ]] || fail '缺少独立发布公钥'
         trust_mode=$(stat -c %a /etc/lanqin-release.pem)
@@ -21,6 +27,7 @@ case ${1:-} in
         cp -- "$bundle/$archive.sig" "$temp/signature"
         openssl dgst -sha256 -verify /etc/lanqin-release.pem -signature "$temp/signature" "$temp/package" || fail '发行签名不可信'
         tar -xzf "$temp/package" -C "$temp" --no-same-owner
+        [[ -s $temp/ssh-tg-agent-linux-$arch.tar.gz ]] || fail '发行包架构不符'
         cmp -s "$0" "$temp/install.sh" || fail '安装器版本与签名包不符'
         bash "$temp/node-install.sh" "$@"
         exit 0 ;;
@@ -56,7 +63,7 @@ done
 [[ $reset == 0 || $mode == hub || $mode == agent ]] || fail '--reconfigure 仅用于安装'
 [[ $hardening == auto || $mode == hub || $mode == agent ]] || fail '--no-hardening 仅用于安装'
 printf 'SSH-TG Notify · Rust Edition\n'
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 x86_64 Linux。'
+[[ $arch != unsupported ]] || fail '仅支持 x86_64 或 ARM64 Linux。'
 (( EUID == 0 )) || fail '请使用 sudo bash install.sh 运行。'
 [[ -d /run/systemd/system ]] || fail '需要 systemd。'
 command -v flock >/dev/null || fail '需要 util-linux (flock)。'
@@ -319,7 +326,7 @@ units=/etc/systemd/system
 state=/var/lib/ssh-tg-hub
 queue=/var/lib/ssh-tg-agent/queue.json
 downloads=/usr/local/share/ssh-tg
-agent_archive=ssh-tg-agent-linux-x86_64.tar.gz
+agent_archive=ssh-tg-agent-linux-$arch.tar.gz
 old_config=/etc/ssh-tg-notify.json
 hub=ssh-tg-hub
 agent=ssh-tg-agent
@@ -526,7 +533,7 @@ release_repo='__GITHUB_REPOSITORY__'
 repo=${SSH_TG_REPO:-$release_repo}
 source_dir=${SSH_TG_RELEASE_DIR:-}
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
-if [[ -z $source_dir && $mode != update && -f $script_dir/SHA256SUMS && -f $script_dir/ssh-tg-agent-linux-x86_64.tar.gz ]]; then
+if [[ -z $source_dir && $mode != update && -f $script_dir/SHA256SUMS && -f $script_dir/$agent_archive ]]; then
     source_dir=$script_dir
 fi
 if [[ -z $join && -z $source_dir ]]; then
@@ -554,7 +561,7 @@ fetch() {
 }
 fetch SHA256SUMS
 for name in "${services[@]}"; do
-    asset=$name-linux-x86_64.tar.gz
+    asset=$name-linux-$arch.tar.gz
     fetch "$asset"
     expected=
     while read -r sum file; do

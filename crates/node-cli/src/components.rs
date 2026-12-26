@@ -182,12 +182,7 @@ fn check() -> Result<()> {
         if target == Component::Ssh {
             run(fixed("/usr/bin/tar")
                 .current_dir(release.path())
-                .args([
-                    "--no-same-owner",
-                    "-xzf",
-                    "ssh-tg-agent-linux-x86_64.tar.gz",
-                    "--",
-                ])
+                .args(["--no-same-owner", "-xzf", maintenance::AGENT_PACKAGE, "--"])
                 .args(SSH_FILES))?;
         }
         for name in target.files() {

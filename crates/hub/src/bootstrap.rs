@@ -12,7 +12,11 @@ use ssh_tg_common::{hex_id, origin, sha256};
 use std::{fs, path::Path};
 
 const INSTALLER: &[u8] = include_bytes!("../../../install.sh");
-const ARCHIVE: &str = "ssh-tg-agent-linux-x86_64.tar.gz";
+const ARCHIVE: &str = if cfg!(target_arch = "aarch64") {
+    "ssh-tg-agent-linux-aarch64.tar.gz"
+} else {
+    "ssh-tg-agent-linux-x86_64.tar.gz"
+};
 
 #[derive(Clone)]
 pub struct Assets {

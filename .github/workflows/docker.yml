@@ -1,7 +1,7 @@
 name: Publish Hub image to GHCR
 
 on:
-  # The release workflow supplies the already tested linux/amd64 image.
+  # The release workflow supplies both verified offline images.
   workflow_call:
     inputs:
       artifact:
@@ -27,9 +27,11 @@ jobs:
         if: github.event_name == 'push'
         run: |
           sha256sum -c SHA256SUMS
-          tar -xzf ssh-tg-notify-docker-x86_64.tar.gz ssh-tg-docker/ssh-tg-hub-image.tar
-          docker load -i ssh-tg-docker/ssh-tg-hub-image.tar
-          docker tag "ssh-tg-hub:${GITHUB_REF_NAME#v}" hub:publish
+          for arch in x86_64 aarch64; do
+            tar -xOzf "ssh-tg-notify-docker-$arch.tar.gz" ssh-tg-docker/ssh-tg-hub-image.tar | docker load
+          done
+          docker tag "ssh-tg-hub:${GITHUB_REF_NAME#v}" hub:amd64
+          docker tag "ssh-tg-hub:arm64-${GITHUB_REF_NAME#v}" hub:arm64
 
       - uses: actions/checkout@v4
         if: github.event_name == 'workflow_dispatch'
@@ -59,6 +61,18 @@ jobs:
             if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               tags+=(latest)
             fi
+            sources=()
+            for platform in amd64 arm64; do
+              test "$(docker image inspect -f '{{.Architecture}}' "hub:$platform")" = "$platform"
+              ref="$image:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$platform"
+              docker tag "hub:$platform" "$ref"
+              docker push "$ref"
+              sources+=("$ref")
+            done
+            flags=()
+            for tag in "${tags[@]}"; do flags+=(-t "$image:$tag"); done
+            docker buildx imagetools create "${flags[@]}" "${sources[@]}"
+            docker buildx imagetools inspect "$image:$version" --raw | jq -e '[.manifests[].platform.architecture] | sort == ["amd64","arm64"]'
           else
             tags=("preview-${GITHUB_SHA:0:12}")
             if [[ $GITHUB_REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
@@ -66,7 +80,9 @@ jobs:
             fi
           fi
           for tag in "${tags[@]}"; do
-            docker tag hub:publish "$image:$tag"
-            docker push "$image:$tag"
+            if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+              docker tag hub:publish "$image:$tag"
+              docker push "$image:$tag"
+            fi
             printf '    docker pull %s:%s\n' "$image" "$tag" >> "$GITHUB_STEP_SUMMARY"
           done

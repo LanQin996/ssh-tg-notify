@@ -5,6 +5,9 @@
 !LICENSE
 !README.md
 !DOCKER.md
+!CERTIFICATES.md
+!CHANGELOG.md
+!VERIFICATION.md
 !install.sh
 !crates/
 !crates/**

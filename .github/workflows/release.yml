@@ -9,7 +9,15 @@ permissions:
 jobs:
   build:
     if: github.event_name != 'push' || !github.event.deleted
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - name: Check release tag against the workspace version
@@ -34,7 +42,8 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup target add x86_64-unknown-linux-musl
+          test "$(uname -m)" = "$ARCH"
+          rustup target add "$ARCH-unknown-linux-musl"
           rustup component add rustfmt clippy
           sudo apt-get update
           sudo apt-get install -y musl-tools shellcheck nginx-light
@@ -55,21 +64,30 @@ jobs:
           python3 -B tests/test_hardening.py
           python3 -B tests/test_image.py
           python3 -B tests/test_nginx.py
-      - name: Build static x86_64 binaries
+      - name: Build and smoke-test native static binaries
         run: |
-          cargo build --release --locked --workspace --target x86_64-unknown-linux-musl
+          export CC_aarch64_unknown_linux_musl=musl-gcc
+          cargo build --release --locked --workspace --target "$ARCH-unknown-linux-musl"
           for role in ssh-tg-agent ssh-tg-hub lanqin-node; do
-            binary="target/x86_64-unknown-linux-musl/release/$role"
+            binary="target/$ARCH-unknown-linux-musl/release/$role"
             [[ $(readelf -l "$binary") != *INTERP* ]]
             "$binary" --version
           done
-          bash deploy/package.sh
+          bash deploy/package.sh "$ARCH"
+          bash deploy/package-docker.sh "$ARCH"
+          docker load -i dist/docker/ssh-tg-hub-image.tar
+          image=$(docker compose -f dist/docker/compose.yaml config --images)
+          docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
+          mkdir -p dist/upload
+          cp dist/rust/{ssh-tg-hub,ssh-tg-agent,lanqin-node}-linux-"$ARCH".tar.gz dist/ssh-tg-notify-linux-"$ARCH".tar.gz dist/upload/
+          cp dist/rust/SHA256SUMS "dist/upload/checksums-$ARCH"
+          if [[ $ARCH == x86_64 ]]; then
+            cp dist/rust/{install.sh,lanqin-node-version.txt,lanqin-bootstrap.sh} dist/upload/
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: compiled-node-assets
-          path: |
-            dist/rust/
-            dist/ssh-tg-notify-linux-x86_64.tar.gz
+          name: compiled-node-assets-${{ matrix.arch }}
+          path: dist/upload/
           if-no-files-found: error
 
   # Fresh runner, no checkout and no execution of code from the artifact.
@@ -82,8 +100,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: compiled-node-assets
-          path: dist
+          pattern: compiled-node-assets-*
+          merge-multiple: true
+          path: dist/rust
       - name: Sign stable node bundle when protected release signing is configured
         env:
           SIGNING_KEY: ${{ secrets.LANQIN_NODE_RELEASE_KEY }}
@@ -94,20 +113,23 @@ jobs:
           [[ "$SIGN_ENABLED" == true && -n "$SIGNING_KEY" && -n "$VERIFY_KEY" ]] || { echo 'Node signing is mandatory'; exit 1; }
           umask 077
           cd dist/rust
-          pkg=lanqin-node-linux-x86_64.tar.gz
-          [[ -f "$pkg" && ! -L "$pkg" && ! -e "$pkg.sig" ]]
-          sha256sum "$pkg"
           printf '%s\n' "$VERIFY_KEY" | openssl pkey -pubin -out lanqin-release.pem
           pin=$(openssl pkey -pubin -in lanqin-release.pem -outform DER | sha256sum)
           [[ "$pin" == 725b882cb66814f0973e0a89e86dd5700f427eb7bfb60a7bc09daf5c87e55342* ]]
-          printf '%s\n' "$SIGNING_KEY" | openssl dgst -sha256 -sign /dev/stdin -out "$pkg.sig" "$pkg"
+          for arch in x86_64 aarch64; do
+            pkg="lanqin-node-linux-$arch.tar.gz"
+            [[ -f "$pkg" && ! -L "$pkg" && ! -e "$pkg.sig" ]]
+            sha256sum "$pkg"
+            printf '%s\n' "$SIGNING_KEY" | openssl dgst -sha256 -sign /dev/stdin -out "$pkg.sig" "$pkg"
+            openssl dgst -sha256 -verify lanqin-release.pem -signature "$pkg.sig" "$pkg"
+          done
           unset SIGNING_KEY
-          openssl dgst -sha256 -verify lanqin-release.pem -signature "$pkg.sig" "$pkg"
       - uses: actions/upload-artifact@v4
         with:
           name: node-signature
           path: |
             dist/rust/lanqin-node-linux-x86_64.tar.gz.sig
+            dist/rust/lanqin-node-linux-aarch64.tar.gz.sig
             dist/rust/lanqin-release.pem
           if-no-files-found: error
 
@@ -123,8 +145,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: compiled-node-assets
-          path: dist
+          pattern: compiled-node-assets-*
+          merge-multiple: true
+          path: dist/rust
+      - name: Validate both builds and their shared bootstrap files
+        run: |
+          cd dist/rust
+          sha256sum -c checksums-x86_64
+          sha256sum -c checksums-aarch64
+          sha256sum install.sh lanqin-node-version.txt lanqin-bootstrap.sh {ssh-tg-hub,ssh-tg-agent,lanqin-node,ssh-tg-notify}-linux-{x86_64,aarch64}.tar.gz > SHA256SUMS
       - uses: actions/download-artifact@v4
         if: needs.sign.result == 'success'
         with:
@@ -134,25 +163,34 @@ jobs:
         if: needs.sign.result == 'success'
         run: |
           cd dist/rust
-          openssl dgst -sha256 -verify lanqin-release.pem -signature lanqin-node-linux-x86_64.tar.gz.sig lanqin-node-linux-x86_64.tar.gz
-          sha256sum lanqin-node-linux-x86_64.tar.gz.sig lanqin-release.pem >> SHA256SUMS
+          for pkg in lanqin-node-linux-{x86_64,aarch64}.tar.gz; do
+            openssl dgst -sha256 -verify lanqin-release.pem -signature "$pkg.sig" "$pkg"
+            sha256sum "$pkg.sig" >> SHA256SUMS
+          done
+          sha256sum lanqin-release.pem >> SHA256SUMS
       - name: Package and verify the Hub image with native Agent downloads
         run: |
-          bash deploy/package-docker.sh
           docker compose -f compose.yml config --quiet
           test "$(docker compose -f compose.yml config --images)" = ghcr.io/lanqin996/ssh-tg-notify:latest
-          docker compose -f dist/docker/compose.yaml config --quiet
-          docker load -i dist/docker/ssh-tg-hub-image.tar
-          image=$(docker compose -f dist/docker/compose.yaml config --images)
-          test "$(SSH_TG_IMAGE="$image" docker compose -f compose.yml config --images)" = "$image"
-          docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
-          cp compose.yml docker-hub.sh dist/ssh-tg-notify-{linux,docker}-x86_64.tar.gz dist/rust/
+          for arch in x86_64 aarch64; do
+            bash deploy/package-docker.sh "$arch"
+            docker compose -f dist/docker/compose.yaml config --quiet
+            docker load -i dist/docker/ssh-tg-hub-image.tar
+            image=$(docker compose -f dist/docker/compose.yaml config --images)
+            test "$(SSH_TG_IMAGE="$image" docker compose -f compose.yml config --images)" = "$image"
+            if [[ $arch == x86_64 ]]; then
+              docker run --rm --pull never --read-only --network none --cap-drop ALL "$image" --version
+            else
+              test "$(docker image inspect -f '{{.Architecture}}' "$image")" = arm64
+            fi
+          done
+          cp compose.yml docker-hub.sh dist/ssh-tg-notify-docker-{x86_64,aarch64}.tar.gz dist/rust/
           cd dist/rust
-          sha256sum compose.yml docker-hub.sh ssh-tg-notify-{linux,docker}-x86_64.tar.gz >> SHA256SUMS
+          sha256sum compose.yml docker-hub.sh ssh-tg-notify-docker-{x86_64,aarch64}.tar.gz >> SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-x86_64
+          name: linux-release
           path: dist/rust/
           if-no-files-found: error
   publish-image:
@@ -163,7 +201,7 @@ jobs:
       packages: write
     uses: ./.github/workflows/docker.yml
     with:
-      artifact: linux-x86_64
+      artifact: linux-release
   publish:
     needs: [package, publish-image]
     if: always() && !cancelled() && needs.package.result == 'success' && needs.publish-image.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -173,15 +211,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: linux-x86_64
+          name: linux-release
       - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          extra=(lanqin-node-version.txt lanqin-node-linux-x86_64.tar.gz.sig lanqin-release.pem lanqin-bootstrap.sh)
+          extra=(lanqin-node-version.txt lanqin-node-linux-{x86_64,aarch64}.tar.gz.sig lanqin-release.pem lanqin-bootstrap.sh)
           notes="已附签名、公钥和首装引导。ghfast.top 仅作为第三方兜底。引导 SHA-256: $(sha256sum lanqin-bootstrap.sh | cut -d ' ' -f1)。"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes "关联应用新增自动关联、指定分组和禁止名单，已有应用默认保留手动授权。请先升级 DNS 与 Hub，再在分机执行 sudo lanqin-node update cert。已接入两端但缺少映射时使用 sudo lanqin-node cert associate，只有需要换绑时才使用 cert repair。$notes" "${extra[@]}" \
-            lanqin-node-linux-x86_64.tar.gz compose.yml docker-hub.sh install.sh SHA256SUMS ssh-tg-{hub,agent}-linux-x86_64.tar.gz \
-            ssh-tg-notify-{linux,docker}-x86_64.tar.gz
+            --notes "支持 x86_64 与 ARM64（aarch64），请更新反代和引导摘要。自动备份默认关闭，分机可用 sudo lanqin-node doctor --json 导出脱敏报告。$notes" "${extra[@]}" \
+            compose.yml docker-hub.sh install.sh SHA256SUMS {lanqin-node,ssh-tg-hub,ssh-tg-agent}-linux-{x86_64,aarch64}.tar.gz \
+            ssh-tg-notify-{linux,docker}-{x86_64,aarch64}.tar.gz

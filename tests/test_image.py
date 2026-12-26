@@ -78,23 +78,47 @@ class OfflineImage(unittest.TestCase):
             for name, marker in [(HUB_ARCHIVE, " "), (AGENT_ARCHIVE, "*")]
         ), encoding="ascii")
 
-    def build(self, success=True):
+    def build(self, success=True, arch="x86_64"):
         result = subprocess.run(
-            [sys.executable, "-I", "-B", "deploy/build_image.py"],
+            [sys.executable, "-I", "-B", "deploy/build_image.py", "--arch", arch],
             cwd=self.root, capture_output=True, timeout=30,
         )
         self.assertNotIn(PRIVATE, result.stdout + result.stderr)
         self.assertEqual(result.returncode == 0, success, result.stderr)
 
+    def test_arm64_requires_matching_hub_and_agent_and_oci_platform(self):
+        def arm_assets(agent_machine):
+            hub = HUB_ARCHIVE.replace("x86_64", "aarch64")
+            agent = AGENT_ARCHIVE.replace("x86_64", "aarch64")
+            package(self.rust / hub, [(HUB, elf(machine=183)), ("LICENSE", b"MIT")])
+            package(self.rust / agent, [(AGENT, elf(machine=agent_machine)), *self.agent_entries[1:]])
+            self.sums.write_text("".join(
+                f"{checksum((self.rust / name).read_bytes())}  {name}\n"
+                for name in (hub, agent)), encoding="ascii")
+        arm_assets(62)
+        self.build(False, "aarch64")
+        arm_assets(183)
+        self.build(arch="aarch64")
+        with tarfile.open(self.tar) as image:
+            index = json.load(image.extractfile("index.json"))
+            self.assertEqual(index["manifests"][0]["platform"], {"os": "linux", "architecture": "arm64"})
+            legacy, = json.load(image.extractfile("manifest.json"))
+            self.assertEqual(legacy["RepoTags"], ["ssh-tg-hub:arm64-1.5.0"])
+            self.assertEqual(json.load(image.extractfile(legacy["Config"]))["architecture"], "arm64")
+        self.build(False, "riscv64")
+
     def test_node_cache_includes_only_public_assets(self):
         pkg = 'lanqin-node-linux-x86_64.tar.gz'
         with self.sums.open('a', encoding='ascii') as out:
-            for name, data in [(pkg, b'test-bundle'), (pkg+'.sig', b'test-signature'), ('lanqin-node-version.txt', b'1.8.0')]:
+            arm = pkg.replace("x86_64", "aarch64")
+            for name, data in [(pkg, b'test-bundle'), (pkg+'.sig', b'test-signature'), (arm,b'arm-bundle'),
+                               (arm+'.sig',b'arm-signature'), ('lanqin-node-version.txt', b'1.8.0')]:
                 (self.rust / name).write_bytes(data)
                 out.write(f'{checksum(data)}  {name}\n')
         self.build()
         image = self.tar.read_bytes()
         self.assertIn(b'usr/local/share/lanqin-node/lanqin-node-linux-x86_64.tar.gz.sig', image)
+        self.assertIn(b'usr/local/share/lanqin-node/lanqin-node-linux-aarch64.tar.gz.sig', image)
         self.assertNotIn(PRIVATE, image)
         (self.rust / pkg).write_bytes(b'changed')
         self.build(success=False)

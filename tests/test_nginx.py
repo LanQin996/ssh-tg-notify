@@ -52,6 +52,11 @@ class NginxLimits(unittest.TestCase):
                     self.assertEqual(self.post("/ui-api/apps", 65537), 413)
                     self.assertEqual(self.post("/ui-api/system", 8193), 413)
                     self.assertEqual(self.post("/api/v1/events", 8193), 413)
+                    for arch in ("x86_64", "aarch64"):
+                        path = f"/api/v1/node-files/lanqin-node-linux-{arch}.tar.gz"
+                        self.assertEqual(self.post(path, 0), 204)
+                        self.assertEqual(self.post(path + ".sig", 0), 204)
+                    self.assertEqual(self.post("/api/v1/node-files/lanqin-node-linux-other.tar.gz", 0), 404)
                 finally:
                     server.terminate()
 

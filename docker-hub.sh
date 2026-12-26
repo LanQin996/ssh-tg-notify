@@ -18,7 +18,11 @@ case "$mode" in
     --start|--update|--stop|--logs|--status|--check|--setup-bot|--setup-admin|--setup-visitor|--reconfigure|--migrate-systemd) ;;
     *) usage; exit 2 ;;
 esac
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Docker 主控需要 x86_64 Linux。'
+case $(uname -sm) in
+    'Linux x86_64') platform=linux/amd64 ;;
+    'Linux aarch64'|'Linux arm64') platform=linux/arm64 ;;
+    *) fail 'Docker 主控需要 x86_64 或 ARM64 Linux。' ;;
+esac
 (( EUID == 0 )) || fail '请用 sudo bash docker-hub.sh 运行。'
 cd -P -- "$(dirname -- "$0")"
 [[ $PWD != *:* && $PWD != *$'\n'* ]] || fail '解压路径请勿包含冒号或换行。'
@@ -96,7 +100,7 @@ elif [[ -f $archive ]]; then
 elif [[ ! -f Dockerfile ]]; then
     fail '缺少主控镜像，请使用 Docker 离线整合包。'
 fi
-[[ $(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image") == 'linux/amd64 10001:10001' ]] || fail '主控镜像缺失或平台不匹配。源码部署请先按文档构建。'
+[[ $(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image") == "$platform 10001:10001" ]] || fail '主控镜像缺失或平台不匹配。源码部署请先按文档构建。'
 
 for dir in "$root" "$config" "$data" "$root/backups"; do
     [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || fail "目录路径异常：$dir"

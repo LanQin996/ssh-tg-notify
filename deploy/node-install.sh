@@ -4,7 +4,12 @@ set +x
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"
-[[ $EUID == 0 && $(uname -sm) == 'Linux x86_64' && -d /run/systemd/system ]]
+case $(uname -sm) in
+    'Linux x86_64') arch=x86_64 ;;
+    'Linux aarch64'|'Linux arm64') arch=aarch64 ;;
+    *) printf '需要 x86_64 或 ARM64 Linux。\n' >&2; exit 1 ;;
+esac
+[[ $EUID == 0 && -d /run/systemd/system && -s ssh-tg-agent-linux-$arch.tar.gz ]]
 exec 8>/run/lanqin-cert-installer.lock
 flock -n 8 || exit 1
 mode=$1
@@ -27,7 +32,7 @@ fi
 # Called only from the verified snapshot in install.sh or the local CLI. Never
 # shadow a DNS installation or replace a foreign binary or symlink.
 install_cli() {
-    local home=/usr/local/lib/lanqin-node bin=/usr/local/bin pkg=lanqin-node-linux-x86_64.tar.gz
+    local home=/usr/local/lib/lanqin-node bin=/usr/local/bin pkg=lanqin-node-linux-$arch.tar.gz
     local entry target
     target=$home/lanqin-node
     [[ -f package && -f signature && -f lanqin-node && ! -L $home && ! -L $home/release ]] || return 1

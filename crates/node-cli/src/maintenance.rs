@@ -4,7 +4,16 @@ use std::fs;
 use tempfile::TempDir;
 pub(super) const HOME: &str = "/usr/local/lib/lanqin-node";
 pub const CACHE: &str = "/usr/local/lib/lanqin-node/release";
-pub const PACKAGE: &str = "lanqin-node-linux-x86_64.tar.gz";
+pub const PACKAGE: &str = if cfg!(target_arch = "aarch64") {
+    "lanqin-node-linux-aarch64.tar.gz"
+} else {
+    "lanqin-node-linux-x86_64.tar.gz"
+};
+pub const AGENT_PACKAGE: &str = if cfg!(target_arch = "aarch64") {
+    "ssh-tg-agent-linux-aarch64.tar.gz"
+} else {
+    "ssh-tg-agent-linux-x86_64.tar.gz"
+};
 const KEY: &str = "/etc/lanqin-release.pem";
 
 fn checked_key(path: &Path) -> Result<()> {
@@ -23,7 +32,7 @@ fn checked_key(path: &Path) -> Result<()> {
 fn snapshot(source: &Path, work: &Path) -> Result<()> {
     for (name, target, cap) in [
         (PACKAGE, "package", 64 * 1024 * 1024),
-        ("lanqin-node-linux-x86_64.tar.gz.sig", "signature", 16384),
+        (format!("{PACKAGE}.sig").as_str(), "signature", 16384),
     ] {
         let p = source.join(name);
         let m =
@@ -52,21 +61,29 @@ pub fn verified(dir: &Path) -> Result<TempDir> {
     trust()?;
     let temp = private_dir()?;
     snapshot(dir, temp.path())?;
-    run(fixed("/usr/bin/openssl").current_dir(temp.path()).args([
-        "dgst",
-        "-sha256",
-        "-verify",
-        KEY,
-        "-signature",
-        "signature",
-        "package",
-    ]))
+    run(fixed("/usr/bin/openssl")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .current_dir(temp.path())
+        .args([
+            "dgst",
+            "-sha256",
+            "-verify",
+            KEY,
+            "-signature",
+            "signature",
+            "package",
+        ]))
     .context("发行签名验证失败，已停止")?;
-    run(fixed("/usr/bin/tar").current_dir(temp.path()).args([
-        "--no-same-owner",
-        "-xzf",
-        "package",
-    ]))?;
+    run(fixed("/usr/bin/tar")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .current_dir(temp.path())
+        .args(["--no-same-owner", "-xzf", "package"]))?;
+    ensure!(
+        temp.path().join(AGENT_PACKAGE).is_file(),
+        "发行包与当前处理器架构不匹配"
+    );
     for name in ["lanqin-node", "node-install.sh", "install.sh"] {
         ensure!(
             temp.path().join(name).is_file(),

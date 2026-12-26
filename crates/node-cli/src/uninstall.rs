@@ -105,7 +105,7 @@ fn cli_files(root: &Path) -> Vec<PathBuf> {
     let cache = path(root, maintenance::CACHE);
     [
         maintenance::PACKAGE,
-        "lanqin-node-linux-x86_64.tar.gz.sig",
+        &format!("{}.sig", maintenance::PACKAGE),
         "version",
     ]
     .iter()

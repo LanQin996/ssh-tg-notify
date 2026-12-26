@@ -1,6 +1,6 @@
 # 主控 Docker 部署 · 分机继续一键安装
 
-只在一台 **Linux x86_64 主控** 上安装 Docker Engine 和 Docker Compose v2（建议 2.20 或更新版本）。分机继续用原来的 Bash 命令安装原生 Rust Agent，由 systemd 启动，**不需要 Docker**。容器中不运行 Agent、sshd、systemd、Fail2ban 或单独的数据库。
+只在一台 **Linux x86_64 或 ARM64 主控** 上安装 Docker Engine 和 Docker Compose v2（建议 2.20 或更新版本）。分机继续用原来的 Bash 命令安装原生 Rust Agent，由 systemd 启动，**不需要 Docker**。容器中不运行 Agent、sshd、systemd、Fail2ban 或单独的数据库。v1.14.0 正式版镜像按宿主机选取 amd64 / arm64，旧版 Compose 文件若强制指定 `platform: linux/amd64`，迁移到 ARM64 时须同步更新。
 
 ## 新装主控
 
@@ -14,7 +14,7 @@
 
 ```bash
 # 当前源码未发布到 GHCR 时，在源码目录构建并启动本地镜像
-sudo docker build --platform linux/amd64 -t ssh-tg-hub:local .
+sudo docker build -t ssh-tg-hub:local .
 sudo env SSH_TG_IMAGE=ssh-tg-hub:local docker compose up -d --pull never
 # 若已使用包含本功能的正式镜像，上述两行可替换为 sudo docker compose up -d
 sudo docker compose exec hub ssh-tg-hub setup-code https://notify.example.com
@@ -35,7 +35,7 @@ curl -fsSLO "$base/compose.yml" && curl -fsSLO "$base/docker-hub.sh" &&
 sudo bash docker-hub.sh
 ```
 
-如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，确认对应镜像已发布，再在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.13.0`。私有包需要先执行 `sudo docker login ghcr.io`。
+如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，确认对应镜像已发布，再在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.14.0`。私有包需要先执行 `sudo docker login ghcr.io`。
 
 **选择终端向导时请先运行脚本**。脚本将创建配置和数据目录，在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。**Token 处直接回车**可跳过机器人和两个 ID。分机照常接入、上报心跳和登录；此时的登录仅记录，不会在绑定后补发。附加配置选择：
 
@@ -49,10 +49,10 @@ sudo bash docker-hub.sh
 
 ## 可选：使用离线镜像
 
-无法访问 GHCR 时，将 Release 内的 `ssh-tg-notify-docker-x86_64.tar.gz` 上传到主控，解压到单独目录：
+无法访问 GHCR 时，按主控架构上传 Release 内的 `ssh-tg-notify-docker-x86_64.tar.gz` 或 `ssh-tg-notify-docker-aarch64.tar.gz`，解压到单独目录：
 
 ```bash
-tar -xzf ssh-tg-notify-docker-x86_64.tar.gz
+tar -xzf "ssh-tg-notify-docker-$(uname -m).tar.gz"
 cd ssh-tg-docker
 sudo bash docker-hub.sh
 ```
@@ -117,10 +117,10 @@ sudo bash docker-hub.sh --start           # 复用配置启动
 
 ## 可选：从源码构建
 
-源码包提供 `Dockerfile` 和 `.dockerignore`。在 Linux amd64 构建机项目根目录运行以下命令，使用多阶段构建自动编译 Vue、Hub 和给分机下载的 Agent，运行容器仍只有 Hub；构建需要访问基础镜像及依赖源。
+源码包提供 `Dockerfile` 和 `.dockerignore`。在 Linux amd64 或 arm64 构建机项目根目录运行以下命令，使用多阶段构建自动编译 Vue、Hub 和给分机下载的 Agent，运行容器仍只有 Hub；构建需要访问基础镜像及依赖源。源码构建不会自行生成发布签名。
 
 ```bash
-sudo docker build --platform linux/amd64 -t ssh-tg-hub:local .
+sudo docker build -t ssh-tg-hub:local .
 sudo env SSH_TG_IMAGE=ssh-tg-hub:local bash docker-hub.sh
 ```
 

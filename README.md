@@ -1,4 +1,4 @@
-# SSH-TG Notify · Rust Edition 1.13.0
+# SSH-TG Notify · Rust Edition 1.14.0
 
 [版本变更](CHANGELOG.md) · [验证记录](VERIFICATION.md)
 
@@ -44,7 +44,8 @@ Docker 版默认只跑 Hub，不挂载宿主机日志或 Docker 套接字。全�
 
 ## 1. 准备
 
-- **x86_64 Linux**。Docker 方案仅主控需要 Docker Engine 和 Compose v2。分机使用 systemd、journald、OpenSSH，支持从日志读取 `Accepted` 事件，不需要 Docker。目标系统包括 Ubuntu、Debian、CentOS 7 / Stream、Rocky、AlmaLinux、RHEL。Hub 与 Agent 不依赖 Python、Rust 编译环境或外部数据库。独立的 Fail2ban 服务会通过系统包管理器安装其自身依赖（包括 Python 及 systemd 绑定）。CentOS 7 已停止维护，可能没有可用的 Fail2ban 包。
+- **x86_64 或 ARM64 Linux**。Docker 方案仅主控需要 Docker Engine 和 Compose v2。分机使用 systemd、journald、OpenSSH，支持从日志读取 `Accepted` 事件，不需要 Docker。目标系统包括 Ubuntu、Debian、CentOS 7 / Stream、Rocky、AlmaLinux、RHEL。Hub 与 Agent 不依赖 Python、Rust 编译环境或外部数据库。独立的 Fail2ban 服务会通过系统包管理器安装其自身依赖（包括 Python 及 systemd 绑定）。CentOS 7 已停止维护，可能没有可用的 Fail2ban 包。
+- **架构选择**：发行文件按 `x86_64`、`aarch64` 命名，分别对应 Docker 的 `amd64`、`arm64`。跨架构接入请使用新版验签安装命令并更新代理的分机下载白名单。旧版仅 SSH 命令从主控下载同架构 Agent，不用于异构分机。签名包、引导文件和镜像需要正式发布后才能从公开源获取，普通代码推送不发布。
 - **总控**：准备专用域名、有效 HTTPS 证书及 Nginx 或 Caddy。仅反代对外开放 HTTPS（默认 443），两种部署的宿主机上游均为 `127.0.0.1:8787`。配置机器人后总控需能访问 `api.telegram.org:443`；启用访客私聊或面板时，总控和浏览器还需能访问 `challenges.cloudflare.com:443`。分机只主动访问总控，不开放入站端口。请同步服务器和手机时间。
 - **Telegram（可选）**：通过 [@BotFather](https://t.me/BotFather) 的 `/newbot` 创建独立机器人，管理员先私聊发送 `/start`。准备 Bot Token、管理员个人数字 ID 和 SSH 提醒的 Chat ID（可与管理员 ID 相同，群组 ID 保留负号）。若发到群组，需先将机器人加入并授权发送消息。不要把私密提醒发给不受信任的群组。
 - 同一个 Bot Token 只能由一台 Hub 长轮询。安装检查不会删除现有 Webhook。原生主控配置机器人时发送测试消息；Docker 主控配置后可运行 `sudo bash docker-hub.sh --check` 实际测试投递。
@@ -174,7 +175,9 @@ sudo bash install.sh --setup-admin
 - **检测范围**：Agent 仅检查标准路径下的 CLI、证书程序、Helper 和 Fail2ban 客户端文件，使用普通服务账户查询证书定时器、Helper 套接字和 Fail2ban 的 systemd 状态；查询超时或不支持时显示未知。不会收集站点内容、配置文件、命令输出或密钥。服务运行不等于网站证书验证成功或 SSH 防护规则生效。
 - **运行概览 / 登录记录**：按北京时间查看 24 小时或近 7 个自然日的登录趋势。登录明细支持仅看异常、统计匹配用户数和 IP 数，并显示异常原因及合并至哪条记录。CSV 按已应用的筛选条件导出，最多 10,000 条。登录行中的投递状态专指 Telegram，合并行跟随首条记录；其他渠道在通知中心查看。
 - **系统设置**：支持修改管理员密码并注销全部会话、手动查询 GitHub Releases、查看最近 100 条审计事件。登录与投递记录可保留 7 / 30 / 90 / 180 天，缩短期限会立即清理。分机离线补报期限、Telegram 重试队列和访客记录仍最多 30 天。修改后的密码摘要与机器人配置存入私有 SQLite；原安装文件仍为只读。重新绑定管理员或更改基础主控配置会分别使对应的 Web 覆盖失效。
-- **本机快照**：数据库同级的 `snapshots/` 目录保存完整 SQLite 快照，不含外置 JSON。面板显示总大小和剩余名额，最多 20 份，最后一份仅供恢复前自动备份。满额时先归档旧快照，再输入新动态码、确认删除指定快照。删除不可撤销，操作会记入审计。快照可能包含凭据，切勿暴露给网站，请定期离线加密归档。
+- **本机快照**：数据库同级的 `snapshots/` 目录保存完整 SQLite 快照，不含外置 JSON。面板显示总大小和剩余名额，最多 20 份，最后一份预留给恢复前的回滚备份。满额时先归档旧快照，再输入新动态码、确认删除指定快照。删除不可撤销，操作会记入审计。快照可能包含凭据，切勿暴露给网站，请定期离线加密归档。
+- **定时备份**：在「系统设置 → 自动备份」输入新动态码保存计划。默认关闭，可选每 6、12、24 或 168 小时，保留最近 1–14 份自动快照。首次备份在保存计划一个周期后执行；Hub 每分钟检查，停机错过多次只补一次，失败一小时后重试。先创建并校验新副本，再轮换本计划登记的旧副本，不清理手动和回滚快照。关闭计划不删除文件，在线恢复不回滚计划。请为临时副本留出空间，本机快照不替代异地备份。
+- **本机诊断**：分机执行 `sudo lanqin-node doctor` 检查运行状态、队列、证书和本地签名包。执行 `sudo lanqin-node doctor --json` 只输出脱敏 JSON，可供人工核对后分享。发现异常时返回非零；程序不自动发送报告、修改配置或调用同步。
 - **在线恢复**：先检查快照完整性、分机集合、配对及撤销状态；预检查失败不占名额。通过后自动备份，恢复名称、分组、规则和保留期，合并历史登录、清空待发队列并注销会话；不回滚账号、机器人、访客限制或分机凭据。**恢复会解除 LanQin-DNS 应用授权，清空证书摘要和配对申请，需重新关联。** 灾难恢复请停服还原同一时间的完整数据目录与外置配置，不要混用不同时间点的 SQLite/WAL 文件。
 
 ### 可选的扩展通知渠道
@@ -296,7 +299,8 @@ sudo bash install.sh --uninstall          # 移除 Rust 程序和服务，保留
 
 ```bash
 sudo apt-get install -y musl-tools nginx-light
-rustup target add x86_64-unknown-linux-musl
+arch=$(uname -m) # x86_64 或 aarch64，以下命令使用对应架构的原生构建机
+rustup target add "$arch-unknown-linux-musl"
 npm ci --prefix web && npm run build --prefix web
 npm test --prefix web
 cargo fmt --all --check
@@ -305,16 +309,16 @@ cargo test --workspace --locked
 python3 -B tests/test_hardening.py
 python3 -B tests/test_image.py
 python3 -B tests/test_nginx.py    # 仅在隔离构建机执行，需空闲回环端口 8787、18787
-cargo build --workspace --release --locked --target x86_64-unknown-linux-musl
+CC_aarch64_unknown_linux_musl=musl-gcc cargo build --workspace --release --locked --target "$arch-unknown-linux-musl"
 GITHUB_REPOSITORY=OWNER/REPO bash deploy/package.sh
 bash deploy/package-docker.sh    # 构建机 Python 3.11+，生成主控容器离线包
 ```
 
-原生子包位于 `dist/rust/`，完整的原生与 Docker 安装包位于 `dist/`。推送版本标签后，GitHub Actions 构建前端与 Linux x86_64 musl 程序，校验测试、静态链接、体积和镜像加载后发布两种整合包、原生子包、安装脚本和 `SHA256SUMS`。普通推送或 PR 只构建校验，不发布。不要提交真实配置。
+原生子包位于 `dist/rust/`，完整的原生与 Docker 安装包位于 `dist/`。两个打包脚本均接受架构参数，交叉构建时用 `LANQIN_PACKAGE_DIR` 分隔输出目录，避免不同架构共用中间文件。Release 工作流按架构编译和测试，签名任务分别签署两个分机包，再合并分发清单，正式 Hub 镜像含两种架构的分机签名包。不要提交真实配置。
 
 ### GitHub 容器镜像（GHCR）
 
-- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.13.0 && git push origin v1.13.0`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，直接推送已验证的离线主控镜像，不重复编译。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.13.0`、`:v1.13.0` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后发布 Release。统一分机包必须在独立环境签名，不能用 SHA256SUMS 代替签名。
+- **正式发布**：推送与 `Cargo.toml` 一致的标签（例如 `git tag v1.14.0 && git push origin v1.14.0`）。[Release 工作流](.github/workflows/release.yml) 调用 [镜像工作流](.github/workflows/docker.yml)，复用两种架构的离线镜像，创建多架构清单。发布 `ghcr.io/lanqin996/ssh-tg-notify:1.14.0`、`:v1.14.0` 和 `:sha-<12 位提交号>`；只有正式版更新 `:latest`，预发布版不更新。镜像推送成功后发布 Release。统一分机包必须在独立环境签名，不能用 SHA256SUMS 代替签名。
 - **构建触发**：普通分支推送不构建。推送 `v*` 标签只构建一次，PR 和手动运行 **Rust CI and release** 仅验证及打包，不发布。
 - **手动预览**：在 GitHub 的 **Actions → Publish Hub image to GHCR → Run workflow** 选择分支。使用 `Dockerfile` 构建 `linux/amd64`，只发布 `:preview-<12 位提交号>`，默认分支还会更新 `:edge`。不创建 Release，不覆盖正式版。
 - **权限与拉取**：工作流使用内置 `GITHUB_TOKEN`，需要允许 `packages: write`，不需要配置 Docker Hub 密钥。包名为小写的 GitHub 仓库路径。首次发布后如需匿名拉取，在 GitHub Packages 中将该包设为 Public。实际拉取命令见工作流运行摘要和 [GHCR 部署说明](DOCKER.md#从-ghcr-拉取主控镜像)。分机不拉镜像。

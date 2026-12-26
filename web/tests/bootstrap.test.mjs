@@ -19,6 +19,20 @@ test('both hash pins match the bytes distributed',()=>{
  assert.equal(createHash('sha256').update(der).digest('hex'), bootstrap.match(/^pin=([a-f0-9]{64})$/m)[1])
  bash(['-n'],bootstrap)
 })
+test('all installers agree on supported architectures and reject unknown platforms',()=>{
+  const scripts=[bootstrap,...['../../install.sh','../../deploy/node-install.sh'].map(p=>readFileSync(new URL(p,import.meta.url),'utf8'))]
+  for (const script of scripts) {
+    const selection=script.split('case $(uname -sm) in')[1].split('esac')[0]
+    const harness='uname(){ printf "%s" "$platform"; }; fail(){ exit 1; }; platform=$1; case $(uname -sm) in'+selection+'esac; printf "%s" "$arch"'
+    for (const arch of ['x86_64','arm64','aarch64']) {
+      assert.equal(bash(['-c',harness,'test','Linux '+arch],''),arch==='arm64'?'aarch64':arch)
+    }
+    const result=spawnSync('bash',['-c',harness,'test','Linux i686'],{encoding:'utf8'})
+    assert.ok(result.status===1 || result.stdout==='unsupported')
+  }
+  assert.ok(bootstrap.indexOf('openssl dgst -sha256 -verify') < bootstrap.indexOf('tar -tzf package'))
+  assert.match(bootstrap,/ssh-tg-agent-linux-\$arch\.tar\.gz/)
+})
 test('only a validated code on stdin and fixed options are passed to the installer',()=>{
  for(const mode of ['auto','priority','github','hub','ghfast','cdn1']){
   const cmd=nodeCommand(origin,'ssh',true,mode,'https://cdn.example.test/dist',true,secret)
