@@ -231,7 +231,10 @@ if [[ $mode == --cert-repair ]]; then
     exit 0
 fi
 if [[ $mode == --cert-associate ]]; then
-    ssh_pairing_available && [[ -x $agent && -s $state/agent.json ]] || { printf '请先接入 SSH 和证书组件。\n' >&2; exit 1; }
+    if ! ssh_pairing_available || [[ ! -x $agent || ! -s $state/agent.json ]]; then
+        printf '请先接入 SSH 和证书组件。\n' >&2
+        exit 1
+    fi
     pair_via_ssh associate
     exit 0
 fi
