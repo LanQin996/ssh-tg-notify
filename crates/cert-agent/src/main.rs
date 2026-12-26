@@ -101,7 +101,9 @@ impl Client {
     }
     async fn task(&self, mut task: Task, sites: &[Site]) -> Result<Option<Task>> {
         ensure!(
-            sites.iter().any(|s| s.id == task.site)
+            sites
+                .iter()
+                .any(|s| s.id == task.site && s.local_issue.is_none())
                 && valid_order(&task.order)
                 && (7..=30).contains(&task.days),
             "invalid plan"
@@ -304,7 +306,17 @@ async fn main() -> Result<ExitCode> {
             "site policy unavailable：本机站点策略不可用，请执行 sudo lanqin-node cert list 核对授权、配置和权限"
         )
     };
+    let blocked = sites.iter().filter(|s| s.local_issue.is_some()).count();
+    if blocked > 0 {
+        eprintln!(
+            "{blocked} 个站点本机校验异常，请执行 sudo lanqin-node cert list 核对；其余站点继续同步"
+        );
+    }
     let response = c.request("sync", Some(json!({"sites":sites}))).await?;
+    // Older controllers reject this report. Never resend a truncated inventory.
+    if blocked > 0 && matches!(response.status().as_u16(), 400 | 409) {
+        anyhow::bail!("主控拒绝异常站点清单，请升级 DNS 主控并核对本机授权；未省略异常站点")
+    }
     // Only an explicit 401 on the authenticated inventory request is a
     // reason to offer re-pairing. Never infer that from a generic failure.
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -399,6 +411,7 @@ async fn follow_only_active_production_orders() -> Result<()> {
         expires: 0,
         fingerprint: String::new(),
         first_issue: true,
+        local_issue: None,
     }];
     let mut task = Task {
         site: "site".into(),
@@ -416,6 +429,9 @@ async fn follow_only_active_production_orders() -> Result<()> {
         }
     }
     task.state = "issuing".into();
+    let mut blocked = sites.clone();
+    blocked[0].local_issue = Some(ssh_tg_common::cert::LocalIssue::ConfigMissing);
+    assert!(client.task(task.clone(), &blocked).await.is_err());
     task.site = "not-authorized".into();
     assert!(client.task(task, &sites).await.is_err());
     Ok(())

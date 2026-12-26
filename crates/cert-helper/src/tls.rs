@@ -61,6 +61,7 @@ pub fn metadata(id: &str, raw: &[u8]) -> Result<Site> {
         expires: x.validity.not_after.timestamp(),
         fingerprint: sha256(&cert),
         first_issue: false,
+        local_issue: None,
     })
 }
 // Only re-encode DER certificates. Never copy arbitrary controller text to disk.
@@ -124,6 +125,7 @@ mod tests {
             expires: 0,
             fingerprint: String::new(),
             first_issue: true,
+            local_issue: None,
         };
         let raw = cert.pem();
         let mut trust = RootCertStore::empty();

@@ -1,6 +1,6 @@
 # 主控 Docker 部署 · 分机继续一键安装
 
-只在一台 **Linux x86_64 或 ARM64 主控** 上安装 Docker Engine 和 Docker Compose v2（建议 2.20 或更新版本）。分机继续用原来的 Bash 命令安装原生 Rust Agent，由 systemd 启动，**不需要 Docker**。容器中不运行 Agent、sshd、systemd、Fail2ban 或单独的数据库。v1.14.2 正式版镜像按宿主机选取 amd64 / arm64，旧版 Compose 文件若强制指定 `platform: linux/amd64`，迁移到 ARM64 时须同步更新。
+只在一台 **Linux x86_64 或 ARM64 主控** 上安装 Docker Engine 和 Docker Compose v2（建议 2.20 或更新版本）。分机继续用原来的 Bash 命令安装原生 Rust Agent，由 systemd 启动，**不需要 Docker**。容器中不运行 Agent、sshd、systemd、Fail2ban 或单独的数据库。v1.14.3 正式版镜像按宿主机选取 amd64 / arm64，旧版 Compose 文件若强制指定 `platform: linux/amd64`，迁移到 ARM64 时须同步更新。
 
 ## 新装主控
 
@@ -35,7 +35,7 @@ curl -fsSLO "$base/compose.yml" && curl -fsSLO "$base/docker-hub.sh" &&
 sudo bash docker-hub.sh
 ```
 
-如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，确认对应镜像已发布，再在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.14.2`。私有包需要先执行 `sudo docker login ghcr.io`。
+如果已经下载了仓库源码，直接在项目根目录运行 `sudo bash docker-hub.sh` 即可。脚本在配置或停机前先拉取 `ghcr.io/lanqin996/ssh-tg-notify:latest`，拉取失败不会停止现有服务。希望固定版本时，确认对应镜像已发布，再在同目录 `.env` 中写入一行 `SSH_TG_IMAGE=ghcr.io/lanqin996/ssh-tg-notify:1.14.3`。私有包需要先执行 `sudo docker login ghcr.io`。
 
 **选择终端向导时请先运行脚本**。脚本将创建配置和数据目录，在无网络、不记录日志的临时容器中提示输入域名、Token、管理员 ID、通知 Chat ID（默认管理员）与名称。**Token 处直接回车**可跳过机器人和两个 ID。分机照常接入、上报心跳和登录；此时的登录仅记录，不会在绑定后补发。附加配置选择：
 

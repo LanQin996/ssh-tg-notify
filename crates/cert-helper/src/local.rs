@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use rcgen::KeyPair;
 use serde::{Deserialize, Serialize};
 use ssh_tg_common::{
-    cert::{Reply, Request, Site, Task},
+    cert::{LocalIssue, Reply, Request, Site, Task},
     now, read_json, sha256, write_json,
 };
 use std::{
@@ -145,6 +145,7 @@ fn current(g: &Grant) -> Result<Site> {
             expires: 0,
             fingerprint: String::new(),
             first_issue: true,
+            local_issue: None,
         });
     }
     let key =
@@ -154,6 +155,30 @@ fn current(g: &Grant) -> Result<Site> {
     ensure!(site.names == g.names, "SAN drift");
     Ok(site)
 }
+fn local_issue(g: &Grant, err: &anyhow::Error) -> LocalIssue {
+    match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(io::ErrorKind::NotFound) => match fs::symlink_metadata(&g.conf) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => LocalIssue::ConfigMissing,
+            _ => LocalIssue::FileMissing,
+        },
+        Some(io::ErrorKind::PermissionDenied) => LocalIssue::PermissionDenied,
+        _ => LocalIssue::ValidationFailed,
+    }
+}
+
+// Only inventory tolerates a broken grant. Prepare/install still call current().
+// An omitted ID means revocation, so keep an explicit, non-installable report.
+fn inventory(g: &Grant) -> Site {
+    current(g).unwrap_or_else(|err| Site {
+        id: g.id.clone(),
+        names: g.names.clone(),
+        expires: 0,
+        fingerprint: String::new(),
+        first_issue: false,
+        local_issue: Some(local_issue(g, &err)),
+    })
+}
+
 fn grants() -> Result<Vec<Grant>> {
     checked(Path::new(CONFIG), false)?;
     read_json(Path::new(CONFIG))
@@ -172,6 +197,12 @@ fn inspect(check: bool) -> Result<()> {
             Ok(site) => site,
             Err(err) => {
                 eprintln!("  无法读取或站点配置已变化，请核对路径、权限和 SAN：{err}");
+                if local_issue(g, &err) == LocalIssue::ConfigMissing {
+                    eprintln!(
+                        "  Nginx 配置不存在。仅在确认站点已删除后执行 sudo lanqin-node cert revoke {}",
+                        g.id
+                    );
+                }
                 failures += 1;
                 continue;
             }
@@ -430,6 +461,7 @@ fn candidate(p: &Path) -> Result<Option<(Grant, Site)>> {
             fingerprint: String::new(),
             expires: 0,
             first_issue: true,
+            local_issue: None,
         }
     } else {
         let chain =
@@ -611,7 +643,7 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     let (t, chain) = match req {
         Request::List => {
             return Ok(Reply::Sites {
-                sites: grants.iter().map(current).collect::<Result<_>>()?,
+                sites: grants.iter().map(inventory).collect(),
             });
         }
         Request::Prepare { task } => (task, None),
@@ -1078,5 +1110,35 @@ pub fn run() -> Result<()> {
             serde_json::to_writer(io::stdout(), &reply)?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_vhost_is_reported_without_paths_or_install_permission() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let g = Grant {
+            id: "old".into(),
+            names: vec!["old.example.test".into()],
+            sni: "old.example.test".into(),
+            dir: tmp.path().join("cert"),
+            conf: tmp.path().join("missing.conf"),
+            expected: String::new(),
+            initial: true,
+            config_hash: "a".repeat(64),
+        };
+        let Reply::Sites { sites } = process(std::slice::from_ref(&g), Request::List)? else {
+            panic!("missing site must not deny inventory")
+        };
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].local_issue, Some(LocalIssue::ConfigMissing));
+        assert!(!sites[0].first_issue);
+        assert!(sites[0].fingerprint.is_empty());
+        assert!(!serde_json::to_string(&sites)?.contains("missing.conf"));
+        assert!(current(&g).is_err());
+        Ok(())
     }
 }

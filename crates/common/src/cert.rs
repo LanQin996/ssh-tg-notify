@@ -1,4 +1,15 @@
 use serde::{Deserialize, Serialize};
+
+// Never forward local paths, OS errors or certificate contents to the controller.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalIssue {
+    ConfigMissing,
+    FileMissing,
+    PermissionDenied,
+    ValidationFailed,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
@@ -8,6 +19,8 @@ pub struct Site {
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_issue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_issue: Option<LocalIssue>,
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +65,19 @@ mod tests {
         site.expires = 0;
         site.fingerprint.clear();
         assert_eq!(serde_json::to_value(site).unwrap()["first_issue"], true);
+    }
+
+    #[test]
+    fn unavailable_grants_stay_in_the_inventory() {
+        let mut report = serde_json::json!({
+            "id": "site1", "names": ["example.test"], "expires": 0,
+            "fingerprint": "", "local_issue": "config_missing"
+        });
+        let site: Site = serde_json::from_value(report.clone()).unwrap();
+        assert_eq!(site.local_issue, Some(LocalIssue::ConfigMissing));
+        assert_eq!(serde_json::to_value(site).unwrap(), report);
+        report["local_issue"] = "/private/path".into();
+        assert!(serde_json::from_value::<Site>(report).is_err());
     }
 
     #[test]
