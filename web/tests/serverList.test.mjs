@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { filterDefaults, nextServerName, serverList } from '../src/lib/serverList.ts'
+import { compareVersion, filterDefaults, fleetSummary, healthIssues, inventoryCsv, nextServerName, serverList, unitLabel } from '../src/lib/serverList.ts'
 
 const fixture = [
   {id:1,name:'阿里云',status:'revoked',seen:10,team:''},
@@ -34,4 +34,45 @@ test('reconnect keeps the existing name and fits the new one within 128 UTF-8 by
   const name=nextServerName('🌏'.repeat(32),[])
   assert.ok(Buffer.byteLength(name)<=128)
   assert.equal(name,'🌏'.repeat(31)+'-2')
+})
+
+test('versions compare numeric parts without presenting previews as upgrades',()=>{
+  assert.equal(compareVersion('1.9.9','1.10.0'),'older')
+  assert.equal(compareVersion('2.0.0','1.11.7'),'newer')
+  assert.equal(compareVersion('1.11.7','1.11.7'),'same')
+  for (const v of [null,'','01.9.3','1.9.0-alpha','v1.9.0','4294967296.0.0']) {
+    assert.equal(compareVersion(v,'1.10.0'),'unknown')
+  }
+})
+test('inventory contains only paired rows, neutralizes formulas and omits private fields',()=>{
+  const csv = inventoryCsv([...fixture,{...fixture[1],id:7,name:'=1+2',team:'"East",1',credential:'do-not-export'}],'1.12.0')
+  assert.equal(csv.split('\r\n').length,4)
+  assert.ok(csv.includes("'=1+2"))
+  assert.ok(csv.includes('"""East"",1"'))
+  assert.ok(!csv.includes('do-not-export') && !csv.includes('Node-A'))
+})
+test('fleet filters compose with team and status without counting unpaired nodes',()=>{
+  const base='1.12.0'
+  assert.deepEqual(fleetSummary(fixture,base),{
+    total:2,counts:{same:0,older:1,newer:0,unknown:1,attention:0},versions:[['1.10.0',1]]
+  })
+  const visible = options => serverList(fixture,{...filterDefaults(),...options},base).visible.map(n=>n.id)
+  assert.deepEqual(visible({fleet:'older',group:'team:all'}),[2])
+  assert.deepEqual(visible({fleet:'older',state:'offline'}),[])
+  assert.deepEqual(visible({fleet:'unknown'}),[3])
+  assert.deepEqual(visible({fleet:'v:1.10.0'}),[2])
+})
+test('optional absent components and old heartbeats do not create false live alarms',()=>{
+  const node = {...fixture[1],health:{queued:0,evicted:4,cert:false,helper:false,fail2ban:null,
+    timer:'inactive',socket:'inactive',jail_service:'unknown'}}
+  assert.deepEqual(healthIssues(node),[])
+  assert.equal(unitLabel(null,'unknown'),'状态未知')
+  assert.equal(unitLabel(false,'inactive'),'未检测到')
+  assert.equal(unitLabel(true,'active'),'运行中')
+  assert.equal(unitLabel(true,'inactive'),'未运行')
+  Object.assign(node.health,{queued:32,cert:true,timer:'failed'})
+  assert.equal(healthIssues(node).length,3)
+  assert.equal(fleetSummary([node],'1.12.0').counts.attention,1)
+  assert.deepEqual(healthIssues({...node,status:'offline'}),[])
+  assert.deepEqual(healthIssues({...node,health:null}),[])
 })

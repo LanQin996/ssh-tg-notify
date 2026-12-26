@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Archive, ArrowDownUp, BellOff, Check, ChevronLeft, ChevronRight, Ellipsis, FileClock, Folder, KeyRound, LoaderCircle, Pencil, Plus, RotateCcw, Search, SearchX, Server, Settings2, Unplug, X } from '@lucide/vue'
 import { SwitchRoot, SwitchThumb } from 'reka-ui'
 import { Card } from '@/components/ui/card'
@@ -10,7 +10,8 @@ import { Dialog, DialogContent, DialogTitle, DialogHeader, DialogDescription } f
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Select, SelectTrigger, SelectContent, SelectValue, SelectItem } from '@/components/ui/select'
 import { ago, api, errorText, clock, labels, type Overview, type Server as Machine } from '@/lib/api'
-import { filterDefaults, serverList, type NodeFilter, type NodeFilters } from '@/lib/serverList'
+import { cachedVersion, compareVersion, filterDefaults, fleetSummary, healthIssues, inventoryCsv, paired, serverList, versionLabels, type FleetFilter, type NodeFilter, type NodeFilters } from '@/lib/serverList'
+import NodeHealth from './NodeHealth.vue'
 import StatePill from './StatePill.vue'
 
 const props = defineProps<{ data: Overview }>()
@@ -23,11 +24,38 @@ const emit = defineEmits<{
 }>()
 const statuses = ['all','online','offline','pending','expired','revoked'] as const
 const tabLabels = {all:'当前分机',...labels}
-const list = computed(()=>serverList(props.data.nodes,filters.value))
+const cache = ref('')
+const probing = ref(false)
+const target = computed(()=>cache.value || props.data.version)
+const fleet = computed(()=>fleetSummary(props.data.nodes,target.value))
+const categories = { ...versionLabels, attention:'运行待检查' }
+const fleetVisible = computed(()=>['all','online','offline'].includes(filters.value.state))
+async function inspectCache() {
+  if (probing.value) return
+  probing.value=true
+  try { cache.value=await cachedVersion() } catch { cache.value='' }
+  finally { probing.value=false }
+}
+onMounted(inspectCache)
+function chooseFleet(key:FleetFilter) {
+  filters.value.fleet=filters.value.fleet===key?'all':key
+}
+const list = computed(()=>serverList(props.data.nodes,filters.value,target.value))
+const reportRows = computed(()=>list.value.visible.filter(paired))
+function exportReport() {
+  if (probing.value || !reportRows.value.length) return
+  const csv = inventoryCsv(reportRows.value,target.value)
+  const link = document.createElement('a')
+  const url = URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}))
+  link.href=url
+  link.download='ssh-tg-nodes-'+props.data.now+'.csv'
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(url),1000)
+}
 const counts = computed(()=>list.value.counts)
 const tabs = computed(()=>statuses.filter(tab=>tab==='all' || tab==='revoked' || counts.value.all || tab===filters.value.state))
 const archive = computed(()=>filters.value.state==='revoked')
-const filtered = computed(()=>!!filters.value.search || filters.value.group!=='all')
+const filtered = computed(()=>!!filters.value.search || filters.value.group!=='all' || filters.value.fleet!=='all')
 const teams = computed(()=>Array.from(new Set(props.data.nodes.map(n=>n.team).filter(Boolean))).sort())
 const page = defineModel<number>('page',{required:true})
 const lastSeenRevoked = computed(()=>props.data.nodes.filter(n=>n.status==='revoked').sort((a,b)=>(b.seen??0)-(a.seen??0)||b.id-a.id)[0])
@@ -42,6 +70,7 @@ watch(teams,values=>{
 function switchTo(state: NodeFilter) {
   if (archive.value !== (state==='revoked')) filters.value=filterDefaults(state)
   else filters.value.state=state
+  if (!fleetVisible.value) filters.value.fleet='all'
 }
 function waiting(node: Machine){return node.status==='pending'||node.status==='expired'}
 function heartbeat(node: Machine){
@@ -54,8 +83,10 @@ const saving=ref(false)
 const error=ref('')
 const notice=ref('')
 const rules=[{key:'login',title:'SSH 登录'},{key:'offline',title:'分机离线'},{key:'recovery',title:'恢复在线'}] as const
-function show(node:Machine) {
+const settings=ref(false)
+function show(node:Machine, edit=false) {
   error.value=notice.value=''
+  settings.value=edit || !paired(node)
   selected.value={...node}
 }
 async function save(){
@@ -79,6 +110,27 @@ async function save(){
         <Archive v-if="tab==='revoked'" class="size-4"/>
         {{tabLabels[tab]}}<span>{{counts[tab]}}</span>
       </button>
+    </div>
+    <div v-if="fleetVisible && (fleet.total || filters.fleet!=='all')" class="grid gap-3 border-b bg-muted/20 px-4 py-3">
+      <div class="flex flex-wrap items-center justify-between gap-1">
+        <strong class="text-sm font-medium">分机版本 · 全部已配对 {{fleet.total}} 台</strong>
+        <span class="text-xs text-muted-foreground">{{probing?'正在检查缓存…':(cache?'主控缓存 v':'未读取到缓存，参考主控 v')+target}}
+          <Button variant="ghost" size="icon-xs" aria-label="刷新版本基准" :disabled="probing" @click="inspectCache"><RotateCcw :class="{'animate-spin':probing}"/></Button>
+        </span>
+      </div>
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6" role="group" aria-label="按版本或运行状态筛选">
+        <button v-for="(title,key) in categories" :key="key" :aria-pressed="filters.fleet===key" class="flex items-center justify-between gap-1 rounded-md border bg-background px-3 py-2 text-xs text-muted-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:text-foreground" @click="chooseFleet(key)">
+          {{title}}<strong class="text-sm tabular-nums" :class="{'text-[var(--warn)]':(key==='older'||key==='attention') && fleet.counts[key]}">{{fleet.counts[key]}}</strong>
+        </button>
+        <Button variant="outline" class="h-auto min-h-9 text-xs" :disabled="probing || !reportRows.length" title="导出所有页中匹配的已配对分机 CSV" @click="exportReport">导出清单 · {{reportRows.length}} 台</Button>
+      </div>
+      <details v-if="fleet.versions.length" class="text-xs text-muted-foreground">
+        <summary class="cursor-pointer">查看版本分布 · {{fleet.versions.length}} 个版本<span v-if="filters.fleet.startsWith('v:')"> · 已选 v{{filters.fleet.slice(2)}}</span></summary>
+        <div class="mt-2 flex max-h-32 flex-wrap gap-2 overflow-auto">
+          <Button v-for="[v,count] in fleet.versions" :key="v" size="xs" :variant="filters.fleet==='v:'+v?'default':'outline'" :aria-pressed="filters.fleet==='v:'+v" @click="chooseFleet(`v:${v}`)">v{{v}} · {{count}} 台</Button>
+        </div>
+        <p class="mt-2 leading-5">以主控缓存为基准，不代表线上最新版。运行待检查统计在线分机的队列积压、组件缺失或服务异常。点击分机名称查看详情和升级步骤。</p>
+      </details>
     </div>
     <div v-if="counts[filters.state] || filtered" class="toolbar">
       <div class="search-box relative min-w-0">
@@ -130,11 +182,12 @@ async function save(){
           </TableCell>
           <TableCell class="system">
             <span class="block truncate" :title="node.os??undefined">{{node.os || '—'}}</span>
-            <small v-if="!waiting(node)" class="meta truncate">{{node.version?'v'+node.version:'版本未知'}}<span v-if="!archive && node.version && node.version!==data.version" :title="'主控 v'+data.version"> · 主控 v{{data.version}}</span></small>
+            <small v-if="!waiting(node)" class="meta truncate">{{node.version?'v'+node.version:'版本未知'}}<span v-if="!archive && compareVersion(node.version,target)==='older'" class="text-[var(--warn)]"> · 低于基准</span></small>
           </TableCell>
           <TableCell class="heartbeat" :title="node.seen?clock(node.seen)+'（北京时间）':undefined">
             <span :class="{'text-muted-foreground':archive||!node.seen}"><span v-if="node.seen" class="beat-label">心跳 · </span>{{heartbeat(node)}}</span>
             <small v-if="node.seen" class="meta">{{clock(node.seen).slice(5,16)}}</small>
+            <button v-if="healthIssues(node).length" class="text-xs text-[var(--warn)] underline underline-offset-2" :title="healthIssues(node).join(' · ')" @click="show(node)">运行待检查</button>
           </TableCell>
           <TableCell class="actions">
             <div class="actions-inner">
@@ -142,7 +195,7 @@ async function save(){
               <Button v-else size="sm" variant="ghost" @click="emit('logs',node.id)"><FileClock/>登录记录</Button>
               <Button v-if="archive" size="sm" variant="outline" @click="emit('edit','reconnect',node)"><RotateCcw/>重新接入</Button>
               <template v-else>
-                <Button size="sm" variant="outline" @click="show(node)"><Settings2/>设置</Button>
+                <Button size="sm" variant="outline" @click="show(node,true)"><Settings2/>设置</Button>
                 <DropdownMenu>
                   <DropdownMenuTrigger as-child><Button variant="ghost" size="icon-sm" :aria-label="node.name+' 的更多操作'"><Ellipsis/></Button></DropdownMenuTrigger>
                   <DropdownMenuContent align="end" class="w-44">
@@ -198,19 +251,23 @@ async function save(){
     </div>
   </Card>
   <Dialog :open="!!selected" @update:open="!$event && !saving && (selected=undefined)">
-    <DialogContent v-if="selected && current" class="max-h-[90dvh] min-w-0 grid-cols-1 gap-5 overflow-y-auto p-5 sm:max-w-[450px] sm:p-6" :show-close-button="!saving">
+    <DialogContent v-if="selected && current" class="max-h-[90dvh] min-w-0 grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto p-5 sm:max-w-[520px] sm:p-6" :show-close-button="!saving">
       <DialogHeader class="text-left">
         <DialogTitle class="flex min-w-0 items-center gap-2 pr-6"><span class="truncate">{{current.name}}</span><StatePill :status="current.status"/></DialogTitle>
         <DialogDescription>分机 #{{current.id}} · {{current.status==='revoked'?'历史信息':'分机详情与通知设置'}}</DialogDescription>
       </DialogHeader>
+      <div v-if="paired(current)" class="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1" role="group" aria-label="分机详情与设置">
+        <Button v-for="(label,i) in ['运行详情','分组与通知']" :key="label" size="sm" :variant="settings===!!i?'outline':'ghost'" :aria-pressed="settings===!!i" :disabled="saving" @click="settings=!!i">{{label}}</Button>
+      </div>
       <dl class="detail-list text-sm">
         <dt>主机名</dt><dd>{{current.hostname||'尚未接入'}}</dd>
         <dt>操作系统</dt><dd>{{current.os||'—'}}</dd>
         <dt>分机版本</dt><dd>{{current.version?'v'+current.version:'暂无上报'}} · 主控 v{{data.version}}</dd>
         <dt>最后心跳</dt><dd>{{current.seen?clock(current.seen)+'（北京时间）':heartbeat(current)}}</dd>
-        <template v-if="current.status==='revoked'"><dt>原分组</dt><dd>{{current.team||'未分组'}}</dd></template>
+        <template v-if="current.status==='revoked' || !settings"><dt>{{current.status==='revoked'?'原分组':'所属分组'}}</dt><dd>{{current.team||'未分组'}}</dd></template>
       </dl>
-      <template v-if="current.status==='revoked'">
+      <NodeHealth v-if="paired(current) && !settings" :node="current" :limit="data.queue_limit" :now="data.now" :target="target" :cached="!!cache" @logs="emit('logs',current.id)"/>
+      <template v-else-if="current.status==='revoked'">
         <p class="text-sm text-muted-foreground">旧凭据已失效，重新接入不会恢复旧身份。</p>
         <Button variant="outline" @click="selected=undefined">关闭</Button>
       </template>

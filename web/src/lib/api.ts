@@ -1,3 +1,17 @@
+import type { Summary } from './appScope'
+
+export type UnitState = 'active' | 'inactive' | 'failed' | 'unknown'
+export interface NodeHealth {
+  queued: number
+  evicted: number
+  cli: boolean | null
+  cert: boolean | null
+  helper: boolean | null
+  fail2ban: boolean | null
+  timer: UnitState
+  socket: UnitState
+  jail_service: UnitState
+}
 export type NodeState = 'online' | 'offline' | 'pending' | 'expired' | 'revoked'
 export interface Server {
   id: number
@@ -8,12 +22,19 @@ export interface Server {
   status: NodeState
   team: string
   version: string | null
+  previous_version: string | null
+  version_changed: number | null
+  health: NodeHealth | null
+  last_login: number | null
+  cert: Summary | null
+  cert_pending_until: number | null
   login: boolean
   offline: boolean
   recovery: boolean
 }
 export interface Overview {
   now: number
+  queue_limit: number
   public_url: string
   telegram_enabled: boolean
   online: number

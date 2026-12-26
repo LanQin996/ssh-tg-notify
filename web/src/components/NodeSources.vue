@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { launcherHash, nodeCommand } from '@/lib/nodeCommand'
+import { cachedVersion } from '@/lib/serverList'
 
 const props = defineProps<{ kind: 'ssh' | 'cert'; skipHardening?: boolean; pair?: string }>()
 const autoPair = ref(true)
@@ -22,11 +23,8 @@ const command = computed(() => nodeCommand(origin, props.kind, both.value, mode.
 async function inspect() {
   cache.value = '正在检查主控缓存…'
   try {
-    const r = await fetch('/api/v1/node-files/lanqin-node-version.txt', {
-      cache: 'no-store', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(5000),
-    })
-    const v = r.ok ? (await r.text()).trim() : ''
-    cache.value = /^\d+\.\d+\.\d+$/.test(v) ? '主控缓存 v' + v + ' · 分机将独立验签' : '缓存未就绪，请检查包、签名与版本文件'
+    const v = await cachedVersion()
+    cache.value = v ? '主控缓存 v' + v + ' · 分机将独立验签' : '缓存未就绪，请检查包、签名与版本文件'
   } catch { cache.value = '主控缓存不可达，请检查反向代理' }
 }
 onMounted(() => {

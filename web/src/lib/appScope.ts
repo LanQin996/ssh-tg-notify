@@ -56,7 +56,9 @@ export function scopeChanges(current: number[], draft: number[]) {
   }
 }
 
-export function certificateState(row: Summary, now: number): 'pending' | 'stale' | 'failed' | 'expiring' | 'synced' {
+export const certificateLabels = {pending:'等待同步',stale:'摘要过期',failed:'存在异常',expiring:'即将到期',synced:'已同步'}
+
+export function certificateState(row: Summary, now: number): keyof typeof certificateLabels {
   if (row.total === null) return 'pending'
   if (!row.updated || now - row.updated > 1800) return 'stale'
   if (row.failed) return 'failed'

@@ -1,3 +1,4 @@
+.gitattributes text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
 *.service text eol=lf
@@ -11,6 +12,7 @@ Dockerfile text eol=lf
 *.md text eol=lf
 *.vue text eol=lf
 *.ts text eol=lf
+*.mjs text eol=lf
 *.css text eol=lf
 *.html text eol=lf
 *.json text eol=lf
