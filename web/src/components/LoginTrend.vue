@@ -2,7 +2,7 @@
 import { computed, ref, useId } from 'vue'
 import { useElementSize } from '@vueuse/core'
 
-const props = defineProps<{ trend: number[]; now: number }>()
+const props = defineProps<{ trend: number[]; now: number; daily:boolean }>()
 const root = ref<HTMLElement>()
 const { width } = useElementSize(root, { width: 480, height: 210 })
 const fillId = useId()
@@ -30,7 +30,12 @@ const points = computed(() => {
   const { left, span, y } = scale.value
   const hour = Math.floor(props.now / 3600) + 8
   return props.trend.map((count, i) => {
-    const date = new Date((hour - last.value + i) * 3600000)
+    const date = new Date((hour + (i-last.value)*(props.daily?24:1)) * 3600000)
+    if (props.daily) return {
+      x:left+span*i/last.value, y:y(count), count,
+      label:`${date.getUTCMonth()+1}/${date.getUTCDate()}`,
+      time:`${date.getUTCMonth()+1}月${date.getUTCDate()}日`,
+    }
     const label = String(date.getUTCHours()).padStart(2, '0') + ':00'
     const time = `${date.getUTCMonth() + 1}月${date.getUTCDate()}日 ${label}`
     return { x: left + span * (last.value ? i / last.value : 1), y: y(count), label, time, count }
@@ -95,7 +100,7 @@ function navigate(event: KeyboardEvent) {
 
 <template>
   <div ref="root" class="trend-chart">
-    <div v-if="end" class="plot" role="slider" tabindex="0" aria-label="每小时 SSH 登录次数，北京时间"
+    <div v-if="end" class="plot" role="slider" tabindex="0" :aria-label="(daily?'每日':'每小时')+' SSH 登录次数，北京时间'"
       :aria-valuemin="0" :aria-valuemax="last" :aria-valuenow="selected ?? last"
       :aria-valuetext="(active ?? end).time + '，登录 ' + (active ?? end).count + ' 次'"
       @focus="selected ??= last" @blur="selected = null" @keydown="navigate"

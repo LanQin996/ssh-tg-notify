@@ -63,7 +63,9 @@ const host = computed(()=>data.value ? new URL(data.value.public_url).host : '')
 const servers = computed(()=>data.value?.nodes.filter(n=>n.status!=='revoked') ?? [])
 const offline = computed(()=>servers.value.filter(n=>n.status==='offline').length)
 const recent = computed(()=>[...servers.value].sort((a,b)=>(b.seen??0)-(a.seen??0)).slice(0,4))
-const sum = computed(()=>data.value?.trend.reduce((s,n)=>s+n,0) ?? 0)
+const daily = ref(false)
+const series = computed(()=>(daily.value ? data.value?.week : data.value?.trend) ?? [])
+const sum = computed(()=>series.value.reduce((s,n)=>s+n,0))
 let interval = 0
 let seq = 0
 async function refresh() {
@@ -197,14 +199,16 @@ onBeforeUnmount(() => {
                 <strong :class="{warn:data.waiting || data.status_waiting}">{{ data.waiting + (data.status_waiting ?? 0) }}</strong>
                 <p v-if="data.status_waiting === null">状态提醒暂不可用</p>
                 <p v-else-if="data.status_waiting">登录 {{ data.waiting }} · 上下线 {{ data.status_waiting }}</p>
-                <p v-else>{{data.waiting?'Telegram 自动重试中':'Telegram 队列已清空'}}</p>
+                <p v-else>{{data.waiting?'等待合并、投递或重试':'Telegram 队列已清空'}}</p>
               </button>
             </div>
             <div class="split-grid">
               <Card class="surface min-w-0 gap-0 py-0">
-                <div class="section-title"><h2>登录趋势</h2><span class="period">过去 24 小时</span></div>
+                <div class="section-title"><h2>登录趋势</h2><div class="flex gap-1" role="group" aria-label="趋势范围">
+                  <Button v-for="(name,i) in ['24 小时','近 7 天']" :key="name" size="xs" :aria-pressed="daily===!!i" :variant="daily===!!i?'secondary':'ghost'" @click="daily=!!i">{{name}}</Button>
+                </div></div>
                 <div class="chart-key"><i/>SSH 登录 <b>{{ sum.toLocaleString() }}</b> 次<span>UTC+8</span></div>
-                <div class="px-5 pt-1 pb-5"><LoginTrend :trend="data.trend" :now="data.now"/></div>
+                <div class="px-5 pt-1 pb-5"><LoginTrend :key="Number(daily)" :trend="series" :daily="daily" :now="data.now"/></div>
               </Card>
               <Card class="surface min-w-0 gap-0 py-0">
                 <div class="section-title"><h2>分机状态</h2><Button variant="ghost" class="view-all" size="sm" @click="go('nodes')">查看全部 <ArrowRight/></Button></div>

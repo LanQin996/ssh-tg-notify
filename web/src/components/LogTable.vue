@@ -12,22 +12,23 @@ import { api, clock, errorText, methods, type Login, type Logs, type Server } fr
 const props = defineProps<{ days: number; compact: boolean; servers: Server[]; revision: number; serverId: string; delivery: string }>()
 const emit = defineEmits<{ more: [] }>()
 const limit = computed(() => props.compact ? 5 : 12)
-const defaults = () => ({ node: 'all', user: '', ip: '', days: String(props.days), delivery: 'all' })
+const defaults = () => ({ node: 'all', user: '', ip: '', days: String(props.days), delivery: 'all', flagged:'' })
 const exporting=ref(false)
 const filters = reactive(defaults())
 const applied = ref(defaults())
 const page = ref(1)
-const records = ref<Logs>({ total: 0, items: [] })
+const records = ref<Logs>({ total: 0, items: [], flagged:0, ips:0, users:0 })
 const pages = computed(() => Math.max(1, Math.ceil(records.value.total / limit.value)))
 const busy = ref(false)
 const error = ref('')
 const selected = ref<Login>()
-const deliveryLabel = (row: Login) => row.skipped ? '仅记录' : row.sent ? '已发送' : '待发送'
+const deliveryLabel = (row: Login) => row.quiet ? '免打扰' : (row.merged_into ? '合并·' : '')+(row.skipped ? '仅记录' : row.sent ? '已发送' : '待发送')
 let seq = 0
 function reset() { Object.assign(filters, defaults()); apply() }
 function apply() { page.value=1; applied.value = { ...filters }; void load() }
 function query() {
   const params = new URLSearchParams({ page: String(page.value), limit: String(limit.value) })
+  if(props.compact) params.set('summary','false')
   for (const [field, val] of Object.entries(applied.value)) {
     if (val.trim() && (val !== 'all' || field==='user')) params.set(field, val.trim())
   }
@@ -43,8 +44,8 @@ async function download(){
   try{
     const snapshot=await api<Logs>('logs?export=true&'+query())
     if(snapshot.total>10000)throw Error('单次最多导出 10,000 条，请缩小筛选范围。')
-    const lines=snapshot.items.map(row=>[row.name,row.user,row.ip,row.port,row.method,clock(row.occurred),deliveryLabel(row)].map(csv).join(','))
-    const url=URL.createObjectURL(new Blob(['\ufeff分机,用户,IP,端口,认证方式,北京时间,Telegram 投递\r\n', lines.join('\r\n')],{type:'text/csv;charset=utf-8'}))
+    const lines=snapshot.items.map(row=>[row.id,row.name,row.user,row.ip,row.port,row.method,clock(row.occurred),deliveryLabel(row),row.reason,row.merged_into??''].map(csv).join(','))
+    const url=URL.createObjectURL(new Blob(['\ufeff编号,分机,用户,IP,端口,认证方式,北京时间,Telegram 投递,异常原因,合并至编号\r\n', lines.join('\r\n')],{type:'text/csv;charset=utf-8'}))
     const link=document.createElement('a'); link.href=url;link.download='ssh-logins.csv';link.click()
     setTimeout(()=>URL.revokeObjectURL(url),1000)
   }catch(e){error.value=errorText(e)}finally{exporting.value=false}
@@ -93,6 +94,10 @@ function zone(seconds: number) {
         <SelectContent><SelectItem value="all">全部投递</SelectItem><SelectItem value="sent">已发送</SelectItem><SelectItem value="pending">待发送</SelectItem><SelectItem value="skipped">仅记录</SelectItem></SelectContent>
       </Select>
       <div class="flex gap-2"><Button :disabled="busy"><Search />查询</Button><Button type="button" aria-label="重置筛选" title="重置筛选" variant="outline" size="icon" @click="reset"><RotateCcw /></Button></div>
+      <div class="col-span-full flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
+        <label class="flex cursor-pointer items-center gap-2 text-foreground"><input v-model="filters.flagged" type="checkbox" true-value="true" false-value="" @change="apply"/>只看异常登录</label>
+        <span role="status">匹配 {{records.total}} 条 · {{records.users}} 个用户 · {{records.ips}} 个 IP · <strong :class="{'text-destructive':records.flagged}">{{records.flagged}} 条异常</strong></span>
+      </div>
     </form>
     <p v-if="error" role="alert" class="flex items-center gap-2 px-5 pb-4 text-sm text-destructive"><X class="size-4"/>{{ error }}<Button variant="outline" size="sm" @click="load">重试</Button></p>
     <Table :aria-busy="busy" class="log-table">
@@ -102,7 +107,7 @@ function zone(seconds: number) {
       </TableRow></TableHeader>
       <TableBody>
         <TableRow v-for="row in records.items" :key="row.id" class="click-row" tabindex="0" @click="selected=row" @keydown.enter="selected=row">
-          <TableCell><span class="block max-w-[170px] truncate font-medium">{{ row.name }}</span><small class="cell-sub sm:hidden">{{ row.user }}</small></TableCell>
+          <TableCell><span class="block max-w-[170px] truncate font-medium">{{ row.name }}</span><small v-if="row.reason" :title="row.reason" class="block max-w-[150px] truncate text-xs text-destructive">异常 · {{row.reason}}</small><small class="cell-sub sm:hidden">{{ row.user }}</small></TableCell>
           <TableCell class="hidden sm:table-cell"><span class="user-tag">{{ row.user }}</span></TableCell>
           <TableCell><span class="ip-address" :title="row.ip">{{ row.ip }}</span><small class="cell-sub md:hidden">{{ clock(row.occurred).slice(5) }}</small></TableCell>
           <TableCell class="hidden lg:table-cell"><span class="flex items-center gap-1.5 text-muted-foreground"><component :is="row.method==='publickey'?KeyRound:LockKeyhole" class="size-[14px]"/>{{ methods[row.method] ?? row.method }}</span></TableCell>
@@ -126,6 +131,8 @@ function zone(seconds: number) {
         <dt>认证方式</dt><dd>{{ methods[selected.method] ?? selected.method }}</dd>
         <dt>服务器时间</dt><dd>{{ clock(selected.occurred, selected.offset) }}<br>{{ zone(selected.offset) }}</dd>
         <dt>通知状态</dt><dd>{{ deliveryLabel(selected) }}</dd>
+        <template v-if="selected.reason"><dt>异常原因</dt><dd class="text-destructive">{{selected.reason}}</dd></template>
+        <template v-if="selected.merged_into"><dt>合并至</dt><dd>记录 #{{selected.merged_into}}</dd></template>
       </dl>
     </DialogContent>
   </Dialog>

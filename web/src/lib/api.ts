@@ -47,6 +47,7 @@ export interface Overview {
   days: number
   version: string
   trend: number[]
+  week: number[]
   nodes: Server[]
 }
 export interface Login {
@@ -61,8 +62,11 @@ export interface Login {
   offset: number
   sent: boolean
   skipped: boolean
+  reason: string
+  quiet: boolean
+  merged_into: number | null
 }
-export interface Logs { total: number; items: Login[] }
+export interface Logs { total: number; items: Login[]; flagged:number|null; ips:number|null; users:number|null }
 export interface Pair {
   id: number
   code: string
@@ -82,6 +86,18 @@ export interface Settings {
   protect_content: boolean
   status_alerts: boolean
   login_alerts: boolean
+  login_rules: {
+    new_ip:boolean
+    new_user:boolean
+    root_password:boolean
+    multiple_ips:boolean
+    trusted:string
+    merge_minutes:number
+    quiet_start:number
+    quiet_end:number
+    unusual_start:number
+    unusual_end:number
+  }
   offline_alerts: boolean
   recovery_alerts: boolean
   channels: string[]

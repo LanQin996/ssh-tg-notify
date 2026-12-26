@@ -4,11 +4,13 @@ import { Bot, Radio, Send, SlidersHorizontal } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { rate, reportPath, resultLabel, type Attempt, type ChannelStats } from '@/lib/delivery'
 import { api, clock, errorText } from '@/lib/api'
 interface Info {
   state:string; username:string|null; configured:boolean; paused:boolean; admin_id:number; chat_id:string
   checked:number|null; last:number|null; issue:number|null; channels:string[]; extra_pending:number
-  events:{at:number;channel:string;kind:string;node:number|null;code:number;due:number|null}[]
+  events:Attempt[]; stats:ChannelStats[]; more:boolean
 }
 const props=defineProps<{revision:number}>()
 const emit=defineEmits<{updated:[];rules:[]}>()
@@ -19,16 +21,47 @@ const error=ref('')
 const success=ref('')
 const code=ref('')
 const form=reactive({bot_token:'',admin_id:'',chat_id:''})
+const page=ref(1)
+const filters=reactive({channel:'',kind:'',node:'',failed:''})
+const selected=ref<{channel:string;id?:number}>()
+const confirmCode=ref('')
+const operationError=ref('')
+const loading=ref(false)
+function open(channel:string,id?:number) {
+  confirmCode.value=operationError.value=''
+  selected.value={channel,id}
+}
+async function perform(){
+  const op=selected.value
+  if(!op || busy.value || !/^\d{6}$/.test(confirmCode.value))return
+  busy.value=true
+  error.value=success.value=operationError.value=''
+  try{
+    const result=await api<{code:number}>('bot',op.id
+      ? {action:'retry',code:confirmCode.value,history_id:op.id}
+      : {action:'test_channel',code:confirmCode.value,channel:op.channel})
+    selected.value=undefined
+    if(op.id)success.value='已将投递 #'+op.id+' 提前到下一轮处理，实际结果请查看投递记录。'
+    else if(result.code>=200&&result.code<300)success.value=op.channel+' 测试消息已投递。'
+    else error.value=op.channel+' 测试失败：'+resultLabel(result.code)
+    await load()
+  }catch(e){operationError.value=errorText(e)}
+  finally{busy.value=false;confirmCode.value=''}
+}
 let revision=0
 async function load(){
   const id=++revision
+  loading.value=true
   try {
-    const data=await api<Info>('bot')
+    const data=await api<Info>(reportPath(filters,page.value))
     if(id!==revision)return
     if(!info.value)editing.value=!data.configured
     info.value=data
-  }catch(e){error.value=errorText(e)}
+  }catch(e){if(id===revision)error.value=errorText(e)}
+  finally{if(id===revision)loading.value=false}
 }
+function move(next:number){page.value=next;void load()}
+watch(filters,()=>move(1))
 watch(()=>props.revision,load,{immediate:true})
 function edit(value:boolean){
   form.bot_token='';form.admin_id=String(info.value?.admin_id||'');form.chat_id=info.value?.chat_id||''
@@ -80,19 +113,61 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
         <Card class="surface min-w-0 gap-0 py-0">
           <div class="section-title"><h2 class="flex items-center gap-2"><Radio class="size-5 text-primary"/>扩展通知渠道</h2></div>
           <div class="grid gap-4 border-t p-5">
-            <div v-for="name in ['Webhook','Bark','Email']" :key="name" class="flex items-center justify-between"><strong class="font-medium">{{name==='Email'?'邮件 · Resend':name}}</strong><span class="text-xs text-muted-foreground">{{info.channels.includes(name)?'已配置目标':'未配置目标'}}</span></div>
+            <div v-for="name in ['Webhook','Bark','Email']" :key="name" class="flex flex-wrap items-center justify-between gap-2">
+              <strong class="font-medium">{{name==='Email'?'邮件 · Resend':name}}</strong>
+              <div class="flex items-center gap-2"><span class="text-xs text-muted-foreground">{{info.channels.includes(name)?'已配置目标':'未配置目标'}}</span>
+                <Button size="xs" variant="outline" :aria-label="'测试 '+name" :disabled="busy||!info.channels.includes(name)" @click="open(name)">测试</Button>
+              </div>
+            </div>
             <p class="text-xs leading-5 text-muted-foreground">目标在主控的 /etc/ssh-tg/channels.json 配置。扩展渠道独立投递，待发送 {{info.extra_pending}} 条。全局规则和单机规则同时开启时才会发送。</p>
             <Button variant="outline" @click="emit('rules')"><SlidersHorizontal/>通知规则与渠道开关</Button>
           </div>
         </Card>
       </div>
       <Card class="surface min-w-0 gap-0 overflow-hidden py-0">
-        <div class="section-title"><h2>投递记录</h2><span class="text-xs text-muted-foreground">最近 100 次 · 北京时间</span></div>
-        <div class="overflow-x-auto"><table class="w-full whitespace-nowrap text-left text-sm"><thead><tr><th>时间</th><th>渠道</th><th>类型</th><th>结果</th><th>当次重试计划</th></tr></thead>
-          <tbody><tr v-for="(item,i) in info.events" :key="i"><td>{{clock(item.at)}}</td><td>{{item.channel}}</td><td>{{item.kind}} {{item.node?'#'+item.node:''}}</td><td :class="item.code>=200&&item.code<300?'text-primary':'text-destructive'">{{item.code>=200&&item.code<300?'已投递':item.code?'状态码 '+item.code:'网络异常'}}</td><td>{{item.due?clock(item.due):'—'}}</td></tr></tbody></table></div>
-        <div v-if="!info.events.length" class="empty-state">暂无投递记录</div>
+        <div class="section-title"><h2>投递记录</h2><span class="text-xs text-muted-foreground">北京时间</span></div>
+        <div v-if="info.stats.length" class="grid gap-2 px-5 pb-4">
+          <span class="text-xs text-muted-foreground">过去 24 小时 · 成功次数 / 投递尝试次数，含重试，不含测试</span>
+          <div class="grid grid-cols-2 gap-2 lg:grid-cols-4">
+            <button v-for="s in info.stats" :key="s.channel" class="grid gap-1 rounded-lg border p-3 text-left text-xs hover:bg-muted" :aria-pressed="filters.channel===s.channel" @click="filters.channel=filters.channel===s.channel?'':s.channel">
+              <span>{{s.channel}}</span><strong class="text-lg tabular-nums">{{rate(s)}}</strong><span class="text-muted-foreground">{{s.success}} / {{s.total}} 次</span>
+            </button>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2 px-5 pb-4 sm:grid-cols-4">
+          <select v-model="filters.channel" aria-label="渠道筛选"><option value="">全部渠道</option><option v-for="n in ['Telegram','Webhook','Bark','Email']" :key="n">{{n}}</option></select>
+          <select v-model="filters.kind" aria-label="类型筛选"><option value="">全部类型</option><option v-for="n in ['登录','上下线','离线','恢复','证书','测试']" :key="n">{{n}}</option></select>
+          <select v-model="filters.failed" aria-label="投递结果"><option value="">全部结果</option><option value="false">已投递</option><option value="true">失败</option></select>
+          <Input :model-value="filters.node" placeholder="分机 ID" aria-label="分机 ID" inputmode="numeric" @update:model-value="v=>filters.node=String(v).replace(/\D/g,'').replace(/^0+/,'').slice(0,15)"/>
+        </div>
+        <div class="overflow-x-auto"><table class="w-full whitespace-nowrap text-left text-sm" :aria-busy="loading"><thead><tr><th>时间</th><th>渠道 / 类型</th><th>尝试</th><th>结果</th><th>当次重试计划</th><th>操作</th></tr></thead>
+          <tbody><tr v-for="item in info.events" :key="item.id">
+            <td>{{clock(item.at)}}<small class="cell-sub">#{{item.id}}</small></td>
+            <td>{{item.channel}}<small class="cell-sub">{{item.kind}} {{item.node?'· 分机 #'+item.node:''}}</small></td>
+            <td>{{item.attempt?'第 '+item.attempt+' 次':'—'}}</td>
+            <td :class="item.code>=200&&item.code<300?'text-primary':'text-destructive'">{{resultLabel(item.code)}}</td>
+            <td>{{item.due?clock(item.due):'—'}}</td>
+            <td><Button v-if="item.retryable" size="xs" variant="outline" :disabled="busy||loading" @click="open(item.channel,item.id)">提前重试</Button><span v-else>—</span></td>
+          </tr></tbody></table></div>
+        <div v-if="!info.events.length" class="empty-state">暂无匹配的投递记录</div>
+        <div class="page-controls"><span>第 {{page}} 页</span><div class="flex gap-2">
+          <Button size="sm" variant="outline" :disabled="loading||page<=1" @click="move(page-1)">上一页</Button>
+          <Button size="sm" variant="outline" :disabled="loading||!info.more" @click="move(page+1)">下一页</Button>
+        </div></div>
       </Card>
+      <Dialog :open="!!selected" @update:open="!$event&&!busy&&(selected=undefined)">
+        <DialogContent v-if="selected" class="sm:max-w-md" :show-close-button="!busy">
+          <DialogHeader><DialogTitle>{{selected.id?'提前重试 #'+selected.id:'测试 '+selected.channel}}</DialogTitle>
+            <DialogDescription>{{selected.id?'仅提前当前待重试任务，不会重新创建已取消的消息。':'向主控已配置的 '+selected.channel+' 目标发送一条真实测试消息，不会开启或关闭该渠道。'}}</DialogDescription>
+          </DialogHeader>
+          <form class="grid gap-3" @submit.prevent="perform">
+            <Input v-model.trim="confirmCode" aria-label="确认动态码" placeholder="新的 6 位动态码" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required :disabled="busy"/>
+            <p v-if="operationError" role="alert" class="text-sm text-destructive">{{operationError}}</p>
+            <Button :disabled="busy||confirmCode.length!==6">{{busy?'处理中…':selected.id?'确认提前重试':'发送测试消息'}}</Button>
+          </form>
+        </DialogContent>
+      </Dialog>
     </template>
   </div>
 </template>
-<style scoped>label{display:grid;gap:8px;font-weight:500}th,td{padding:12px 20px;border-top:1px solid var(--line)}th{color:var(--muted-foreground);font-size:12px;font-weight:500}</style>
+<style scoped>label{display:grid;gap:8px;font-weight:500}select{min-width:0;border:1px solid var(--input);border-radius:6px;background:var(--background);padding:6px 9px}th,td{padding:12px 16px;border-top:1px solid var(--line)}th{color:var(--muted-foreground);font-size:12px;font-weight:500}</style>
