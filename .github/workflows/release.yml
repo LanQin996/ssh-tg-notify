@@ -3,6 +3,10 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
+    # Tags can restore default-branch caches, but not a previous tag's cache.
+    # GitHub ignores paths for tags. Main only primes caches; it never publishes.
+    branches: [main]
+    paths: ['.github/workflows/release.yml', 'Cargo.lock', '**/Cargo.toml', 'web/package-lock.json']
   pull_request:
 permissions:
   contents: read
@@ -12,12 +16,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        task: [verify, release]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
         include:
           - { runner: ubuntu-24.04, arch: x86_64 }
           - { runner: ubuntu-24.04-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
     env:
       ARCH: ${{ matrix.arch }}
+      TASK: ${{ matrix.task }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      # Keep size optimization and stripping, but avoid whole-program LTO on five binaries.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
     steps:
       - uses: actions/checkout@v4
       - name: Check release tag against the workspace version
@@ -33,21 +45,51 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Build Vue and shadcn-vue single-file panel
+      - name: Prepare Rust, system packages and embedded web panel in parallel
+        id: prep
+        shell: bash
         run: |
-          npm ci --prefix web
-          npm run build --prefix web
-          test -s web/dist/index.html
-      - name: Prepare stable Rust and musl
-        run: |
+          test "$(uname -m)" = "$ARCH"
+          (
+            npm ci --prefer-offline --no-fund --prefix web
+            npm run build --prefix web
+            test -s web/dist/index.html
+          ) & panel=$!
+          (
+            if [[ $TASK == release ]]; then packages=(musl-tools); else packages=(shellcheck nginx-light); fi
+            if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            fi
+          ) & apt=$!
           rustup update stable --no-self-update
           rustup default stable
-          test "$(uname -m)" = "$ARCH"
-          rustup target add "$ARCH-unknown-linux-musl"
-          rustup component add rustfmt clippy
-          sudo apt-get update
-          sudo apt-get install -y musl-tools shellcheck nginx-light
+          if [[ $TASK == release ]]; then
+            rustup target add "$ARCH-unknown-linux-musl"
+          else
+            rustup component add rustfmt clippy
+          fi
+          wait "$panel"
+          wait "$apt"
+          # Exclude workspace version bumps; use locked external packages and the exact compiler.
+          fingerprint=$( { rustc -vV; python3 - <<'PY'
+          import tomllib
+          for pkg in tomllib.load(open('Cargo.lock', 'rb'))['package']:
+              if 'source' in pkg:
+                  print(pkg)
+          PY
+          } | sha256sum )
+          echo "key=rust-v1-$ARCH-$TASK-${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: deps
+        with:
+          key: ${{ steps.prep.outputs.key }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
       - name: Verify
+        if: matrix.task == 'verify'
         run: |
           shellcheck --version
           shellcheck deploy/node-install.sh deploy/lanqin-bootstrap.sh install.sh docker-hub.sh deploy/package.sh deploy/package-docker.sh
@@ -64,6 +106,7 @@ jobs:
           python3 -B tests/test_image.py
           python3 -B tests/test_nginx.py
       - name: Build and smoke-test native static binaries
+        if: matrix.task == 'release'
         run: |
           export CC_aarch64_unknown_linux_musl=musl-gcc
           cargo build --release --locked --workspace --target "$ARCH-unknown-linux-musl"
@@ -84,10 +127,30 @@ jobs:
             cp dist/rust/{install.sh,lanqin-node-version.txt,lanqin-bootstrap.sh} dist/upload/
           fi
       - uses: actions/upload-artifact@v4
+        if: matrix.task == 'release' && !(github.event_name == 'push' && github.ref_type == 'branch')
         with:
           name: compiled-node-assets-${{ matrix.arch }}
           path: dist/upload/
+          compression-level: 0
           if-no-files-found: error
+      - name: Remove workspace outputs before saving dependencies
+        if: github.ref == 'refs/heads/main' && steps.deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          members=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')
+          test -n "$members"
+          opts=()
+          if [[ $TASK == release ]]; then opts=(--release --target "$ARCH-unknown-linux-musl"); fi
+          while read -r member; do opts+=(-p "$member"); done <<< "$members"
+          cargo clean "${opts[@]}"
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.deps.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.prep.outputs.key }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
 
   # Fresh runner, no checkout and no execution of code from the artifact.
   sign:
@@ -191,6 +254,7 @@ jobs:
         with:
           name: linux-release
           path: dist/rust/
+          compression-level: 0
           if-no-files-found: error
   publish-image:
     needs: package

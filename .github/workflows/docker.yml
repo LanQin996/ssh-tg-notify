@@ -62,13 +62,17 @@ jobs:
               tags+=(latest)
             fi
             sources=()
+            pushes=()
             for platform in amd64 arm64; do
               test "$(docker image inspect -f '{{.Architecture}}' "hub:$platform")" = "$platform"
               ref="$image:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$platform"
               docker tag "hub:$platform" "$ref"
-              docker push "$ref"
+              docker push "$ref" &
+              pushes+=("$!")
               sources+=("$ref")
             done
+            # Do not create the manifest if either upload failed.
+            for pid in "${pushes[@]}"; do wait "$pid"; done
             flags=()
             for tag in "${tags[@]}"; do flags+=(-t "$image:$tag"); done
             docker buildx imagetools create "${flags[@]}" "${sources[@]}"
