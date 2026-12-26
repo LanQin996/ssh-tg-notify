@@ -1,5 +1,6 @@
 //! Local operator interface. No daemon, remote commands or shell prompts.
 mod components;
+mod diagnostics;
 mod maintenance;
 mod menu;
 mod pairing;
@@ -53,7 +54,11 @@ enum Action {
         lines: u16,
     },
     /// 检查服务、SSH 配置与本机证书，不执行同步
-    Doctor,
+    Doctor {
+        /// 输出脱敏 JSON 报告，不输出主机名、地址、日志或命令原文
+        #[arg(long)]
+        json: bool,
+    },
     /// 本机组件管理：查看、补装、修复或校验
     #[command(subcommand)]
     Components(components::Operation),
@@ -266,43 +271,6 @@ fn show(unit: &str) -> Result<()> {
     require_unit(unit)?;
     run(fixed(CTL).args(["show","--no-pager","--property=Id,ActiveState,SubState,Result,ExecMainStatus,ExecMainExitTimestamp,NextElapseUSecMonotonic",unit]))
 }
-fn doctor() -> Result<()> {
-    let mut failed = false;
-    let mut test = |name: &str, ok: bool| {
-        println!("{}  {name}", if ok { "[通过]" } else { "[异常]" });
-        failed |= !ok;
-    };
-    test("分机组件已安装", installed(SSH) || installed(TIMER));
-    if installed(SSH) {
-        test("SSH 监控服务", state(SSH) == "active");
-        test(
-            "SSH 监控配置",
-            run(fixed("/usr/local/bin/ssh-tg-agent").arg("check")).is_ok(),
-        )
-    }
-    if installed(TIMER) {
-        test("证书定时器", state(TIMER) == "active");
-        test("Helper 套接字", state(SOCKET) == "active");
-        test(
-            "证书配对配置",
-            Path::new("/var/lib/lanqin-cert/agent.json").is_file(),
-        );
-        test(
-            "同步服务无失败记录",
-            matches!(state(CERT).as_str(), "active" | "inactive" | "activating"),
-        );
-        test(
-            "证书与本地 HTTPS 入口",
-            run(fixed(HELPER).arg("check")).is_ok(),
-        )
-    }
-    test(
-        "独立发行签名",
-        maintenance::verified(Path::new(maintenance::CACHE)).is_ok(),
-    );
-    ensure!(!failed, "请检查异常项");
-    Ok(())
-}
 fn execute(action: Action, yes: bool) -> Result<()> {
     match action {
         Action::PairRequest { associate } => return pairing::request(associate),
@@ -323,7 +291,7 @@ fn execute(action: Action, yes: bool) -> Result<()> {
         _ => require_root()?,
     }
     match action {
-        Action::Doctor => doctor(),
+        Action::Doctor { json } => diagnostics::doctor(json),
         Action::Components(op) => components::execute(op, yes),
         Action::Logs { module, lines } => {
             let mut c = fixed("/usr/bin/journalctl");

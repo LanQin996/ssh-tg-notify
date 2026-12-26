@@ -5,7 +5,11 @@ type Items = &'static [(&'static str, &'static str)];
 const PAGES: &[(&str, Items)] = &[
     (
         "状态与自检",
-        &[("查看运行状态", "status"), ("执行本机自检", "doctor")],
+        &[
+            ("查看运行状态", "status"),
+            ("执行本机自检", "doctor"),
+            ("脱敏诊断报告", "doctor --json"),
+        ],
     ),
     (
         "SSH 登录监控",
