@@ -11,6 +11,31 @@ pub const LOOPBACK: &str = "http://127.0.0.1:8787";
 pub const DAY: i64 = 86_400;
 pub const RETENTION: i64 = 30 * DAY;
 pub const HEARTBEAT: u64 = 60;
+pub const QUEUE_LIMIT: usize = 1000;
+
+/// Optional heartbeat metadata. Keep the original Host JSON unchanged for older Hubs.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UnitState {
+    Active,
+    Inactive,
+    Failed,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct NodeHealth {
+    pub queued: u16,
+    pub evicted: u32,
+    pub cli: Option<bool>,
+    pub cert: Option<bool>,
+    pub helper: Option<bool>,
+    pub fail2ban: Option<bool>,
+    pub timer: UnitState,
+    pub socket: UnitState,
+    pub jail_service: UnitState,
+}
 
 pub fn now() -> i64 {
     Utc::now().timestamp()

@@ -42,6 +42,80 @@ fn register(conn: &Connection, name: &str) -> Grant {
 }
 
 #[tokio::test]
+async fn heartbeat_inventory_is_optional_scoped_and_independent_of_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub.db");
+    let mut c = database::open(&path)?;
+    let grant = register(&c, "edge");
+    register(&c, "other");
+    c.execute(
+        "INSERT INTO node_policy(node,version) VALUES(1,'1.11.6')",
+        [],
+    )?;
+    let event = login();
+    nodes::ingest(&mut c, &sha256(&grant.credential), &event, false)?;
+    let backup = snapshots::create(&c)?;
+    drop(c);
+    let db = database::Db::new(database::open(&path)?);
+    let base = serve_test(
+        api::router(db.clone()).merge(ui::router(db.clone(), "https://test.example".into())),
+    )
+    .await;
+    let client = http_client()?;
+    let read = || async {
+        client
+            .get(format!("{base}/ui-api/overview"))
+            .send()
+            .await?
+            .json::<Value>()
+            .await
+    };
+    assert_eq!(read().await?["nodes"][0]["version"], "1.11.6");
+    let beat = || {
+        client
+            .post(format!("{base}/api/v1/heartbeat"))
+            .bearer_auth(&grant.credential)
+            .header("x-agent-version", "1.12.0")
+            .json(&host())
+    };
+    let mut health = json!({"queued":12,"evicted":3,"cli":true,"cert":true,"helper":true,
+        "fail2ban":null,"timer":"active","socket":"failed","jail_service":"unknown"});
+    assert_eq!(
+        beat()
+            .header("x-agent-health", health.to_string())
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let data = read().await?;
+    let node = &data["nodes"][0];
+    assert_eq!(node["health"], health);
+    assert_eq!(node["previous_version"], "1.11.6");
+    assert!(node["version_changed"].is_number());
+    assert_eq!(node["last_login"], event.occurred_at);
+    assert!(data["nodes"][1]["health"].is_null());
+    db.run(move |c| snapshots::restore(c, &backup)).await?;
+    assert_eq!(read().await?["nodes"][0]["version"], "1.12.0");
+    health["queued"] = json!(1001);
+    assert_eq!(
+        beat()
+            .header("x-agent-health", health.to_string())
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let data = read().await?;
+    assert!(data["nodes"][0]["health"].is_null());
+    assert_eq!(data["nodes"][0]["previous_version"], "1.11.6");
+    assert_eq!(beat().send().await?.status(), 200);
+    db.run(|c| nodes::revoke(c, 1)).await?;
+    assert_eq!(beat().send().await?.status(), 401);
+    Ok(())
+}
+
+#[tokio::test]
 async fn console_profile_uses_explicit_replacements_and_never_returns_tokens() -> Result<()> {
     let mut c = memory();
     let mut cfg =

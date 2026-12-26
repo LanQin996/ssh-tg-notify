@@ -1,4 +1,5 @@
 //! SSH login journal agent.
+mod health;
 mod journal;
 mod parser;
 mod queue;
@@ -55,7 +56,7 @@ async fn main() -> Result<()> {
         tokio::try_join!(
             journal::watch(&queue),
             report::drain(&client, &cfg, &queue),
-            report::heartbeats(&client, &cfg)
+            report::heartbeats(&client, &cfg, &queue)
         )?;
     }
     Ok(())

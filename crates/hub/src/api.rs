@@ -5,7 +5,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
-use ssh_tg_common::{Ack, Enroll, Event, Grant, Host, RETENTION, hex_id, now, sha256};
+use ssh_tg_common::{
+    Ack, Enroll, Event, Grant, Host, NodeHealth, QUEUE_LIMIT, RETENTION, hex_id, now, sha256,
+};
 
 type ApiResult<T> = Result<Json<T>, StatusCode>;
 
@@ -75,16 +77,28 @@ async fn heartbeat(
                     .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
         })
         .map(str::to_owned);
+    // Optional and bounded: an older Agent or a proxy dropping the header
+    // must not break heartbeat acknowledgement or leave stale health displayed.
+    let health = headers
+        .get("x-agent-health")
+        .filter(|v| v.len() <= 512)
+        .and_then(|v| serde_json::from_slice::<NodeHealth>(v.as_bytes()).ok())
+        .filter(|h| usize::from(h.queued) <= QUEUE_LIMIT)
+        .and_then(|h| serde_json::to_string(&h).ok());
     if !db
         .run(move |conn| {
             let accepted = nodes::heartbeat(conn, &digest, &host, notify)?;
             if accepted {
                 conn.execute(
-                    "INSERT INTO node_policy(node,version)
-                     SELECT id,? FROM nodes WHERE secret_hash=? AND revoked=0
-                     ON CONFLICT(node) DO UPDATE SET version=excluded.version
-                     WHERE version IS NOT excluded.version",
-                    rusqlite::params![version, digest],
+                    "INSERT INTO node_observation(node,version,health)
+                     SELECT id,?1,?2 FROM nodes WHERE secret_hash=?3 AND revoked=0
+                     ON CONFLICT(node) DO UPDATE SET
+                       previous=CASE WHEN version IS NOT excluded.version THEN version ELSE previous END,
+                       changed=CASE WHEN version IS excluded.version THEN changed
+                                    WHEN version IS NOT NULL AND excluded.version IS NOT NULL THEN ?4 END,
+                       version=excluded.version,health=excluded.health
+                     WHERE version IS NOT excluded.version OR health IS NOT excluded.health",
+                    rusqlite::params![version, health, digest, now()],
                 )?;
             }
             Ok(accepted)

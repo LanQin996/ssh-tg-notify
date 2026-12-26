@@ -23,6 +23,11 @@ pub fn open(path: &Path) -> Result<Connection> {
             UNIQUE(node,event_id)
         );
         CREATE INDEX IF NOT EXISTS login_time ON logins(occurred);
+        CREATE INDEX IF NOT EXISTS login_node_time ON logins(node,occurred);
+        CREATE TABLE IF NOT EXISTS node_observation (
+            node INTEGER PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+            version TEXT, previous TEXT, changed INTEGER, health TEXT
+        );
         CREATE INDEX IF NOT EXISTS pending ON logins(due,seq) WHERE sent IS NULL;
         CREATE TABLE IF NOT EXISTS routes (
             scope TEXT NOT NULL, mid INTEGER NOT NULL, visitor INTEGER NOT NULL,
@@ -49,6 +54,13 @@ pub fn open(path: &Path) -> Result<Connection> {
     crate::settings::init(&db)?;
     crate::presence::init(&db)?;
     crate::control::init(&db)?;
+    // Migrate the previous version once per node, without changing the legacy
+    // policy schema used by snapshots. Observations are not restored as settings.
+    db.execute(
+        "INSERT OR IGNORE INTO node_observation(node,version)
+         SELECT node,version FROM node_policy WHERE version IS NOT NULL",
+        [],
+    )?;
     crate::apps::init(&db)?;
     Ok(db)
 }

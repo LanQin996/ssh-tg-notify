@@ -96,11 +96,17 @@ fn snapshot(
     let mut total = 0;
     let mut list = Vec::new();
     let mut stmt = tx.prepare(
-        "SELECT id,name,hostname,os,seen,revoked,secret_hash IS NOT NULL,expires,
-         COALESCE(p.team,''),COALESCE(p.login,1),COALESCE(p.offline,1),COALESCE(p.recovery,1),p.version
-         FROM nodes LEFT JOIN node_policy p ON p.node=nodes.id ORDER BY id",
+        "SELECT n.id,n.name,n.hostname,n.os,n.seen,n.revoked,n.secret_hash IS NOT NULL,n.expires,
+         COALESCE(p.team,''),COALESCE(p.login,1),COALESCE(p.offline,1),COALESCE(p.recovery,1),
+         o.version,o.previous,o.changed,o.health,
+         (SELECT max(occurred) FROM logins WHERE node=n.id),
+         s.node,s.total,s.expiring,s.failed,s.seen,s.updated,r.expires
+         FROM nodes n LEFT JOIN node_policy p ON p.node=n.id
+         LEFT JOIN node_observation o ON o.node=n.id
+         LEFT JOIN cert_scope s ON s.node=n.id
+         LEFT JOIN cert_requests r ON r.node=n.id AND r.expires>?1 ORDER BY n.id",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([at])?;
     while let Some(r) = rows.next()? {
         let seen: Option<i64> = r.get(4)?;
         let status = if r.get::<_, bool>(5)? {
@@ -120,11 +126,26 @@ fn snapshot(
         };
         online += i64::from(status == "online");
         total += i64::from(status != "revoked");
+        let health = r
+            .get::<_, Option<String>>(15)?
+            .and_then(|raw| serde_json::from_str::<ssh_tg_common::NodeHealth>(&raw).ok());
+        let cert = if let Some(id) = r.get::<_, Option<i64>>(17)? {
+            Some(json!({
+                "id":id, "total":r.get::<_,Option<i64>>(18)?,
+                "expiring":r.get::<_,Option<i64>>(19)?, "failed":r.get::<_,Option<i64>>(20)?,
+                "seen":r.get::<_,Option<i64>>(21)?, "updated":r.get::<_,Option<i64>>(22)?
+            }))
+        } else {
+            None
+        };
         list.push(json!({
             "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
             "hostname": r.get::<_, Option<String>>(2)?, "os": r.get::<_, Option<String>>(3)?,
             "seen": seen, "status": status, "team":r.get::<_,String>(8)?,
-            "login":r.get::<_,bool>(9)?,"offline":r.get::<_,bool>(10)?,"recovery":r.get::<_,bool>(11)?,"version":r.get::<_,Option<String>>(12)?
+            "login":r.get::<_,bool>(9)?,"offline":r.get::<_,bool>(10)?,"recovery":r.get::<_,bool>(11)?,
+            "version":r.get::<_,Option<String>>(12)?, "previous_version":r.get::<_,Option<String>>(13)?,
+            "version_changed":r.get::<_,Option<i64>>(14)?, "health":health,
+            "last_login":r.get::<_,Option<i64>>(16)?, "cert":cert, "cert_pending_until":r.get::<_,Option<i64>>(23)?
         }));
     }
     let midnight = at - (at + 8 * 3600).rem_euclid(DAY);
@@ -149,6 +170,7 @@ fn snapshot(
     }
     Ok(json!({
         "now": at, "public_url": public_url, "online": online, "total": total,
+        "queue_limit":ssh_tg_common::QUEUE_LIMIT,
         "telegram_enabled": telegram_enabled,
         "ips":ips,"active":active,"days":crate::control::days(&tx)?,"version":env!("CARGO_PKG_VERSION"),
         "waiting": waiting, "status_waiting":status_waiting, "today": today, "trend": trend, "nodes": list

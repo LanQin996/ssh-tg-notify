@@ -1,10 +1,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use ssh_tg_common::{AgentConfig, Event, now, read_json, write_json};
+use ssh_tg_common::{AgentConfig, Event, QUEUE_LIMIT as LIMIT, now, read_json, write_json};
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf};
 use tokio::sync::Notify;
-
-const LIMIT: usize = 1000;
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -13,6 +11,8 @@ struct Snapshot {
     started_at: i64,
     cursor: Option<String>,
     events: VecDeque<Event>,
+    #[serde(default)]
+    evicted: u32,
 }
 
 /// On the single-thread executor, only synchronous commits borrow the snapshot.
@@ -34,6 +34,7 @@ impl Queue {
                 started_at: now(),
                 cursor: None,
                 events: VecDeque::new(),
+                evicted: 0,
             };
             write_json(&path, &s)?;
             s
@@ -64,6 +65,7 @@ impl Queue {
         }
         if s.events.len() >= LIMIT {
             s.events.pop_front();
+            s.evicted = s.evicted.saturating_add(1);
             eprintln!("分机队列达到 {LIMIT} 条，已淘汰最旧事件");
         }
         s.cursor = Some(cursor);
@@ -71,6 +73,11 @@ impl Queue {
         write_json(&self.path, &*s)?;
         self.ready.notify_one();
         Ok(())
+    }
+
+    pub fn stats(&self) -> (u16, u32) {
+        let s = self.snapshot.borrow();
+        (s.events.len().min(LIMIT) as u16, s.evicted)
     }
 
     pub fn front(&self) -> Option<Event> {
@@ -102,6 +109,11 @@ mod tests {
             credential: "private".into(),
         };
         let q = Queue::open(path.clone(), &cfg).unwrap();
+        assert_eq!(q.stats(), (0, 0));
+        let mut legacy: serde_json::Value = read_json(&path).unwrap();
+        legacy.as_object_mut().unwrap().remove("evicted");
+        write_json(&path, &legacy).unwrap();
+        assert_eq!(Queue::open(path.clone(), &cfg).unwrap().stats(), (0, 0));
         let event = |i: usize| Event {
             id: sha256(i.to_string()),
             occurred_at: now(),
@@ -119,9 +131,11 @@ mod tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
         q.snapshot.borrow_mut().events.extend((1..LIMIT).map(event));
         q.push("def".into(), event(LIMIT)).unwrap();
+        assert_eq!(Queue::open(path.clone(), &cfg).unwrap().stats(), (1000, 1));
         q.finish(&event(0).id).unwrap();
         assert_eq!(q.front().unwrap().id, event(1).id);
         q.finish(&event(1).id).unwrap();
+        assert_eq!(q.stats(), (999, 1));
         assert_eq!(
             Queue::open(path.clone(), &cfg).unwrap().front().unwrap().id,
             event(2).id

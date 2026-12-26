@@ -57,14 +57,22 @@ enum Delivery {
     Retry,
 }
 
-async fn post(client: &Client, cfg: &AgentConfig, path: &str, body: &impl Serialize) -> Delivery {
-    let response = client
+async fn post(
+    client: &Client,
+    cfg: &AgentConfig,
+    path: &str,
+    body: &impl Serialize,
+    health: Option<String>,
+) -> Delivery {
+    let mut request = client
         .post(format!("{}/api/v1/{path}", cfg.hub_url))
         .header("X-Agent-Version", env!("CARGO_PKG_VERSION"))
         .bearer_auth(&cfg.credential)
-        .json(body)
-        .send()
-        .await;
+        .json(body);
+    if let Some(value) = health {
+        request = request.header("X-Agent-Health", value);
+    }
+    let response = request.send().await;
     let Ok(response) = response else {
         eprintln!("{path}: 无法连接总控，稍后重试");
         return Delivery::Retry;
@@ -81,12 +89,20 @@ async fn post(client: &Client, cfg: &AgentConfig, path: &str, body: &impl Serial
     Delivery::Retry
 }
 
-pub async fn heartbeats(client: &Client, cfg: &AgentConfig) -> Result<()> {
+pub async fn heartbeats(client: &Client, cfg: &AgentConfig, queue: &Queue) -> Result<()> {
     let mut timer = interval(Duration::from_secs(HEARTBEAT));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
-        post(client, cfg, "heartbeat", &host()).await;
+        let health = crate::health::collect(queue).await;
+        post(
+            client,
+            cfg,
+            "heartbeat",
+            &host(),
+            serde_json::to_string(&health).ok(),
+        )
+        .await;
     }
 }
 
@@ -104,7 +120,7 @@ pub async fn drain(client: &Client, cfg: &AgentConfig, queue: &Queue) -> Result<
             queue.finish(&event.id)?;
             continue;
         }
-        match post(client, cfg, "events", &event).await {
+        match post(client, cfg, "events", &event, None).await {
             Delivery::Confirmed => {
                 queue.finish(&event.id)?;
                 delay = 1;
