@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
 
 pub fn open(path: &Path) -> Result<Connection> {
-    let db = Connection::open(path).context("打开总控 SQLite 数据库失败")?;
+    let mut db = Connection::open(path).context("打开总控 SQLite 数据库失败")?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
@@ -62,6 +62,12 @@ pub fn open(path: &Path) -> Result<Connection> {
         [],
     )?;
     crate::apps::init(&db)?;
+    // The CLI may open the database while the Hub is starting. Serialize the
+    // column checks and ALTER statements so the migration only runs once.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::login_rules::init(&tx)?;
+    crate::delivery::init(&tx)?;
+    tx.commit()?;
     Ok(db)
 }
 
@@ -149,7 +155,9 @@ pub struct Pending {
 
 pub fn next_pending(db: &mut Connection) -> Result<Option<Pending>> {
     let row = db.query_row(
-        "SELECT l.seq,l.attempts,n.name,l.username,l.ip,l.port,l.method,l.occurred,l.utc_offset
+        "SELECT l.seq,l.attempts,n.name,l.username,l.ip,l.port,l.method,l.occurred,l.utc_offset,
+            (SELECT reason FROM login_notes WHERE seq=l.seq),
+            (SELECT count(*) FROM login_notes WHERE leader=l.seq)
             FROM logins l JOIN nodes n ON n.id=l.node
             WHERE l.sent IS NULL AND l.due<=?1 AND l.occurred>=?2 ORDER BY l.due,l.seq LIMIT 1",
         params![now(), now() - RETENTION],
@@ -166,11 +174,19 @@ pub fn next_pending(db: &mut Connection) -> Result<Option<Pending>> {
                 other => other,
             };
             let date = timestamp(r.get(7)?, r.get(8)?);
-            let message = format!(
+            let mut message = format!(
                 "🔐 SSH 登录成功\n━━━━━━━━━━━━━━━━━━\n\
                  🖥 服务器：{name}\n👤 登录用户：{user}\n🌐 来源 IP：{ip}\n\
                  🔌 来源端口：{port}\n🔑 认证方式：{method}\n🕐 登录时间：{date}\n━━━━━━━━━━━━━━━━━━"
             );
+            let reason: Option<String> = r.get(9)?;
+            let extra: i64 = r.get(10)?;
+            if let Some(reason) = reason.filter(|s| !s.is_empty()) {
+                message.insert_str(0,&format!("⚠️ 异常登录提醒：{reason}\n"));
+            }
+            if extra > 0 {
+                message.push_str(&format!("\n同源登录共 {} 次，以上为首条记录",extra+1));
+            }
             Ok(Pending { seq: r.get(0)?, attempts: r.get(1)?, message })
         },
     ).optional()?;

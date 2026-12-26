@@ -42,6 +42,175 @@ fn register(conn: &Connection, name: &str) -> Grant {
 }
 
 #[tokio::test]
+async fn login_rules_distinguish_trust_root_quiet_and_history() -> Result<()> {
+    let mut c = memory();
+    let key = sha256(&register(&c, "node").credential);
+    let rules = login_rules::Rules {
+        root_password: true,
+        new_ip: true,
+        new_user: true,
+        quiet_start: 22,
+        quiet_end: 7,
+        merge_minutes: 10,
+        trusted: "2001:db8::/32\n192.0.2.1".into(),
+        ..Default::default()
+    };
+    let prefs = settings::Settings {
+        login_rules: rules.clone(),
+        ..Default::default()
+    };
+    settings::save(&mut c, &prefs)?;
+    let root = Event {
+        user: "root".into(),
+        method: "password".into(),
+        ..login()
+    };
+    assert_eq!(nodes::ingest(&mut c, &key, &root, true)?, Some(true));
+    assert_eq!(nodes::ingest(&mut c, &key, &root, true)?, Some(false));
+    let job = database::next_pending(&mut c)?.unwrap();
+    assert!(job.message.contains("root 密码登录") && job.message.contains("首次出现的用户"));
+    assert!(!job.message.contains("首次出现的 IP"));
+    database::record_delivery(&c, job.seq, None)?;
+    let ordinary = Event {
+        id: sha256("next"),
+        user: "root".into(),
+        ..login()
+    };
+    let night = 15 * 3600; // 23:00 in UTC+8.
+    login_rules::store(&c, 1, &ordinary, &rules, true, true, night)?;
+    assert!(database::next_pending(&mut c)?.is_none());
+    let url = serve_test(ui::router(
+        database::Db::new(c),
+        "https://test.example".into(),
+    ))
+    .await;
+    let logs = |params: &str| {
+        http_client()
+            .unwrap()
+            .get(format!("{url}/ui-api/logs?{params}"))
+            .send()
+    };
+    let filtered = logs("flagged=true").await?.json::<Value>().await?;
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["flagged"], 1);
+    assert_eq!(filtered["users"], 1);
+    assert_eq!(filtered["ips"], 1);
+    assert!(
+        filtered["items"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("root")
+    );
+    let quiet = logs("delivery=skipped").await?.json::<Value>().await?;
+    assert_eq!(quiet["items"][0]["quiet"], true);
+    Ok(())
+}
+
+#[test]
+fn many_sources_skip_trusted_ips_and_restored_flags_follow_event_identity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = database::open(&dir.path().join("hub.db"))?;
+    let key = sha256(&register(&c, "edge").credential);
+    let rules = login_rules::Rules {
+        multiple_ips: true,
+        trusted: "192.0.2.0/24".into(),
+        ..Default::default()
+    };
+    settings::save(
+        &mut c,
+        &settings::Settings {
+            login_rules: rules,
+            ..Default::default()
+        },
+    )?;
+    let at = now();
+    let addresses = ["198.51.100.1", "192.0.2.1", "198.51.100.2", "198.51.100.3"];
+    for (n, addr) in addresses.iter().enumerate() {
+        let event = Event {
+            id: sha256(addr),
+            ip: addr.parse()?,
+            occurred_at: at - 3 + n as i64,
+            ..login()
+        };
+        nodes::ingest(&mut c, &key, &event, true)?;
+    }
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM login_notes WHERE reason<>''",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    let backup = snapshots::create(&c)?;
+    c.execute("DELETE FROM logins", [])?;
+    c.execute(
+        "INSERT INTO logins(seq,node,event_id,occurred,utc_offset,username,ip,port,method,sent)
+        VALUES(4,1,'unrelated',unixepoch(),0,'alice','::1',22,'password',0)",
+        [],
+    )?;
+    snapshots::restore(&mut c, &backup)?;
+    let restored: String = c.query_row(
+        "SELECT ip FROM logins JOIN login_notes USING(seq)
+        WHERE reason LIKE '%10 分钟%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(restored, addresses[3]);
+    assert!(database::next_pending(&mut c)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn login_batches_are_bounded_idempotent_and_keep_all_rows() -> Result<()> {
+    let c = memory();
+    register(&c, "node");
+    c.execute("INSERT INTO active_channels VALUES('Bark')", [])?;
+    let rules = login_rules::Rules {
+        merge_minutes: 5,
+        ..Default::default()
+    };
+    let start = now() - 300;
+    let add = |id: &str, seconds: i64| {
+        login_rules::store(
+            &c,
+            1,
+            &Event {
+                id: sha256(id),
+                ..login()
+            },
+            &rules,
+            true,
+            true,
+            start + seconds,
+        )
+    };
+    assert!(add("one", 0)?);
+    assert!(add("two", 299)?);
+    assert!(!add("two", 299)?);
+    assert!(add("three", 300)?);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM logins", [], |r| r.get::<_, i64>(0))?,
+        3
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM channel_queue", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    c.execute("DELETE FROM channel_queue", [])?;
+    assert!(add("another", 301)?);
+    let mut c = c;
+    assert!(
+        database::next_pending(&mut c)?
+            .unwrap()
+            .message
+            .contains("共 2 次")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn heartbeat_inventory_is_optional_scoped_and_independent_of_snapshots() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("hub.db");
@@ -128,7 +297,7 @@ async fn console_profile_uses_explicit_replacements_and_never_returns_tokens() -
     control::save_bot(&mut c, &bot, Some("test_bot".into()))?;
     assert!(control::profile(&c, &cfg, false)?.telegram_enabled());
     control::track(&c, "poll", 409)?;
-    let status = control::status(&c, &bot)?;
+    let status = control::status(&c, &bot, &Default::default())?;
     assert!(!status.to_string().contains(&bot.bot_token));
     assert_eq!(status["state"], "轮询冲突");
     bot.paused = true;

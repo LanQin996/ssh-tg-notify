@@ -1,7 +1,7 @@
 //! Private console APIs. Only numeric delivery results and non-secret settings leave this module.
 use super::*;
 use crate::{bot::Telegram, control, snapshots};
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use rusqlite::params;
 use serde_json::Value;
 
@@ -58,17 +58,25 @@ fn response(result: Result<Value>) -> Response {
         ),
     }
 }
-async fn bot_info(State(p): State<Shared>) -> Response {
+async fn bot_info(
+    State(p): State<Shared>,
+    Query(filter): Query<crate::delivery::Filter>,
+) -> Response {
+    if !filter.valid() {
+        return invalid("投递记录筛选参数不正确");
+    }
     let Some(cfg) = p.db.profile.clone() else {
         return internal();
     };
-    response(p.db.run(move |c| control::status(c, &cfg)).await)
+    response(p.db.run(move |c| control::status(c, &cfg, &filter)).await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 #[derive(Default)]
 struct BotRequest {
     action: String,
+    channel: String,
+    history_id: i64,
     code: String,
     bot_token: String,
     admin_id: String,
@@ -84,6 +92,40 @@ async fn bot_action(
     let Ok(_guard) = p.db.control_lock.try_lock() else {
         return limited();
     };
+    if input.action == "retry" {
+        if !step(&p, &input.code).await {
+            return otp_error();
+        }
+        if p.db
+            .run(move |c| crate::delivery::retry(c, input.history_id))
+            .await
+            .is_err()
+        {
+            return invalid("任务已处理、已取消或不允许提前重试，请刷新记录。");
+        }
+        p.db.ready.notify_one();
+        return Json(json!({"ok":true})).into_response();
+    }
+    if input.action == "test_channel" {
+        let channel = input.channel;
+        if !crate::channels::available().contains(&channel.as_str()) {
+            return invalid("请先在主控配置该通知渠道");
+        }
+        if !step(&p, &input.code).await {
+            return otp_error();
+        }
+        let result = crate::channels::test(&channel).await.unwrap_or(0);
+        return response(
+            p.db.run(move |c| {
+                let tx = c.transaction()?;
+                control::audit(&tx, &format!("测试 {channel}"), None)?;
+                control::history(&tx, &channel, "测试", result, None, None, None)?;
+                tx.commit()?;
+                Ok(json!({"code":result}))
+            })
+            .await,
+        );
+    }
     let Some(base) = p.db.profile.as_deref() else {
         return internal();
     };
@@ -144,7 +186,7 @@ async fn bot_action(
                 reload.notify_one();
             }
             if input.action != "pause" {
-                control::history(c, "Telegram", "测试", 200, None, None)?;
+                control::history(c, "Telegram", "测试", 200, None, None, None)?;
             }
             Ok(json!({"ok":true,"username":username}))
         })

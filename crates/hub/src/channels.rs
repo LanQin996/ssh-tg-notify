@@ -131,26 +131,35 @@ async fn send(client: &reqwest::Client, name: &str, kind: &str, at: i64, body: &
     }
     status
 }
+pub async fn test(channel: &str) -> Result<u16> {
+    let client = http_client()?;
+    Ok(send(&client, channel, "测试", now(), "SSH-TG 通知渠道测试").await)
+}
+
 pub async fn worker(db: Db, channel: &'static str) -> Result<()> {
     let client = http_client()?;
     loop {
         let item = db.run(move |c| {
             let row = c.query_row(
-                "SELECT seq,node,kind,at,body,attempts FROM channel_queue q
+                "SELECT seq,node,kind,at,body,attempts,
+                    (SELECT count(*) FROM login_notes WHERE leader=q.login_seq) FROM channel_queue q
                  WHERE channel=? AND due<=? AND NOT EXISTS(
                     SELECT 1 FROM channel_queue older WHERE older.channel=q.channel
                     AND older.node=q.node AND older.seq<q.seq AND older.kind<>'登录' AND q.kind<>'登录')
                  ORDER BY seq LIMIT 1",
                 params![channel,now()],
                 |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,
-                        r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,u32>(5)?))
+                        r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,u32>(5)?,r.get::<_,i64>(6)?))
             ).optional()?;
             Ok(row)
         }).await?;
-        let Some((seq, node, kind, at, body, attempts)) = item else {
+        let Some((seq, node, kind, at, mut body, attempts, extra)) = item else {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         };
+        if extra > 0 {
+            body.push_str(&format!(" · 同源登录共 {} 次", extra + 1));
+        }
         let code = send(&client, channel, &kind, at, &body).await;
         let retry = (!(200..300).contains(&code)).then_some(5u64 << attempts.min(7));
         db.run(move |c| {
@@ -163,7 +172,15 @@ pub async fn worker(db: Db, channel: &'static str) -> Result<()> {
             } else {
                 tx.execute("DELETE FROM channel_queue WHERE seq=?", [seq])?;
             }
-            crate::control::history(&tx, channel, &kind, code, retry, Some(node))?;
+            crate::control::history(
+                &tx,
+                channel,
+                &kind,
+                code,
+                retry,
+                Some(node),
+                Some((seq.to_string(), attempts + 1)),
+            )?;
             tx.commit()?;
             Ok(())
         })

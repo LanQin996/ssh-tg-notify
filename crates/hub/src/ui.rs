@@ -168,12 +168,20 @@ fn snapshot(
     while let Some(r) = rows.next()? {
         trend[r.get::<_, usize>(0)?] = r.get(1)?;
     }
+    let mut week = [0_i64; 7];
+    let mut daily = tx.prepare(
+        "SELECT (occurred-?1)/86400,count(*) FROM logins WHERE occurred BETWEEN ?1 AND ?2 GROUP BY 1"
+    )?;
+    let mut dates = daily.query([midnight - 6 * DAY, at])?;
+    while let Some(r) = dates.next()? {
+        week[r.get::<_, usize>(0)?] = r.get(1)?;
+    }
     Ok(json!({
         "now": at, "public_url": public_url, "online": online, "total": total,
         "queue_limit":ssh_tg_common::QUEUE_LIMIT,
         "telegram_enabled": telegram_enabled,
         "ips":ips,"active":active,"days":crate::control::days(&tx)?,"version":env!("CARGO_PKG_VERSION"),
-        "waiting": waiting, "status_waiting":status_waiting, "today": today, "trend": trend, "nodes": list
+        "waiting": waiting, "status_waiting":status_waiting, "today": today, "trend": trend, "week":week, "nodes": list
     }))
 }
 
@@ -195,6 +203,8 @@ struct Filters {
     page: Option<u32>,
     limit: Option<u16>,
     delivery: Option<Delivery>,
+    flagged: Option<bool>,
+    summary: Option<bool>,
     export: Option<bool>,
 }
 
@@ -221,25 +231,37 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
         i64::from(page - 1) * i64::from(limit)
     };
     let ip = f.ip.map(|v| v.to_string());
+    let sent = "(CASE WHEN a.leader IS NULL THEN l.sent ELSE parent.sent END)";
     let delivery = match f.delivery {
-        Some(Delivery::Sent) => "l.sent > 0",
-        Some(Delivery::Pending) => "l.sent IS NULL",
-        Some(Delivery::Skipped) => "l.sent = 0",
-        None => "1",
+        Some(Delivery::Sent) => format!("{sent} > 0"),
+        Some(Delivery::Pending) => format!("{sent} IS NULL"),
+        Some(Delivery::Skipped) => format!("{sent} = 0"),
+        None => "1".to_owned(),
     };
     ui.db
         .run(move |db| {
             let tx = db.transaction()?;
             let after = now() - i64::from(days) * DAY;
+            let risk = if f.flagged.unwrap_or(false) { "a.reason<>''" } else { "1" };
             let filter = format!(
-                "FROM logins l JOIN nodes n ON n.id=l.node WHERE l.occurred>=?1
+                "FROM logins l JOIN nodes n ON n.id=l.node
+             LEFT JOIN login_notes a ON a.seq=l.seq LEFT JOIN logins parent ON parent.seq=a.leader
+             WHERE l.occurred>=?1
             AND (?2 IS NULL OR l.node=?2) AND (?3 IS NULL OR l.username=?3)
-            AND (?4 IS NULL OR l.ip=?4) AND {delivery}"
+             AND (?4 IS NULL OR l.ip=?4) AND {risk} AND {delivery}"
             );
-            let total: i64 = tx.query_row(
-                &format!("SELECT count(*) {filter}"),
+            // The overview refreshes frequently and only needs the latest few
+            // rows. Do not count distinct addresses across months on every tick.
+            let summary = !exporting && f.summary.unwrap_or(true);
+            let counts = if summary {
+                "count(*),count(NULLIF(a.reason,'')),count(DISTINCT l.username),count(DISTINCT l.ip)"
+            } else {
+                "count(*),NULL,NULL,NULL"
+            };
+            let (total,flagged,users,ips):(i64,Option<i64>,Option<i64>,Option<i64>) = tx.query_row(
+                &format!("SELECT {counts} {filter}"),
                 params![after, f.node, f.user, ip],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
             )?;
             if exporting && total > 10000 {
                 return Ok(json!({"total":total,"items":[]}));
@@ -249,7 +271,8 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
             }
             let mut stmt = tx.prepare(&format!(
                 "SELECT l.seq,l.node,n.name,l.username,l.ip,l.port,l.method,l.occurred,
-             l.utc_offset,l.sent {filter}
+             l.utc_offset,{sent},
+             COALESCE(a.reason,''),COALESCE(a.quiet,0),a.leader {filter}
              ORDER BY l.occurred DESC,l.seq DESC LIMIT ?5 OFFSET ?6"
             ))?;
             let mut rows = stmt.query(params![after, f.node, f.user, ip, limit, skip])?;
@@ -262,13 +285,14 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
                     "ip": r.get::<_, String>(4)?, "port": r.get::<_, u16>(5)?,
                     "method": r.get::<_, String>(6)?, "occurred": r.get::<_, i64>(7)?,
                     "offset": r.get::<_, i32>(8)?, "sent": sent.is_some_and(|t| t > 0),
-                    "skipped": sent == Some(0)
+                    "skipped": sent == Some(0),"reason":r.get::<_,String>(10)?,
+                    "quiet":r.get::<_,bool>(11)?,"merged_into":r.get::<_,Option<i64>>(12)?
                 }));
             }
             drop(rows);
             drop(stmt);
             tx.commit()?;
-            Ok(json!({"total":total,"items":items}))
+            Ok(json!({"total":total,"items":items,"flagged":flagged,"users":users,"ips":ips}))
         })
         .await
         .map(Json)
@@ -467,6 +491,8 @@ mod tests {
         assert_eq!(data["trend"][0], 1);
         assert_eq!(data["trend"][22], 1);
         assert_eq!(data["trend"][23], 2);
+        assert_eq!(data["week"][6], 2);
+        assert_eq!(data["week"][5], 3);
         for (idx, status) in ["online", "offline", "pending", "expired", "revoked"]
             .iter()
             .enumerate()

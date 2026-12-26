@@ -137,6 +137,7 @@ pub fn history(
     code: u16,
     retry: Option<u64>,
     node: Option<i64>,
+    job: Option<(String, u32)>,
 ) -> Result<()> {
     c.execute(
         "INSERT INTO delivery_history(at,channel,kind,code,due,node) VALUES(?,?,?,?,?,?)",
@@ -149,9 +150,15 @@ pub fn history(
             node
         ],
     )?;
+    if let Some((key, attempt)) = job {
+        c.execute(
+            "INSERT INTO delivery_attempt(history,attempt,item) VALUES(?,?,?)",
+            params![c.last_insert_rowid(), attempt, retry.map(|_| key)],
+        )?;
+    }
     Ok(())
 }
-pub fn status(c: &Connection, cfg: &Config) -> Result<Value> {
+pub fn status(c: &Connection, cfg: &Config, filter: &crate::delivery::Filter) -> Result<Value> {
     let username: Option<String> = c.query_row("SELECT username FROM console", [], |r| r.get(0))?;
     let issue: Option<i64> = c
         .query_row(
@@ -177,20 +184,8 @@ pub fn status(c: &Connection, cfg: &Config) -> Result<Value> {
             None => "运行正常",
         }
     };
-    let mut stmt = c.prepare(
-        "SELECT at,channel,kind,code,due,node FROM delivery_history ORDER BY seq DESC LIMIT 100",
-    )?;
-    let events = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "at": r.get::<_,i64>(0)?, "channel":r.get::<_,String>(1)?,
-                "kind":r.get::<_,String>(2)?, "code":r.get::<_,i64>(3)?,
-                "due":r.get::<_,Option<i64>>(4)?, "node":r.get::<_,Option<i64>>(5)?
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let pending: i64 = c.query_row("SELECT count(*) FROM channel_queue", [], |r| r.get(0))?;
-    Ok(
-        json!({"state":state,"username":username,"configured":!cfg.bot_token.is_empty(),"paused":cfg.paused,"admin_id":cfg.admin_id,"chat_id":cfg.chat_id,"checked":checked,"last":last,"issue":issue,"events":events,"extra_pending":pending,"channels":crate::channels::available()}),
-    )
+    let mut info = json!({"state":state,"username":username,"configured":!cfg.bot_token.is_empty(),"paused":cfg.paused,"admin_id":cfg.admin_id,"chat_id":cfg.chat_id,"checked":checked,"last":last,"issue":issue,"extra_pending":pending,"channels":crate::channels::available()});
+    crate::delivery::report(c, filter, &mut info)?;
+    Ok(info)
 }

@@ -113,7 +113,8 @@ pub fn ingest(
         )
         .optional()?;
     let Some(id) = id else { return Ok(None) };
-    let enabled = crate::settings::load(&tx).unwrap_or_default().login_alerts
+    let prefs = crate::settings::load(&tx).unwrap_or_default();
+    let enabled = prefs.login_alerts
         && tx.query_row(
             "SELECT COALESCE((SELECT login FROM node_policy WHERE node=?),1)",
             [id],
@@ -122,28 +123,10 @@ pub fn ingest(
     if event.occurred_at < now() - crate::control::days(&tx)? * ssh_tg_common::DAY {
         return Ok(Some(false));
     }
-    let inserted = tx.execute(
-        "INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(node,event_id) DO NOTHING",
-        params![
-            id,
-            event.id,
-            event.occurred_at,
-            event.offset_seconds,
-            event.user,
-            event.ip.to_string(),
-            event.port,
-            event.method,
-            (!(notify && enabled)).then_some(0)
-        ],
-    )?;
-    if enabled && inserted == 1 {
-        tx.execute("INSERT INTO channel_queue(channel,node,kind,at,body)
-            SELECT channel,id,'登录',?,name||' · SSH 登录：'||?||' · '||?||' · '||? FROM nodes CROSS JOIN active_channels WHERE id=?",
-            params![event.occurred_at,event.user,event.ip.to_string(),event.method,id])?;
-    }
+    let inserted =
+        crate::login_rules::store(&tx, id, event, &prefs.login_rules, enabled, notify, now())?;
     tx.commit()?;
-    Ok(Some(inserted == 1))
+    Ok(Some(inserted))
 }
 
 pub fn list(db: &Connection, id: Option<i64>) -> Result<()> {

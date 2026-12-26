@@ -132,6 +132,57 @@ async fn signed_in(db: Db) -> Result<(Browser, String)> {
 }
 
 #[tokio::test]
+async fn delivery_filters_and_retry_use_the_live_job_and_a_fresh_otp() -> Result<()> {
+    let mut db = db();
+    db.profile = Some(Arc::new(crate::config::Config::from_input(
+        &b"https://notify.example.org\n123:test\n42\n42\nhub\n"[..],
+        None,
+    )?));
+    db.run(|c|{
+        c.execute_batch("INSERT INTO nodes(id,name,secret_hash) VALUES(1,'edge','private');
+            INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method,attempts,due)
+              VALUES(1,'test-job',unixepoch(),0,'alice','::1',22,'password',1,unixepoch()+90);")?;
+        crate::control::history(c,"Telegram","登录",500,Some(90),Some(1),Some(("test-job".into(),1)))?;
+        crate::control::history(c,"Telegram","测试",200,None,None,None)?;
+        Ok(())
+    }).await?;
+    let (web, cookie) = signed_in(db.clone()).await?;
+    let report = || {
+        web.get("/ui-api/bot?failed=true&channel=Telegram&node=1&page=1")
+            .header(header::COOKIE, &cookie)
+            .send()
+    };
+    let data = report().await?.json::<Value>().await?;
+    assert_eq!(data["events"].as_array().unwrap().len(), 1);
+    assert_eq!(data["events"][0]["retryable"], true);
+    assert_eq!(data["stats"][0]["total"], 1);
+    assert!(!data.to_string().contains("test-job"));
+    let retry = |code: &str| {
+        web.post("/ui-api/bot")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"action":"retry","history_id":1,"code":code}))
+            .send()
+    };
+    assert_eq!(retry("").await?.status(), 403);
+    let code = otp().generate(now() as u64);
+    assert_eq!(retry(&code).await?.status(), 200);
+    assert_eq!(retry(&code).await?.status(), 403);
+    assert!(db.run(database::next_pending).await?.is_some());
+    assert_eq!(
+        report().await?.json::<Value>().await?["events"][0]["retryable"],
+        false
+    );
+    let invalid = web
+        .post("/ui-api/bot")
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"action":"test_channel","channel":"unknown"}))
+        .send()
+        .await?;
+    assert_eq!(invalid.status(), 400);
+    Ok(())
+}
+
+#[tokio::test]
 async fn snapshot_delete_requires_a_fresh_code_and_is_audited() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let c = database::open(&dir.path().join("hub.db"))?;

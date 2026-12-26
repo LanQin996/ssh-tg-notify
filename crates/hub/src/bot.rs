@@ -4,6 +4,7 @@ use crate::{
     presence,
 };
 use anyhow::{Result, anyhow, ensure};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use ssh_tg_common::http_client;
 use std::time::Duration;
@@ -222,7 +223,23 @@ pub async fn deliver(
                     Source::Presence => presence::record_delivery(&tx, item.seq, retry)?,
                 }
                 crate::control::track(&tx, "send", code)?;
-                crate::control::history(&tx, "Telegram", kind, code, retry, node)?;
+                let key = match source {
+                    Source::Login => tx
+                        .query_row("SELECT event_id FROM logins WHERE seq=?", [item.seq], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?,
+                    Source::Presence => Some(item.seq.to_string()),
+                };
+                crate::control::history(
+                    &tx,
+                    "Telegram",
+                    kind,
+                    code,
+                    retry,
+                    node,
+                    key.map(|v| (v, item.attempts + 1)),
+                )?;
                 tx.commit()?;
                 Ok(())
             })

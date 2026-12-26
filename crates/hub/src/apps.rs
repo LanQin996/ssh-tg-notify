@@ -273,7 +273,7 @@ async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
     let job = db
         .run(|c| {
             Ok(c.query_row(
-                "SELECT q.id,n.name,q.kind,q.node FROM cert_queue q
+                "SELECT q.id,n.name,q.kind,q.node,q.attempts FROM cert_queue q
                  JOIN nodes n ON n.id=q.node JOIN cert_scope s ON s.node=q.node
                  WHERE n.revoked=0 AND q.sent=0 AND q.due<=?1 AND q.created>?1-86400
                  ORDER BY q.due LIMIT 1",
@@ -284,13 +284,14 @@ async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, u32>(4)?,
                     ))
                 },
             )
             .optional()?)
         })
         .await?;
-    if let Some((id, name, kind, node)) = job {
+    if let Some((id, name, kind, node, attempts)) = job {
         let msg = format!(
             "【LanQin DNS】{}\n服务器：{}",
             title(&kind).unwrap_or("证书通知"),
@@ -310,11 +311,11 @@ async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
         db.run(move |c| {
             let tx = c.transaction()?;
             if tx.execute(
-                "UPDATE cert_queue SET sent=?,due=? WHERE id=? AND node=? AND sent=0",
+                "UPDATE cert_queue SET sent=?,due=?,attempts=attempts+1 WHERE id=? AND node=? AND sent=0",
                 params![retry.is_none(), now() + retry.unwrap_or(0) as i64, id, node],
             )? == 1
             {
-                crate::control::history(&tx, "Telegram", "证书", code, retry, Some(node))?;
+                crate::control::history(&tx, "Telegram", "证书", code, retry, Some(node),Some((id,attempts+1)))?;
             }
             tx.commit()?;
             Ok(())
@@ -404,7 +405,9 @@ mod tests {
         assert_eq!(received["chat_id"], "43");
         assert!(received["text"].as_str().unwrap().contains("恢复同步"));
         assert_eq!(pending().await?, 0);
-        let status = db.run(move |c| control::status(c, &cfg)).await?;
+        let status = db
+            .run(move |c| control::status(c, &cfg, &Default::default()))
+            .await?;
         assert_eq!(status["events"][0]["kind"], "证书");
         assert_eq!(status["events"][0]["code"], 200);
         Ok(())

@@ -133,6 +133,23 @@ pub fn restore(c: &mut Connection, name: &str) -> Result<String> {
             UPDATE main.console SET days=(SELECT days FROM snapshot.console WHERE id=1) WHERE id=1;
             INSERT OR IGNORE INTO main.logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent)
                 SELECT node,event_id,occurred,utc_offset,username,ip,port,method,COALESCE(sent,0) FROM snapshot.logins;")?;
+        // Login sequence numbers can differ after a merge. Match by the original
+        // event identity, never by a sequence number from the backup.
+        if tx
+            .prepare(
+                "SELECT 1 FROM snapshot.sqlite_master WHERE type='table' AND name='login_notes'",
+            )?
+            .exists([])?
+        {
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO main.login_notes(seq,reason,quiet,leader,until_at)
+                SELECT l.seq,a.reason,a.quiet,p.seq,0 FROM snapshot.login_notes a
+                JOIN snapshot.logins b ON b.seq=a.seq
+                JOIN main.logins l ON l.node=b.node AND l.event_id=b.event_id
+                LEFT JOIN snapshot.logins old ON old.seq=a.leader
+                LEFT JOIN main.logins p ON p.node=old.node AND p.event_id=old.event_id;",
+            )?;
+        }
         let prefs = settings::load(&tx)?;
         ensure!(
             matches!(control::days(&tx)?, 7 | 30 | 90 | 180),

@@ -30,6 +30,8 @@ pub struct Settings {
     pub status_alerts: bool,
     #[serde(default = "yes")]
     pub login_alerts: bool,
+    #[serde(default)]
+    pub login_rules: crate::login_rules::Rules,
     #[serde(default = "yes")]
     pub offline_alerts: bool,
     #[serde(default = "yes")]
@@ -94,6 +96,7 @@ impl Default for Settings {
             protect_content: false,
             status_alerts: true,
             login_alerts: true,
+            login_rules: Default::default(),
             offline_alerts: true,
             recovery_alerts: true,
             channels: Vec::new(),
@@ -105,6 +108,7 @@ impl Default for Settings {
 impl Settings {
     fn valid(&self) -> bool {
         matches!(self.verify_hours, 1 | 24 | 168)
+            && self.login_rules.valid()
             && self.display.valid()
             && self.channels.len() <= 3
             && self
@@ -420,7 +424,10 @@ struct StateData {
 
 /// Merge with the authenticated management routes, never the public Agent API.
 pub fn router(db: Db, scope: String, admin: i64) -> Router {
-    let mut routes = Router::new().route("/ui-api/settings", get(fetch).post(update));
+    let mut routes = Router::new().route(
+        "/ui-api/settings",
+        get(fetch).post(update).layer(DefaultBodyLimit::max(8192)),
+    );
     if db.telegram_enabled {
         routes = routes
             .route("/ui-api/visitors", get(visitors))
@@ -451,6 +458,12 @@ async fn update(
 ) -> Result<Json<Settings>, Failure> {
     let Json(mut prefs) = body.map_err(|_| bad("设置字段不完整或格式错误"))?;
     prefs.welcome = prefs.welcome.trim().to_owned();
+    prefs.login_rules.trusted = prefs.login_rules.trusted.trim().to_owned();
+    if !prefs.login_rules.valid() {
+        return Err(bad(
+            "请检查 SSH 提醒时段、合并窗口和可信地址。每行一个 IP 或规范 CIDR 网段，最多 32 项。",
+        ));
+    }
     prefs.display.short_name = prefs.display.short_name.trim().to_owned();
     if !prefs.display.valid() {
         return Err(bad("请检查 Mini App 短名称、连续消息间隔和身份显示选项"));
