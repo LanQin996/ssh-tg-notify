@@ -1,15 +1,47 @@
 //! Conservative first-issuance adapter for a single public HTTP vhost.
 use anyhow::{Result, ensure};
+use ssh_tg_common::sha256;
 use std::net::IpAddr;
 
 pub const CERT: &str = "/www/server/panel/vhost/cert";
 pub const STUB: &str = "# LanQin: waiting for the first certificate\n";
 pub const SNIPPET: &str = "lanqin-https.inc";
+pub const EXTENSIONS: &str = "/www/server/panel/vhost/nginx/extension";
 
 pub struct HttpSite {
     pub names: Vec<String>,
     pub host: String,
     pub prepared: String,
+    extension: Option<std::ops::Range<usize>>,
+}
+
+impl HttpSite {
+    // BaoTa may add the statistics include after enrollment. Only subtract
+    // one complete server-level line; every other byte stays pinned.
+    pub fn stats_delta(&self, expected: &str) -> bool {
+        let Some(range) = &self.extension else {
+            return false;
+        };
+        let include = format!("include {EXTENSIONS}/{}/*.conf;", self.host);
+        if self.prepared[range.clone()].trim_ascii() != include {
+            return false;
+        }
+        let mut original = self.prepared.clone();
+        original.replace_range(range.clone(), "");
+        sha256(original) == expected
+    }
+}
+
+pub fn site_total_log(text: &str) -> bool {
+    let mut parts = text.split_ascii_whitespace();
+    parts.next() == Some("access_log")
+        && parts
+            .next()
+            .and_then(|s| s.strip_prefix("syslog:server=unix:/tmp/site_total.sock,nohostname,tag="))
+            .and_then(|s| s.strip_suffix("__access"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next() == Some("site_total;")
+        && parts.next().is_none()
 }
 
 pub fn snippet(host: &str) -> String {
@@ -78,6 +110,7 @@ pub fn http(text: &str) -> Result<HttpSite> {
     let mut at = 0;
     let mut names = vec![];
     let mut managed = None;
+    let mut extensions = vec![];
     for (index, raw) in text.split_inclusive('\n').enumerate() {
         offset += raw.len();
         let line = directive(raw);
@@ -120,6 +153,9 @@ pub fn http(text: &str) -> Result<HttpSite> {
             continue;
         }
         let key = line.split_whitespace().next().unwrap_or_default();
+        if key == "include" && line.contains(EXTENSIONS) {
+            extensions.push((depth, offset - raw.len()..offset));
+        }
         ensure!(
             !matches!(
                 key,
@@ -171,6 +207,10 @@ pub fn http(text: &str) -> Result<HttpSite> {
     names.sort();
     ensure!(names.windows(2).all(|p| p[0] != p[1]), "重复域名");
     let include = format!("include {CERT}/{host}/{SNIPPET};");
+    let extension = match extensions.as_slice() {
+        [(1, range)] if managed.is_some() => Some(range.clone()),
+        _ => None,
+    };
     let mut prepared = text.to_owned();
     if let Some(existing) = managed {
         ensure!(existing == include, "首签 include 路径不匹配");
@@ -181,6 +221,7 @@ pub fn http(text: &str) -> Result<HttpSite> {
         host,
         names,
         prepared,
+        extension,
     })
 }
 
@@ -189,6 +230,45 @@ mod tests {
     use super::*;
 
     const PROXY: &str = "server\n{\n listen 80;\n server_name dns.example.test;\n #ssl_certificate ignored;\n root /custom/path;\n location / {\n proxy_pass https://127.0.0.1:8443;\n }\n}\n";
+
+    #[test]
+    fn only_one_same_site_statistics_include_can_be_added() {
+        let original = http(PROXY).unwrap().prepared;
+        let hash = sha256(&original);
+        let inc = format!("    include {EXTENSIONS}/dns.example.test/*.conf;\n");
+        let updated = original.replace(" location /", &format!("{inc} location /"));
+        assert!(http(&updated).unwrap().stats_delta(&hash));
+        assert!(!http(&original).unwrap().stats_delta(&hash));
+        for bad in [
+            updated.replace("/dns.example.test/*", "/else.test/*"),
+            updated.replace("*.conf;", "*.conf; return 404;"),
+            updated.replace("*.conf;", "site_total.conf;"),
+            updated.replace(&inc, &inc.repeat(2)),
+            updated.replace("/custom/path", "/other"),
+            updated.replace("127.0.0.1:8443", "127.0.0.1:8444"),
+            updated.replace("server_name dns", "server_name other"),
+            original.replace(" proxy_pass", &format!("{inc} proxy_pass")),
+        ] {
+            assert!(!http(&bad).is_ok_and(|site| site.stats_delta(&hash)));
+        }
+    }
+
+    #[test]
+    fn statistics_extension_only_accepts_the_panel_log() {
+        let log = "access_log syslog:server=unix:/tmp/site_total.sock,nohostname,tag=1000001__access site_total;\n";
+        assert!(site_total_log(log));
+        assert!(site_total_log(&log.replace("1000001", "42")));
+        for bad in [
+            log.replace("1000001", ""),
+            log.replace("1000001", "$host"),
+            log.replace("site_total.sock", "other.sock"),
+            log.replace("site_total;", "combined;"),
+            format!("{log}include /other.conf;"),
+            log.repeat(2),
+        ] {
+            assert!(!site_total_log(&bad));
+        }
+    }
 
     #[test]
     fn suppress_only_known_non_site_configs() {

@@ -100,7 +100,9 @@ bash ./install.sh --cert
 
 宝塔反向代理在 `server` 前生成的 `proxy_cache_path` 无需删除。支持一条或多条独立成行、以分号结束的缓存声明，原缓存和代理配置保留不变。其他前置指令、多个 `server` 或不能明确判定边界的配置不会自动改写。
 
-在本机通过 `sudo lanqin-node cert authorize` 逐项确认并保存。原配置备份保存在 `/var/lib/lanqin-helper/<站点 ID>/http-*.bak`。本机写入指向证书目录内 `lanqin-https.inc` 的 include，并通过 Nginx 配置检查确认已加载。初始 include 仅含注释；预演不启用 HTTPS。正式签发校验通过后启用 443、保留原 80 和代理规则、重载并核对本机 SNI。失败尝试回退到空 include。若配置被宝塔重写，需人工复核后重新授权；不要随意删除被引用的 include。撤销授权不关闭已部署的 HTTPS。
+在本机通过 `sudo lanqin-node cert authorize` 逐项确认并保存。原配置备份保存在 `/var/lib/lanqin-helper/<站点 ID>/http-*.bak`。本机写入指向证书目录内 `lanqin-https.inc` 的 include，并通过 Nginx 配置检查确认已加载。初始 include 仅含注释；预演不启用 HTTPS。正式签发校验通过后启用 443、保留原 80 和代理规则、重载并核对本机 SNI。失败尝试回退到空 include。不要随意删除被引用的 include。撤销授权不关闭已部署的 HTTPS。
+
+**宝塔统计兼容**：HTTP 首签授权后，如果宝塔只在 server 层新增一行 `include /www/server/panel/vhost/nginx/extension/<本站 SNI>/*.conf;`，分机会在每次校验时核对其余配置是否与原授权逐字节一致，并检查目录权限、唯一匹配的 `site_total.conf` 和指向本机统计套接字的标准日志指令。通过后无需重新授权，也不会改写授权摘要。其他配置变化仍须人工复核。遇到 `site policy unavailable`，先运行 `sudo lanqin-node cert list` 定位站点，不要自动更新摘要或重新配对。
 
 **已有 HTTPS 接管**：
 

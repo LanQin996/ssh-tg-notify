@@ -168,10 +168,13 @@ fn inspect(check: bool) -> Result<()> {
     for g in &sites {
         println!("{}  ·  {}", g.sni, g.id);
         println!("  SAN：{}", g.names.join(", "));
-        let Ok(site) = current(g) else {
-            eprintln!("  无法读取或站点配置已变化，请核对路径、权限和 SAN");
-            failures += 1;
-            continue;
+        let site = match current(g) {
+            Ok(site) => site,
+            Err(err) => {
+                eprintln!("  无法读取或站点配置已变化，请核对路径、权限和 SAN：{err}");
+                failures += 1;
+                continue;
+            }
         };
         if site.first_issue {
             println!("  HTTP · 等待首次签发，尚未启用 HTTPS");
@@ -256,11 +259,27 @@ fn empty_target(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn managed_binding(g: &Grant, text: &str) -> Result<()> {
+// Never trust a new wildcard include on its path alone. Recheck the actual
+// files on every use, without updating the grant or accepting arbitrary logs.
+fn check_site_total(host: &str) -> Result<()> {
+    let dir = Path::new(nginx::EXTENSIONS).join(host);
+    checked(&dir, true)?;
+    for item in fs::read_dir(&dir)? {
+        let name = item?.file_name();
+        ensure!(
+            !name.as_encoded_bytes().ends_with(b".conf") || name == "site_total.conf",
+            "宝塔扩展目录包含其他配置，请重新核对授权"
+        );
+    }
+    let log = bytes(&dir.join("site_total.conf"))?;
     ensure!(
-        sha256(text) == g.config_hash,
-        "站点配置已变化，请重新核对授权"
+        nginx::site_total_log(std::str::from_utf8(&log)?),
+        "宝塔统计扩展内容不匹配，请重新核对授权"
     );
+    Ok(())
+}
+
+fn managed_binding(g: &Grant, text: &str) -> Result<()> {
     let http = nginx::http(text)?;
     ensure!(
         http.prepared == text
@@ -269,6 +288,13 @@ fn managed_binding(g: &Grant, text: &str) -> Result<()> {
             && g.dir == Path::new(CERT).join(&http.host),
         "首签配置与本机授权不符"
     );
+    if sha256(text) != g.config_hash {
+        ensure!(
+            http.stats_delta(&g.config_hash),
+            "站点配置已变化，请重新核对授权"
+        );
+        check_site_total(&http.host)?;
+    }
     checked(&g.dir, true)?;
     Ok(())
 }

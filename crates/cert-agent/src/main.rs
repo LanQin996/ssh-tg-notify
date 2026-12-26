@@ -300,7 +300,9 @@ async fn main() -> Result<ExitCode> {
     cfg.url = origin(&cfg.url, false)?;
     let c = Client { http, cfg };
     let Reply::Sites { sites } = local(Request::List)? else {
-        anyhow::bail!("site policy unavailable")
+        anyhow::bail!(
+            "site policy unavailable：本机站点策略不可用，请执行 sudo lanqin-node cert list 核对授权、配置和权限"
+        )
     };
     let response = c.request("sync", Some(json!({"sites":sites}))).await?;
     // Only an explicit 401 on the authenticated inventory request is a
