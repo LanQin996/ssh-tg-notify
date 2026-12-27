@@ -32,6 +32,8 @@ pub struct Settings {
     pub login_alerts: bool,
     #[serde(default)]
     pub login_rules: crate::login_rules::Rules,
+    #[serde(default)]
+    pub login_overrides: Vec<crate::login_rules::Override>,
     #[serde(default = "yes")]
     pub offline_alerts: bool,
     #[serde(default = "yes")]
@@ -97,6 +99,7 @@ impl Default for Settings {
             status_alerts: true,
             login_alerts: true,
             login_rules: Default::default(),
+            login_overrides: Vec::new(),
             offline_alerts: true,
             recovery_alerts: true,
             channels: Vec::new(),
@@ -109,6 +112,7 @@ impl Settings {
     fn valid(&self) -> bool {
         matches!(self.verify_hours, 1 | 24 | 168)
             && self.login_rules.valid()
+            && crate::login_rules::valid_overrides(&self.login_overrides)
             && self.display.valid()
             && self.channels.len() <= 3
             && self
@@ -426,7 +430,9 @@ struct StateData {
 pub fn router(db: Db, scope: String, admin: i64) -> Router {
     let mut routes = Router::new().route(
         "/ui-api/settings",
-        get(fetch).post(update).layer(DefaultBodyLimit::max(8192)),
+        get(fetch)
+            .post(update)
+            .layer(DefaultBodyLimit::max(192 * 1024)),
     );
     if db.telegram_enabled {
         routes = routes
@@ -459,6 +465,16 @@ async fn update(
     let Json(mut prefs) = body.map_err(|_| bad("设置字段不完整或格式错误"))?;
     prefs.welcome = prefs.welcome.trim().to_owned();
     prefs.login_rules.trusted = prefs.login_rules.trusted.trim().to_owned();
+    for item in &mut prefs.login_overrides {
+        if let Some(list) = &mut item.trusted {
+            *list = list.trim().to_owned();
+        }
+    }
+    if !crate::login_rules::valid_overrides(&prefs.login_overrides) {
+        return Err(bad(
+            "分组和分机策略最多 64 项且目标不可重复。请检查时段、合并窗口及可信 IP / CIDR（每项最多 32 行）。",
+        ));
+    }
     if !prefs.login_rules.valid() {
         return Err(bad(
             "请检查 SSH 提醒时段、合并窗口和可信地址。每行一个 IP 或规范 CIDR 网段，最多 32 项。",

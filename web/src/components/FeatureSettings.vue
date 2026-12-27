@@ -8,7 +8,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
-import { api, errorText, type Settings } from '@/lib/api'
+import { api, errorText, type Server, type Settings } from '@/lib/api'
+import LoginOverrides from './LoginOverrides.vue'
+import { cloneSettings, policyError } from '@/lib/loginPolicy'
+
+defineProps<{ nodes: Server[] }>()
 
 const chatOptions = [
   { key: 'chat_enabled', title: '访客私聊', hint: '关闭后暂停接收访客消息。管理员仍可回复未受限的历史对话，SSH 登录通知不受影响。' },
@@ -24,12 +28,12 @@ const available = ref<string[]>([])
 const botUsername=ref('')
 const manageUrl=location.origin+'/?manage'
 const fields=[{key:'nickname',title:'昵称'},{key:'username',title:'@用户名'},{key:'tgid',title:'数字 ID'},{key:'reply_hint',title:'回复提示'}] as const
-const clone=(s:Settings):Settings=>({...s,channels:[...s.channels],display:{...s.display},login_rules:{...s.login_rules}})
 const alerts = [
   {key:'new_ip', title:'首次出现的 IP',hint:'在此分机保留的登录记录中未见过该 IP。'},
   {key:'new_user', title:'首次出现的用户',hint:'在此分机保留的登录记录中未见过该用户。'},
   {key:'root_password', title:'root 密码登录',hint:'使用 password 方式登录 root，不包括密钥登录。'},
   {key:'multiple_ips', title:'短时多来源',hint:'同一分机、同一用户在 10 分钟内出现至少 3 个非可信 IP。'},
+  {key:'cross_nodes', title:'同一 IP 跨分机登录',hint:'按当前分机的可信列表判断。非可信 IP 在登录前 10 分钟内（含同一秒）已登录过其他分机，不限用户。'},
 ] as const
 const ranges = [
   {start:'unusual_start',end:'unusual_end',title:'非常用时段',hint:'按登录发生时间标为异常。'},
@@ -50,7 +54,8 @@ const validation = computed(() => {
   const d=s.display
   const rules=s.login_rules
   if (!Number.isInteger(rules.merge_minutes)||rules.merge_minutes<0||rules.merge_minutes>60) return '合并窗口应为 0 至 60 分钟的整数。'
-  if (rules.trusted.trim().split('\n').length>32||new TextEncoder().encode(rules.trusted.trim()).length>1536) return '可信地址最多 32 行、1536 字节。'
+  const problem = policyError(s)
+  if (problem) return problem
   if(!d.nickname&&!d.username&&!d.tgid)return '请至少显示一项访客身份信息。'
   if(d.mini_app && !/^[a-zA-Z0-9_]{3,30}$/.test(d.short_name))return '请输入 BotFather 中注册的短名称（3–30 个字母、数字或下划线），不要填写网址。'
   if(!Number.isInteger(d.minutes)||d.minutes<1||d.minutes>60)return '连续消息间隔应为 1 至 60 分钟。'
@@ -63,7 +68,7 @@ const canSave = computed(() => dirty.value && !validation.value && !saving.value
 defineExpose({ canSave, saving })
 
 function restore() {
-  if (saved.value) draft.value = clone(saved.value)
+  if (saved.value) draft.value = cloneSettings(saved.value)
   success.value = false
   error.value = ''
 }
@@ -85,7 +90,7 @@ async function load() {
 async function save() {
   if (!draft.value || !canSave.value) return
   draft.value.login_rules.trusted=draft.value.login_rules.trusted.trim()
-  const submission = clone(draft.value)
+  const submission = cloneSettings(draft.value)
   if (!submission.display.mini_app && !/^[a-zA-Z0-9_]{3,30}$/.test(submission.display.short_name)) submission.display.short_name=draft.value.display.short_name=''
   submission.status_alerts = draft.value.status_alerts = submission.offline_alerts || submission.recovery_alerts
   saving.value = true
@@ -95,7 +100,7 @@ async function save() {
     const data = await api<Settings>('settings', submission)
     saved.value = data
     if (JSON.stringify(draft.value) === JSON.stringify(submission)) {
-      draft.value = clone(data)
+      draft.value = cloneSettings(data)
       success.value = true
     }
   } catch (e) { error.value = errorText(e) }
@@ -214,7 +219,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
           <div class="welcome-field grid gap-2">
             <Label for="trusted-networks">可信来源 IP / CIDR</Label>
             <textarea id="trusted-networks" v-model="draft.login_rules.trusted" rows="3" :disabled="saving" class="w-full rounded-md border bg-transparent p-3 font-mono text-sm" placeholder="192.0.2.10&#10;2001:db8::/48"/>
-            <p class="text-xs leading-5 text-muted-foreground">每行一个地址或网段，最多 32 行。仅豁免首次 IP 和短时多来源规则，不关闭其他提醒。</p>
+            <p class="text-xs leading-5 text-muted-foreground">每行一个地址或规范网段，最多 32 行。仅豁免首次 IP、短时多来源和跨分机登录。</p>
           </div>
           <div v-for="period in ranges" :key="period.start" class="setting-row flex-wrap">
             <div><strong class="text-sm font-medium">{{period.title}}</strong><p>{{period.hint}}</p></div>
@@ -228,10 +233,12 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
             </div>
           </div>
           <p class="px-5 pb-4 text-xs text-muted-foreground">使用北京时间，含开始、不含结束。可跨午夜，起止相同时关闭。</p>
+          <p class="px-5 pb-4 text-xs leading-5 text-muted-foreground">风险取命中规则中的最高等级。高风险：root 密码登录、短时多来源、跨分机登录；中风险：首次 IP 或用户；低风险：非常用时段。</p>
           <div class="setting-row flex-wrap">
             <div class="flex-1"><Label for="merge-minutes">合并普通登录</Label><p>同一分机、用户、IP 和认证方式的登录在窗口结束后合发。0 关闭，最多 60 分钟。开启消息路由后，Telegram 改用路由策略。</p></div>
             <div class="numeric"><Input id="merge-minutes" v-model.number="draft.login_rules.merge_minutes" type="number" min="0" max="60" required :disabled="saving"/><span>分钟</span></div>
           </div>
+          <LoginOverrides v-model="draft.login_overrides" :rules="draft.login_rules" :nodes="nodes" :alerts="alerts" :saving="saving"/>
         </Card>
       </div>
     </div>

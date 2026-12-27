@@ -289,13 +289,15 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
             let mut items = Vec::new();
             while let Some(r) = rows.next()? {
                 let sent = r.get::<_, Option<i64>>(9)?;
+                let note = r.get::<_, String>(10)?;
+                let (risk, reason) = crate::login_rules::Risk::split(&note);
                 items.push(json!({
                     "id": r.get::<_, i64>(0)?, "node": r.get::<_, i64>(1)?,
                     "name": r.get::<_, String>(2)?, "user": r.get::<_, String>(3)?,
                     "ip": r.get::<_, String>(4)?, "port": r.get::<_, u16>(5)?,
                     "method": r.get::<_, String>(6)?, "occurred": r.get::<_, i64>(7)?,
                     "offset": r.get::<_, i32>(8)?, "sent": sent.is_some_and(|t| t > 0),
-                    "skipped": sent == Some(0),"reason":r.get::<_,String>(10)?,
+                    "skipped": sent == Some(0), "risk":risk, "reason":reason,
                     "quiet":r.get::<_,bool>(11)?,"merged_into":r.get::<_,Option<i64>>(12)?
                 }));
             }

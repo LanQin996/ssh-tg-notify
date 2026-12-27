@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 use ssh_tg_common::Event;
 use std::net::IpAddr;
 
+mod policy;
+#[cfg(test)]
+mod risk_tests;
+pub use policy::{Override, valid_overrides};
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rules {
@@ -13,6 +18,7 @@ pub struct Rules {
     pub new_user: bool,
     pub root_password: bool,
     pub multiple_ips: bool,
+    pub cross_nodes: bool,
     pub unusual_start: u8,
     pub unusual_end: u8,
     pub quiet_start: u8,
@@ -50,28 +56,26 @@ impl Rules {
         .iter()
         .all(|&h| h < 24)
             && self.merge_minutes <= 60
-            && self.trusted.len() <= 1536
-            && self.trusted.lines().count() <= 32
-            && self
-                .trusted
-                .lines()
-                .all(|s| s.trim().is_empty() || network(s).is_some())
+            && policy::valid_trusted(&self.trusted)
     }
 
     fn reasons(&self, db: &Connection, node: i64, e: &Event) -> Result<String> {
-        let mut flags = vec![];
+        let mut flags = Vec::<String>::new();
+        let mut level = Risk::Low;
         let networks: Vec<_> = self.trusted.lines().filter_map(network).collect();
         let trusted = networks.iter().any(|n| n.contains(&e.ip));
         let ip = e.ip.to_string();
         if self.root_password && e.user == "root" && e.method == "password" {
-            flags.push("root 密码登录");
+            flags.push("root 密码登录".into());
+            level = Risk::High;
         }
         if self.new_user
             && !db
                 .prepare_cached("SELECT 1 FROM logins WHERE node=? AND username=?")?
                 .exists(params![node, e.user])?
         {
-            flags.push("首次出现的用户");
+            flags.push("首次出现的用户".into());
+            level = level.max(Risk::Medium);
         }
         if !trusted
             && self.new_ip
@@ -79,7 +83,23 @@ impl Rules {
                 .prepare_cached("SELECT 1 FROM logins WHERE node=? AND ip=?")?
                 .exists(params![node, ip])?
         {
-            flags.push("首次出现的 IP");
+            flags.push("首次出现的 IP".into());
+            level = level.max(Risk::Medium);
+        }
+        if !trusted && self.cross_nodes {
+            let other: Option<i64> = db
+                .prepare_cached(
+                    "SELECT node FROM logins WHERE ip=? AND occurred BETWEEN ? AND ? AND node<>?
+                     ORDER BY occurred DESC LIMIT 1",
+                )?
+                .query_row(params![ip, e.occurred_at - 600, e.occurred_at, node], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(id) = other {
+                flags.push(format!("同一 IP 10 分钟内跨分机登录（另见分机 #{id}）"));
+                level = Risk::High;
+            }
         }
         if !trusted && self.multiple_ips {
             let mut seen = vec![ip];
@@ -96,16 +116,55 @@ impl Rules {
                 {
                     seen.push(value);
                     if seen.len() == 3 {
-                        flags.push("同一用户 10 分钟内来自多个 IP");
+                        flags.push("同一用户 10 分钟内来自多个 IP".into());
+                        level = Risk::High;
                         break;
                     }
                 }
             }
         }
         if during(e.occurred_at, self.unusual_start, self.unusual_end) {
-            flags.push("非常用时段");
+            flags.push("非常用时段".into());
         }
-        Ok(flags.join("、"))
+        if flags.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!("{}{}", level.prefix(), flags.join("、")))
+    }
+}
+
+// Keep the immutable grade in the same note as the reasons. All notification
+// paths and snapshots already preserve this field. Never re-grade legacy rows.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Risk {
+    Normal,
+    Unknown,
+    Low,
+    Medium,
+    High,
+}
+
+impl Risk {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Low => "【低风险】",
+            Self::Medium => "【中风险】",
+            Self::High => "【高风险】",
+            Self::Normal | Self::Unknown => "",
+        }
+    }
+
+    pub fn split(note: &str) -> (Self, &str) {
+        if note.is_empty() {
+            return (Self::Normal, note);
+        }
+        for risk in [Self::Low, Self::Medium, Self::High] {
+            if let Some(reason) = note.strip_prefix(risk.prefix()) {
+                return (risk, reason);
+            }
+        }
+        (Self::Unknown, note)
     }
 }
 
@@ -113,6 +172,7 @@ pub fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS login_source ON logins(node,ip);
+        CREATE INDEX IF NOT EXISTS login_ip_time ON logins(ip,occurred,node);
         CREATE INDEX IF NOT EXISTS login_account ON logins(node,username,occurred);
         CREATE TABLE IF NOT EXISTS login_notes(
             seq INTEGER PRIMARY KEY REFERENCES logins(seq) ON DELETE CASCADE,

@@ -127,8 +127,10 @@ pub fn ingest(
     if event.occurred_at < at - crate::control::days(&tx)? * ssh_tg_common::DAY {
         return Ok(Some(false));
     }
-    let inserted =
-        crate::login_rules::store(&tx, id, event, &prefs.login_rules, enabled, notify, at)?;
+    let rules = prefs
+        .login_rules
+        .for_node(&tx, id, &prefs.login_overrides)?;
+    let inserted = crate::login_rules::store(&tx, id, event, &rules, enabled, notify, at)?;
     tx.commit()?;
     Ok(Some(inserted))
 }

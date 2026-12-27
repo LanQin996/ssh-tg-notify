@@ -12,7 +12,7 @@ RULES = Path(__file__).resolve().parents[1] / "deploy" / "nginx.conf"
 
 
 class NginxLimits(unittest.TestCase):
-    def test_dns_limit_is_route_specific(self):
+    def test_body_limits_are_route_specific(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "logs").mkdir()
@@ -50,6 +50,9 @@ class NginxLimits(unittest.TestCase):
                         self.fail("nginx startup timed out")
                     self.assertEqual(self.post("/ui-api/apps", 65536), 204)
                     self.assertEqual(self.post("/ui-api/apps", 65537), 413)
+                    self.assertEqual(self.post("/ui-api/settings", 192 * 1024), 204)
+                    self.assertEqual(self.post("/ui-api/settings", 192 * 1024 + 1), 413)
+                    self.assertEqual(self.post("/ui-api/settings/extra", 0), 404)
                     self.assertEqual(self.post("/ui-api/system", 8193), 413)
                     self.assertEqual(self.post("/api/v1/events", 8193), 413)
                     for arch in ("x86_64", "aarch64"):

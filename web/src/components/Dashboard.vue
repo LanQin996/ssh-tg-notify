@@ -165,7 +165,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="error" class="error-panel" role="alert"><CircleAlert class="size-4"/>{{ error }}<Button variant="outline" size="sm" @click="refresh">重试</Button></div>
         <p v-if="page==='settings' && data && !data.telegram_enabled" class="mb-4 text-sm text-muted-foreground">Telegram 未启用。可先保存规则，稍后在 <button class="text-primary underline" @click="go('bot')">通知中心</button> 启用。</p>
-        <KeepAlive><FeatureSettings v-if="page==='settings'" ref="settings"/></KeepAlive>
+        <KeepAlive><FeatureSettings v-if="page==='settings'" ref="settings" :nodes="data?.nodes ?? []"/></KeepAlive>
         <NotificationCenter v-if="page==='bot'" :revision="revision" @updated="refresh" @rules="go('settings')"/>
         <SystemPanel v-else-if="page==='system'" :revision="revision" @updated="refresh"/>
         <Applications v-else-if="page==='apps' && data" :nodes="data.nodes" :revision="revision" :now="data.now" @servers="go('nodes')"/>

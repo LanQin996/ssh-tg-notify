@@ -64,6 +64,7 @@ export interface Login {
   offset: number
   sent: boolean
   skipped: boolean
+  risk: 'normal' | 'unknown' | 'low' | 'medium' | 'high'
   reason: string
   quiet: boolean
   merged_into: number | null
@@ -78,6 +79,15 @@ export interface Pair {
   hardening?: boolean
 }
 export interface Session { authenticated: boolean; site_key: string; setup?: boolean }
+export type LoginTarget = { team: string } | { node: number }
+export type LoginFlag = 'new_ip' | 'new_user' | 'root_password' | 'multiple_ips' | 'cross_nodes'
+export type LoginOverride = Record<LoginFlag, boolean | null> & {
+  target: LoginTarget
+  trusted: string | null
+  unusual: [number, number] | null
+  quiet: [number, number] | null
+  merge_minutes: number | null
+}
 export interface Settings {
   chat_enabled: boolean
   welcome: string
@@ -88,11 +98,13 @@ export interface Settings {
   protect_content: boolean
   status_alerts: boolean
   login_alerts: boolean
+  login_overrides: LoginOverride[]
   login_rules: {
     new_ip:boolean
     new_user:boolean
     root_password:boolean
     multiple_ips:boolean
+    cross_nodes:boolean
     trusted:string
     merge_minutes:number
     quiet_start:number

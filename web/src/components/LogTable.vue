@@ -22,6 +22,7 @@ const pages = computed(() => Math.max(1, Math.ceil(records.value.total / limit.v
 const busy = ref(false)
 const error = ref('')
 const selected = ref<Login>()
+const riskLabels = { normal:'正常', unknown:'异常（未分级）', low:'低风险', medium:'中风险', high:'高风险' } as const
 const deliveryLabel = (row: Login) => row.quiet ? '免打扰' : (row.merged_into ? '合并·' : '')+(row.skipped ? '仅记录' : row.sent ? '已发送' : '待发送')
 let seq = 0
 function reset() { Object.assign(filters, defaults()); apply() }
@@ -44,8 +45,8 @@ async function download(){
   try{
     const snapshot=await api<Logs>('logs?export=true&'+query())
     if(snapshot.total>10000)throw Error('单次最多导出 10,000 条，请缩小筛选范围。')
-    const lines=snapshot.items.map(row=>[row.id,row.name,row.user,row.ip,row.port,row.method,clock(row.occurred),deliveryLabel(row),row.reason,row.merged_into??''].map(csv).join(','))
-    const url=URL.createObjectURL(new Blob(['\ufeff编号,分机,用户,IP,端口,认证方式,北京时间,Telegram 投递,异常原因,合并至编号\r\n', lines.join('\r\n')],{type:'text/csv;charset=utf-8'}))
+    const lines=snapshot.items.map(row=>[row.id,row.name,row.user,row.ip,row.port,row.method,clock(row.occurred),deliveryLabel(row),row.reason,row.merged_into??'',riskLabels[row.risk]].map(csv).join(','))
+    const url=URL.createObjectURL(new Blob(['\ufeff编号,分机,用户,IP,端口,认证方式,北京时间,Telegram 投递,异常原因,合并至编号,风险等级\r\n', lines.join('\r\n')],{type:'text/csv;charset=utf-8'}))
     const link=document.createElement('a'); link.href=url;link.download='ssh-logins.csv';link.click()
     setTimeout(()=>URL.revokeObjectURL(url),1000)
   }catch(e){error.value=errorText(e)}finally{exporting.value=false}
@@ -107,7 +108,11 @@ function zone(seconds: number) {
       </TableRow></TableHeader>
       <TableBody>
         <TableRow v-for="row in records.items" :key="row.id" class="click-row" tabindex="0" @click="selected=row" @keydown.enter="selected=row">
-          <TableCell><span class="block max-w-[170px] truncate font-medium">{{ row.name }}</span><small v-if="row.reason" :title="row.reason" class="block max-w-[150px] truncate text-xs text-destructive">异常 · {{row.reason}}</small><small class="cell-sub sm:hidden">{{ row.user }}</small></TableCell>
+          <TableCell><span class="block max-w-[170px] truncate font-medium">{{ row.name }}</span>
+            <small v-if="row.reason" :title="row.reason" class="block max-w-[150px] truncate text-xs"
+              :class="row.risk==='high'?'text-destructive':row.risk==='medium'?'text-[var(--warn)]':'text-muted-foreground'">{{ riskLabels[row.risk] }} · {{row.reason}}</small>
+            <small class="cell-sub sm:hidden">{{ row.user }}</small>
+          </TableCell>
           <TableCell class="hidden sm:table-cell"><span class="user-tag">{{ row.user }}</span></TableCell>
           <TableCell><span class="ip-address" :title="row.ip">{{ row.ip }}</span><small class="cell-sub md:hidden">{{ clock(row.occurred).slice(5) }}</small></TableCell>
           <TableCell class="hidden lg:table-cell"><span class="flex items-center gap-1.5 text-muted-foreground"><component :is="row.method==='publickey'?KeyRound:LockKeyhole" class="size-[14px]"/>{{ methods[row.method] ?? row.method }}</span></TableCell>
@@ -131,6 +136,7 @@ function zone(seconds: number) {
         <dt>认证方式</dt><dd>{{ methods[selected.method] ?? selected.method }}</dd>
         <dt>服务器时间</dt><dd>{{ clock(selected.occurred, selected.offset) }}<br>{{ zone(selected.offset) }}</dd>
         <dt>通知状态</dt><dd>{{ deliveryLabel(selected) }}</dd>
+        <dt>风险等级</dt><dd>{{riskLabels[selected.risk]}}</dd>
         <template v-if="selected.reason"><dt>异常原因</dt><dd class="text-destructive">{{selected.reason}}</dd></template>
         <template v-if="selected.merged_into"><dt>合并至</dt><dd>记录 #{{selected.merged_into}}</dd></template>
       </dl>
