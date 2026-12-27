@@ -141,8 +141,7 @@ pub async fn worker(db: Db, channel: &'static str) -> Result<()> {
     loop {
         let item = db.run(move |c| {
             let row = c.query_row(
-                "SELECT seq,node,kind,at,body,attempts,
-                    (SELECT count(*) FROM login_notes WHERE leader=q.login_seq) FROM channel_queue q
+                "SELECT seq,node,kind,at,body,attempts,merged FROM channel_queue q
                  WHERE channel=? AND due<=? AND NOT EXISTS(
                     SELECT 1 FROM channel_queue older WHERE older.channel=q.channel
                     AND older.node=q.node AND older.seq<q.seq AND older.kind<>'登录' AND q.kind<>'登录')

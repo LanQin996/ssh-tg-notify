@@ -250,19 +250,24 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
             AND (?2 IS NULL OR l.node=?2) AND (?3 IS NULL OR l.username=?3)
              AND (?4 IS NULL OR l.ip=?4) AND {risk} AND {delivery}"
             );
-            // The overview refreshes frequently and only needs the latest few
-            // rows. Do not count distinct addresses across months on every tick.
+            // Compact clients only need the returned row count, not a scan of
+            // the whole retention period. Exports still enforce the global cap.
             let summary = !exporting && f.summary.unwrap_or(true);
             let counts = if summary {
                 "count(*),count(NULLIF(a.reason,'')),count(DISTINCT l.username),count(DISTINCT l.ip)"
             } else {
                 "count(*),NULL,NULL,NULL"
             };
-            let (total,flagged,users,ips):(i64,Option<i64>,Option<i64>,Option<i64>) = tx.query_row(
-                &format!("SELECT {counts} {filter}"),
-                params![after, f.node, f.user, ip],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-            )?;
+            let (total, flagged, users, ips): (i64, Option<i64>, Option<i64>, Option<i64>) =
+                if summary || exporting {
+                    tx.query_row(
+                        &format!("SELECT {counts} {filter}"),
+                        params![after, f.node, f.user, ip],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?
+                } else {
+                    (0, None, None, None)
+                };
             if exporting && total > 10000 {
                 return Ok(json!({"total":total,"items":[]}));
             }
@@ -292,6 +297,7 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
             drop(rows);
             drop(stmt);
             tx.commit()?;
+            let total = if summary || exporting { total } else { items.len() as i64 };
             Ok(json!({"total":total,"items":items,"flagged":flagged,"users":users,"ips":ips}))
         })
         .await
@@ -595,6 +601,10 @@ mod tests {
         let base = app(Db::new(db)).await;
         let client = http_client().unwrap();
         let logs = |q: &str| client.get(format!("{base}/logs?{q}"));
+        let compact = response(logs("summary=false&limit=1"), 200).await;
+        assert_eq!(compact["total"], 1);
+        assert!(compact["ips"].is_null());
+        assert_eq!(compact["items"][0]["id"], 2);
         let filtered = response(
             logs("node=1&days=7&ip=2001%3Adb8%3A%3A1&user=alice&delivery=pending"),
             200,

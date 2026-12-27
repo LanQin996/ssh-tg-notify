@@ -252,7 +252,7 @@ pub fn restore(c: &mut Connection, name: &str) -> Result<String> {
         {
             tx.execute_batch(
                 "INSERT OR IGNORE INTO main.login_notes(seq,reason,quiet,leader,until_at)
-                SELECT l.seq,a.reason,a.quiet,p.seq,0 FROM snapshot.login_notes a
+                SELECT l.seq,a.reason,a.quiet,CASE WHEN b.sent=0 THEN p.seq END,0 FROM snapshot.login_notes a
                 JOIN snapshot.logins b ON b.seq=a.seq
                 JOIN main.logins l ON l.node=b.node AND l.event_id=b.event_id
                 LEFT JOIN snapshot.logins old ON old.seq=a.leader

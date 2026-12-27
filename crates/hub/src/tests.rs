@@ -162,6 +162,100 @@ fn many_sources_skip_trusted_ips_and_restored_flags_follow_event_identity() -> R
 }
 
 #[test]
+fn routed_logins_keep_independent_telegram_and_channel_state() -> Result<()> {
+    let c = memory();
+    register(&c, "node");
+    c.execute_batch(
+        "INSERT INTO active_channels VALUES('Webhook');
+        UPDATE tg_policy SET body='{}';",
+    )?;
+    let rules = login_rules::Rules {
+        merge_minutes: 5,
+        ..Default::default()
+    };
+    let start = now();
+    let add = |i: i64| {
+        login_rules::store(
+            &c,
+            1,
+            &Event {
+                id: sha256(i.to_string()),
+                ..login()
+            },
+            &rules,
+            true,
+            true,
+            start + i,
+        )
+    };
+    assert!(add(1)?);
+    assert!(add(2)?);
+    database::record_delivery(&c, 1, None)?;
+    c.execute("INSERT INTO active_channels VALUES('Bark')", [])?;
+    assert!(add(3)?);
+    assert!(!add(3)?);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM tg_pending", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM login_notes WHERE leader IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    let totals = |name| {
+        c.query_row(
+            "SELECT count(*),sum(merged) FROM channel_queue WHERE channel=?",
+            [name],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(totals("Webhook")?, (1, 2));
+    assert_eq!(totals("Bark")?, (1, 0));
+    c.execute(
+        "UPDATE channel_queue SET attempts=1 WHERE channel='Bark'",
+        [],
+    )?;
+    assert!(add(4)?);
+    assert_eq!(totals("Webhook")?, (1, 3));
+    assert_eq!(totals("Bark")?, (2, 0));
+    assert!(add(301)?);
+    assert_eq!(totals("Webhook")?, (2, 3));
+    Ok(())
+}
+
+#[test]
+fn upgrade_separates_legacy_forum_followers_once() -> Result<()> {
+    let c = memory();
+    register(&c, "node");
+    c.execute_batch(
+        "ALTER TABLE channel_queue DROP COLUMN merged;
+        INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent)
+        VALUES (1,'one',unixepoch(),0,'a','::1',22,'publickey',unixepoch()),
+               (1,'two',unixepoch(),0,'a','::1',22,'publickey',NULL);
+        INSERT INTO login_notes(seq,reason,quiet,leader,until_at) VALUES(2,'',0,1,0);
+        INSERT INTO channel_queue(channel,node,kind,at,body,login_seq)
+            VALUES('Email',1,'登录',unixepoch(),'sample',1);",
+    )?;
+    login_rules::init(&c)?;
+    login_rules::init(&c)?;
+    assert_eq!(
+        c.query_row("SELECT merged FROM channel_queue", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert!(
+        c.prepare("SELECT 1 FROM login_notes WHERE seq=2 AND leader IS NULL")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
 fn login_batches_are_bounded_idempotent_and_keep_all_rows() -> Result<()> {
     let c = memory();
     register(&c, "node");

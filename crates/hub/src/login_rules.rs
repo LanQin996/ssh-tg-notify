@@ -128,23 +128,32 @@ pub fn init(c: &Connection) -> Result<()> {
         c.execute_batch("ALTER TABLE channel_queue ADD COLUMN login_seq INTEGER;")?;
     }
     c.execute_batch("CREATE INDEX IF NOT EXISTS queued_login ON channel_queue(login_seq);")?;
+    if !c
+        .prepare("SELECT 1 FROM pragma_table_info('channel_queue') WHERE name='merged'")?
+        .exists([])?
+    {
+        // Preserve pending channel totals before separating old forum rows. A
+        // direct Telegram follower always has sent=0, never its own job.
+        c.execute_batch(
+            "ALTER TABLE channel_queue ADD COLUMN merged INTEGER NOT NULL DEFAULT 0;
+             UPDATE channel_queue SET merged=(SELECT count(*) FROM login_notes
+                WHERE leader=channel_queue.login_seq) WHERE login_seq IS NOT NULL;
+             UPDATE login_notes SET leader=NULL WHERE leader IS NOT NULL
+                AND EXISTS(SELECT 1 FROM logins WHERE seq=login_notes.seq AND sent IS NOT 0);",
+        )?;
+    }
     Ok(())
 }
 
-// Merge only unattempted, not-yet-due batches for exactly the same recipients.
-// A target removal, bot change or rule change must not revive a cancelled job.
-fn open_batch(c: &Connection, node: i64, e: &Event, tg: bool, at: i64) -> Result<Option<i64>> {
+// The login leader represents direct Telegram delivery only. Forum routing
+// uses the individual login rows and each extra channel has its own deadline.
+fn open_batch(c: &Connection, node: i64, e: &Event, at: i64) -> Result<Option<i64>> {
     Ok(c.query_row(
         "SELECT b.seq FROM login_notes b JOIN logins l ON l.seq=b.seq
          WHERE b.until_at>?1 AND l.node=?2 AND l.username=?3 AND l.ip=?4 AND l.method=?5
-           AND (l.sent IS NULL)=?6 AND l.attempts=0
-           AND (?6 OR EXISTS(SELECT 1 FROM active_channels))
-           AND NOT EXISTS(SELECT channel FROM active_channels EXCEPT
-               SELECT channel FROM channel_queue WHERE login_seq=b.seq)
-           AND NOT EXISTS(SELECT channel FROM channel_queue WHERE login_seq=b.seq EXCEPT
-               SELECT channel FROM active_channels)
+           AND l.sent IS NULL AND l.attempts=0 AND l.due>?1
          ORDER BY b.seq DESC LIMIT 1",
-        params![at, node, e.user, e.ip.to_string(), e.method, tg],
+        params![at, node, e.user, e.ip.to_string(), e.method],
         |r| r.get(0),
     )
     .optional()?)
@@ -170,18 +179,14 @@ pub fn store(
     let tg = send && notify;
     // Forum batches are cross-node. Keep per-origin batching for other channels.
     let routed = tg && crate::routing::active(c)?;
-    let merge = send
-        && reason.is_empty()
-        && rules.merge_minutes > 0
-        && (tg && !routed
-            || c.prepare_cached("SELECT 1 FROM active_channels")?
-                .exists([])?);
-    let leader = if merge {
-        open_batch(c, node, e, tg, at)?
+    let merge = send && reason.is_empty() && rules.merge_minutes > 0;
+    let tg_merge = merge && tg && !routed;
+    let leader = if tg_merge {
+        open_batch(c, node, e, at)?
     } else {
         None
     };
-    let due = if merge && leader.is_none() {
+    let due = if merge {
         at + i64::from(rules.merge_minutes) * 60
     } else {
         0
@@ -198,38 +203,61 @@ pub fn store(
             e.ip.to_string(),
             e.port,
             e.method,
-            (!tg || (!routed && leader.is_some())).then_some(0),
-            if routed { 0 } else { due }
+            (!tg || leader.is_some()).then_some(0),
+            if tg_merge && leader.is_none() { due } else { 0 }
         ],
     )?;
     let seq = c.last_insert_rowid();
-    if !reason.is_empty() || quiet || merge {
+    if !reason.is_empty() || quiet || tg_merge {
         c.execute(
             "INSERT INTO login_notes(seq,reason,quiet,leader,until_at) VALUES(?,?,?,?,?)",
-            params![seq, reason, quiet, leader, due],
+            params![
+                seq,
+                reason,
+                quiet,
+                leader,
+                if leader.is_none() { due } else { 0 }
+            ],
         )?;
     }
-    if send && leader.is_none() {
+    if send {
         let prefix = if reason.is_empty() {
             String::new()
         } else {
             format!("异常：{reason} · ")
         };
-        c.execute(
-            "INSERT INTO channel_queue(channel,node,kind,at,body,due,login_seq)
-            SELECT channel,id,'登录',?,name||' · '||?||'SSH 登录：'||?||' · '||?||' · '||?,?,?
-            FROM nodes CROSS JOIN active_channels WHERE id=?",
-            params![
-                e.occurred_at,
-                prefix,
-                e.user,
-                e.ip.to_string(),
-                e.method,
-                due,
-                seq,
-                node
-            ],
-        )?;
+        let mut channels = c.prepare_cached("SELECT channel FROM active_channels")?;
+        for channel in channels.query_map([], |r| r.get::<_, String>(0))? {
+            let channel = channel?;
+            if merge
+                && c.execute(
+                    "UPDATE channel_queue SET merged=merged+1 WHERE seq=(
+                   SELECT q.seq FROM channel_queue q JOIN logins l ON l.seq=q.login_seq
+                   WHERE q.channel=? AND q.node=? AND q.kind='登录' AND q.attempts=0
+                     AND q.due>? AND l.username=? AND l.ip=? AND l.method=?
+                   ORDER BY q.seq DESC LIMIT 1)",
+                    params![channel, node, at, e.user, e.ip.to_string(), e.method],
+                )? == 1
+            {
+                continue;
+            }
+            c.execute(
+                "INSERT INTO channel_queue(channel,node,kind,at,body,due,login_seq)
+            SELECT ?,id,'登录',?,name||' · '||?||'SSH 登录：'||?||' · '||?||' · '||?,?,?
+            FROM nodes WHERE id=?",
+                params![
+                    channel,
+                    e.occurred_at,
+                    prefix,
+                    e.user,
+                    e.ip.to_string(),
+                    e.method,
+                    due,
+                    seq,
+                    node
+                ],
+            )?;
+        }
     }
     Ok(true)
 }

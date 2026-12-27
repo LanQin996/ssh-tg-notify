@@ -206,6 +206,8 @@ Hub 可用 [Docker](DOCKER.md) 或原生模式，需使用包含新代码的构�
 
 任何域名、别名、可能覆盖该域名的通配符或其他站点引用均阻止自动退出。项目残缺、链接异常、数据库缺表、读取失败、没有其他正常站点或存在待处理请求时，不视为已删除。只有连续确认 10 分钟均已删除才会退出托管。观察间隔超过 3 分钟、时钟回退或证据中断将重新计时。不会删除证书、私钥、备份或 DNS 记录，也不会吊销证书。分机在 `/var/lib/lanqin-helper/retirement.json` 记录退出状态；下次本机保存授权清单时才整理只读配置。已退出的站点重建后需要重新授权。
 
+无法完成删除核对时，可运行 `sudo journalctl -u 'lanqin-cert-helper@*' --since '1 hour ago'` 查看“宝塔站点退出检查暂停”。同一原因连续出现时每 10 分钟提示一次，本机 `retirement-warning.json` 只记录提示时间和脱敏类别，不影响退出判定。
+
 使用 `sudo lanqin-node cert list` 核对站点。不能确认已删除时（例如多域名证书、非标准路径、最后一个站点、宝塔库不可读或有待处理订单），分机继续报告异常，不自动清理。确认已永久删除才执行 `sudo lanqin-node cert revoke <完整站点 ID>`，再执行 `sudo lanqin-node cert sync`。
 
 **反代参数调整**：允许在 `server` 或 `location` 中单独成行的代理连接、发送与读取超时、上传大小、响应和请求缓冲开关、`proxy_buffer_size`、`proxy_buffers`、`proxy_busy_buffers_size`、`proxy_temp_file_write_size`、`client_body_buffer_size`、分块传输、无效请求头处理开关及无语义空白行变化。域名、证书路径、反代目标、上游 TLS 校验和其他指令仍受原授权约束。HTTP 首签须能用受保护的备份重建原授权摘要，否则不自动接受更改。

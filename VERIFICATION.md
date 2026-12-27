@@ -1,5 +1,10 @@
 # SSH-TG Notify 验证记录
 
+## 1.16.1 通知合并与诊断
+
+- Windows：172 项 Rust、24 项前端测试通过；格式、Clippy、Vue 类型检查和 Linux x86_64 musl 全目标 `cargo check` 通过。
+- 使用临时数据库验证旧合并计数迁移、路由独立投递、动态添加扩展渠道、重试和窗口边界。验证站点退出诊断的限频与脱敏；未连接实际面板。
+
 ## 1.14.0 双架构构建、自动快照和分机自检
 
 - Windows / Git Bash 本地回归：139 项 Rust、24 项前端、6 项镜像和 8 项加固测试通过。Rust 格式、Clippy 严格检查、Vue 类型检查与生产构建、Bash 语法、ShellCheck、actionlint 和 Git 差异检查通过。

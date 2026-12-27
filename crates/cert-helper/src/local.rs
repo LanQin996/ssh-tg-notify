@@ -342,7 +342,14 @@ fn sync_grants() -> Result<Vec<Grant>> {
     let mut state = ledger()?;
     let before = state.clone();
     let deleted = if sites.iter().any(missing_config) {
-        panel_deletions(&sites).unwrap_or_default()
+        panel_deletions(&sites).unwrap_or_else(|error| {
+            if let Some(reason) =
+                retirement::diagnostic(&error, &root("retirement-warning.json"), now())
+            {
+                eprintln!("宝塔站点退出检查暂停，保留授权并重新计时：{reason}");
+            }
+            vec![]
+        })
     } else {
         vec![]
     };

@@ -26,6 +26,28 @@ pub struct Absence {
 
 pub type Ledger = BTreeMap<String, Absence>;
 
+// The helper is socket-activated, so rate limiting must survive process exits.
+// Never pass OS errors, paths, domain names or project JSON to journald.
+pub fn diagnostic(error: &anyhow::Error, marker: &Path, now: i64) -> Option<&'static str> {
+    let reason = if error.is::<rusqlite::Error>() {
+        "站点库读取失败，请核对表结构和数据库状态"
+    } else if error.is::<serde_json::Error>() {
+        "项目或待处理任务的配置格式异常"
+    } else if error.is::<io::Error>() {
+        "文件读取失败，请核对站点目录及权限"
+    } else {
+        "站点证据不足，请核对面板绑定、可用站点和目录权限"
+    };
+    if let Ok((last, previous)) = ssh_tg_common::read_json::<(i64, String)>(marker)
+        && previous == reason
+        && (0..600).contains(&now.saturating_sub(last))
+    {
+        return None;
+    }
+    let _ = ssh_tg_common::write_json(marker, &(now, reason));
+    Some(reason)
+}
+
 // Read every row, including aliases, before accepting any negative result.
 type Names = BTreeSet<String>;
 
@@ -220,6 +242,19 @@ pub fn observe(ledger: &mut Ledger, id: &str, missing: bool, now: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_are_bounded_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warning");
+        let err = anyhow::Error::from(io::Error::other("sensitive.test"));
+        let first = diagnostic(&err, &path, 10).unwrap();
+        assert!(!first.contains("sensitive"));
+        assert!(!fs::read_to_string(&path).unwrap().contains("sensitive"));
+        assert!(diagnostic(&err, &path, 609).is_none());
+        assert_eq!(diagnostic(&err, &path, 610), Some(first));
+        assert!(diagnostic(&anyhow::anyhow!("sensitive"), &path, 611).is_some());
+    }
 
     #[test]
     fn require_continuous_absence_and_never_revive_on_recreation() {
