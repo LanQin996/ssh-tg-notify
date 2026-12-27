@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { rate, reportPath, resultLabel } from '../src/lib/delivery.ts'
+import { queueWait, rate, reportPath, resultLabel } from '../src/lib/delivery.ts'
+
+test('queue age distinguishes an empty queue from a fresh task and long backlogs',()=>{
+  assert.equal(queueWait(null),'—')
+  assert.equal(queueWait(0),'0 秒')
+  assert.equal(queueWait(119),'1 分钟')
+  assert.equal(queueWait(90061),'25 小时 1 分钟')
+})
 
 test('delivery filters preserve false and encode non-ASCII kinds', () => {
   const path=reportPath({channel:'Telegram',kind:'登录',node:'42',failed:'false'},3)

@@ -3,6 +3,20 @@ CREATE TABLE IF NOT EXISTS tg_policy(
     target TEXT NOT NULL DEFAULT '', body TEXT, deadline INTEGER NOT NULL DEFAULT 0,
     retry INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO tg_policy(id) VALUES(1);
+CREATE TABLE IF NOT EXISTS tg_dispatch(
+    id INTEGER PRIMARY KEY CHECK(id=1), streak INTEGER NOT NULL DEFAULT -1,
+    limited_until INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO tg_dispatch(id) VALUES(1);
+CREATE TRIGGER IF NOT EXISTS tg_reset_streak AFTER UPDATE OF generation ON tg_policy
+    BEGIN UPDATE tg_dispatch SET streak=-1; END;
+-- History IDs identify individual sends, even when a retry is regrouped.
+-- No message text, destination or second outbox; retention follows history.
+CREATE TABLE IF NOT EXISTS tg_member(
+    history INTEGER NOT NULL REFERENCES delivery_history(seq) ON DELETE CASCADE,
+    item TEXT NOT NULL, kind TEXT NOT NULL, node INTEGER, received INTEGER NOT NULL,
+    generation INTEGER NOT NULL, attempt INTEGER NOT NULL, batch INTEGER NOT NULL,
+    retry_due INTEGER, PRIMARY KEY(history,item)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS tg_member_node ON tg_member(node,history);
 CREATE TABLE IF NOT EXISTS tg_plan(kind TEXT PRIMARY KEY, mode TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tg_domains(
     id TEXT PRIMARY KEY, app TEXT NOT NULL REFERENCES cert_app(id) ON DELETE CASCADE,
@@ -19,7 +33,7 @@ CREATE TRIGGER IF NOT EXISTS tg_unstamp AFTER UPDATE OF sent ON logins WHEN NEW.
 
 -- Never copy notification bodies into a secondary queue. Permissions, cancellation,
 -- retention and retries remain attached to the original rows.
-CREATE TEMP VIEW IF NOT EXISTS tg_pending(kind,item,node,received,due,attempts,name,detail,stamp,reason) AS
+CREATE TEMP VIEW IF NOT EXISTS tg_outbox(kind,item,node,received,due,attempts,name,detail,stamp,reason) AS
  SELECT CASE WHEN coalesce(b.reason,'')='' THEN 'login' ELSE 'risk' END,
     CAST(l.seq AS TEXT),l.node,coalesce(t.at,l.occurred),l.due,l.attempts,s.name,
     l.username||' · '||l.ip||' · '||l.method,l.occurred,coalesce(b.reason,'')
@@ -30,7 +44,6 @@ CREATE TEMP VIEW IF NOT EXISTS tg_pending(kind,item,node,received,due,attempts,n
     CAST(o.seq AS TEXT),o.node,o.occurred,o.due,o.attempts,s.name,'',o.occurred,''
  FROM presence_outbox o JOIN nodes s ON s.id=o.node
  WHERE s.revoked=0 AND s.secret_hash IS NOT NULL AND o.occurred>=unixepoch()-2592000
-   AND NOT EXISTS(SELECT 1 FROM presence_outbox p WHERE p.node=o.node AND p.seq<o.seq AND p.occurred>=unixepoch()-2592000)
  UNION ALL
  SELECT CASE WHEN q.kind='deployed' THEN 'deployed' WHEN q.kind='expiring' THEN 'expiry'
              WHEN q.kind IN ('connected','recovered') THEN 'component' ELSE 'failure' END,
@@ -40,3 +53,9 @@ CREATE TEMP VIEW IF NOT EXISTS tg_pending(kind,item,node,received,due,attempts,n
  UNION ALL
  SELECT 'domain',id,NULL,created,due,attempts,'',site,expires,CAST(stage AS TEXT)
  FROM tg_domains WHERE sent=0 AND created>unixepoch()-86400;
+
+-- Include blocked transitions in queue depth, not in the scheduler.
+CREATE TEMP VIEW IF NOT EXISTS tg_pending AS
+ SELECT * FROM tg_outbox o WHERE o.kind NOT IN ('offline','recovery')
+ OR NOT EXISTS(SELECT 1 FROM presence_outbox p WHERE p.node=o.node
+               AND p.seq<CAST(o.item AS INTEGER) AND p.occurred>=unixepoch()-2592000);

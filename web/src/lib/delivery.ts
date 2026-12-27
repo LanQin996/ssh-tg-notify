@@ -8,8 +8,27 @@ export interface Attempt {
   due:number|null
   attempt:number|null
   retryable:boolean
+  batch:boolean
+  count:number
+  nodes:number[]
 }
 export interface ChannelStats { channel:string; total:number; success:number }
+export interface QueueStats {
+  channel:string
+  pending:number
+  retries:number
+  merging:number
+  oldest_wait:number|null
+  next_retry:number|null
+  limited_until:number|null
+}
+
+export function queueWait(seconds:number|null) {
+  if (seconds===null) return '—'
+  if (seconds<60) return seconds+' 秒'
+  if (seconds<3600) return Math.floor(seconds/60)+' 分钟'
+  return Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分钟'
+}
 
 export function resultLabel(code:number) {
   if (code>=200 && code<300) return '已投递'

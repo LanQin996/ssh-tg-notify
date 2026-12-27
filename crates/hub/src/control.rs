@@ -144,25 +144,20 @@ pub fn history(
     retry: Option<u64>,
     node: Option<i64>,
     job: Option<(String, u32)>,
-) -> Result<()> {
+) -> Result<i64> {
+    let at = now();
     c.execute(
         "INSERT INTO delivery_history(at,channel,kind,code,due,node) VALUES(?,?,?,?,?,?)",
-        params![
-            now(),
-            channel,
-            kind,
-            code,
-            retry.map(|s| now() + s as i64),
-            node
-        ],
+        params![at, channel, kind, code, retry.map(|s| at + s as i64), node],
     )?;
+    let id = c.last_insert_rowid();
     if let Some((key, attempt)) = job {
         c.execute(
             "INSERT INTO delivery_attempt(history,attempt,item) VALUES(?,?,?)",
-            params![c.last_insert_rowid(), attempt, retry.map(|_| key)],
+            params![id, attempt, retry.map(|_| key)],
         )?;
     }
-    Ok(())
+    Ok(id)
 }
 pub fn status(c: &Connection, cfg: &Config, filter: &crate::delivery::Filter) -> Result<Value> {
     let username: Option<String> = c.query_row("SELECT username FROM console", [], |r| r.get(0))?;

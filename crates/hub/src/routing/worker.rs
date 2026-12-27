@@ -1,5 +1,8 @@
 use super::*;
 
+const MAX_INSTANT: i64 = 5;
+const MAX_OVERDUE: i64 = 120;
+
 #[derive(Debug)]
 struct Event {
     kind: String,
@@ -107,6 +110,7 @@ impl Event {
 pub(super) struct Job {
     pub body: Value,
     generation: i64,
+    batch: bool,
     items: Vec<Event>, // empty only for scheduled reports
     next_report: i64,
 }
@@ -152,17 +156,18 @@ fn report(c: &Connection, p: &Policy, at: i64) -> Result<Value> {
 }
 
 pub(super) fn next(c: &mut Connection, group: &str, at: i64) -> Result<Option<Job>> {
-    let Some((generation, raw, deadline, retry)) = c
+    let Some((generation, raw, deadline, retry, streak)) = c
         .query_row(
-            "SELECT generation,body,deadline,retry FROM tg_policy
-         WHERE body IS NOT NULL AND (SELECT tg FROM runtime_flags)=1",
-            [],
+            "SELECT generation,body,deadline,retry,streak FROM tg_policy CROSS JOIN tg_dispatch
+         WHERE body IS NOT NULL AND (SELECT tg FROM runtime_flags)=1 AND limited_until<=?",
+            [at],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             },
         )
@@ -188,9 +193,26 @@ pub(super) fn next(c: &mut Connection, group: &str, at: i64) -> Result<Option<Jo
             tx.execute("UPDATE tg_plan SET amount=amount+1 WHERE kind=?", [e.kind])?;
         }
     }
-    let first=tx.query_row("SELECT e.* FROM tg_pending e JOIN tg_plan p USING(kind)
-        WHERE p.mode IN ('instant','batch') AND e.due<=?1 AND (p.mode='instant' OR e.attempts>0 OR e.received<=?1-?2)
-        ORDER BY (p.mode='instant') DESC,e.received,e.item LIMIT 1",params![at,p.window],Event::read).optional()?;
+    // Reserve one slot after five instant sends. A batch overdue by two
+    // minutes can take the next slot, but never two in a row over instant.
+    let first = tx
+        .query_row(
+            "SELECT e.* FROM tg_pending e JOIN tg_plan p USING(kind)
+         WHERE p.mode IN ('instant','batch') AND e.due<=?1
+           AND (p.mode='instant' OR e.attempts>0 OR e.received<=?1-?2)
+         ORDER BY CASE WHEN p.mode='instant' THEN 1
+                       WHEN ?3 OR (?4 AND e.received<=?1-?2-?5) THEN 0
+                       ELSE 2 END,e.received,e.item LIMIT 1",
+            params![
+                at,
+                p.window,
+                streak >= MAX_INSTANT,
+                streak != 0,
+                MAX_OVERDUE
+            ],
+            Event::read,
+        )
+        .optional()?;
     if p.report
         && deadline <= at
         && retry <= at
@@ -204,6 +226,7 @@ pub(super) fn next(c: &mut Connection, group: &str, at: i64) -> Result<Option<Jo
         return Ok(Some(Job {
             body,
             generation,
+            batch: false,
             items: vec![],
             next_report: p.next(at),
         }));
@@ -257,6 +280,7 @@ pub(super) fn next(c: &mut Connection, group: &str, at: i64) -> Result<Option<Jo
     Ok(Some(Job {
         body: payload(group, rule.topic, rule.silent, &text),
         generation,
+        batch: rule.mode == "batch",
         items: entries,
         next_report: 0,
     }))
@@ -276,17 +300,42 @@ pub(super) fn finish(
     {
         return Ok(());
     }
-    let mut node = None;
-    let kind = if let Some(first) = job.items.first() {
-        if job.items.iter().all(|e| e.node == first.node) {
-            node = first.node;
-        }
+    if code == 429 {
+        tx.execute(
+            "UPDATE tg_dispatch SET limited_until=max(limited_until,?)",
+            [at + retry.unwrap_or(5) as i64],
+        )?;
+    }
+    if let Some(first) = job.items.first() {
+        let node = first
+            .node
+            .filter(|_| job.items.iter().all(|e| e.node == first.node));
+        let id = control::history(&tx, "Telegram", first.label(), code, retry, node, None)?;
+        tx.execute(
+            "UPDATE tg_dispatch SET streak=CASE WHEN ? THEN 0 ELSE max(0,streak)+1 END",
+            [job.batch],
+        )?;
+        let mut record = tx.prepare_cached(
+            "INSERT INTO tg_member(history,item,kind,node,received,generation,attempt,batch,retry_due)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+        )?;
         for e in &job.items {
-            if e.ack(&tx, retry, false, at)? && retry.is_none() {
+            let current = e.ack(&tx, retry, false, at)?;
+            if current && retry.is_none() {
                 tx.execute("UPDATE tg_plan SET amount=amount+1 WHERE kind=?", [&e.kind])?;
             }
+            record.execute(params![
+                id,
+                e.key,
+                e.kind,
+                e.node,
+                e.received,
+                job.generation,
+                e.attempts + 1,
+                job.batch,
+                retry.filter(|_| current).map(|s| at + s as i64)
+            ])?;
         }
-        first.label()
     } else {
         if let Some(secs) = retry {
             tx.execute("UPDATE tg_policy SET retry=?", [at + secs as i64])?;
@@ -294,10 +343,9 @@ pub(super) fn finish(
             tx.execute("UPDATE tg_policy SET deadline=?,retry=0", [job.next_report])?;
             tx.execute("UPDATE tg_plan SET amount=0 WHERE mode<>'record'", [])?;
         }
-        "日报"
-    };
+        control::history(&tx, "Telegram", "日报", code, retry, None, None)?;
+    }
     control::track(&tx, "send", code)?;
-    control::history(&tx, "Telegram", kind, code, retry, node, None)?;
     tx.commit()?;
     Ok(())
 }

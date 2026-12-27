@@ -5,14 +5,14 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { rate, reportPath, resultLabel, type Attempt, type ChannelStats } from '@/lib/delivery'
+import { queueWait, rate, reportPath, resultLabel, type Attempt, type ChannelStats, type QueueStats } from '@/lib/delivery'
 import { api, clock, errorText } from '@/lib/api'
 import MessageRoutes, { type RouteState } from './MessageRoutes.vue'
 interface Info {
   routing?: RouteState
   state:string; username:string|null; configured:boolean; paused:boolean; admin_id:number; chat_id:string
   checked:number|null; last:number|null; issue:number|null; channels:string[]; extra_pending:number
-  events:Attempt[]; stats:ChannelStats[]; more:boolean
+  events:Attempt[]; stats:ChannelStats[]; queues:QueueStats[]; more:boolean
 }
 const props=defineProps<{revision:number}>()
 const emit=defineEmits<{updated:[];rules:[]}>()
@@ -137,6 +137,23 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
       </div>
       <MessageRoutes v-if="info.configured && info.routing" :key="info.routing.generation" :state="info.routing"
         :disabled="busy || editing || info.paused" @busy="busy=$event" @saved="success='消息路由已更新。';load()"/>
+      <Card class="surface min-w-0 gap-0 py-0" :aria-busy="loading">
+        <div class="section-title"><h2>实时队列</h2>
+          <Button size="xs" variant="outline" :disabled="loading||busy" @click="load">{{loading?'刷新中…':'刷新队列'}}</Button>
+        </div>
+        <div class="grid gap-2 px-5 pb-3 text-xs sm:grid-cols-2 xl:grid-cols-4">
+          <div v-for="q in info.queues" :key="q.channel" class="grid content-start gap-2 rounded-lg border p-3 tabular-nums">
+            <div class="flex items-center justify-between gap-2">
+              <strong>{{q.channel}}</strong><span class="text-sm" :class="q.pending?'text-primary':'text-muted-foreground'">待发 {{q.pending}}</span>
+            </div>
+            <div class="flex justify-between"><span>合并中 {{q.merging}}</span><span :class="{'text-destructive':q.retries}">重试 {{q.retries}}</span></div>
+            <span class="text-muted-foreground">最长等待 {{queueWait(q.oldest_wait)}}</span>
+            <span v-if="q.next_retry">最早重试 {{clock(q.next_retry)}}</span>
+            <span v-if="q.limited_until" class="text-destructive">限流至 {{clock(q.limited_until)}}</span>
+          </div>
+        </div>
+        <p class="px-5 pb-4 text-xs leading-5 text-muted-foreground">按原队列任务统计，待发含合并及重试。随面板自动刷新，时间为北京时间。</p>
+      </Card>
       <Card class="surface min-w-0 gap-0 overflow-hidden py-0">
         <div class="section-title"><h2>投递记录</h2><span class="text-xs text-muted-foreground">北京时间</span></div>
         <div v-if="info.stats.length" class="grid gap-2 px-5 pb-4">
@@ -155,9 +172,14 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
         </div>
         <div class="overflow-x-auto"><table class="w-full whitespace-nowrap text-left text-sm" :aria-busy="loading"><thead><tr><th>时间</th><th>渠道 / 类型</th><th>尝试</th><th>结果</th><th>当次重试计划</th><th>操作</th></tr></thead>
           <tbody><tr v-for="item in info.events" :key="item.id">
-            <td>{{clock(item.at)}}<small class="cell-sub">#{{item.id}}</small></td>
-            <td>{{item.channel}}<small class="cell-sub">{{item.kind}} {{item.node?'· 分机 #'+item.node:''}}</small></td>
-            <td>{{item.attempt?'第 '+item.attempt+' 次':'—'}}</td>
+            <td>{{clock(item.at)}}<small class="cell-sub">{{item.batch?'批次 ':''}}#{{item.id}}</small></td>
+            <td>{{item.channel}}<small class="cell-sub">{{item.kind}} {{item.batch?'· '+item.count+' 条':''}} {{item.node?'· 分机 #'+item.node:''}}</small>
+              <details v-if="item.nodes.length>1" class="mt-1 max-w-56 whitespace-normal text-xs">
+                <summary class="cursor-pointer text-primary">{{item.nodes.length}} 台分机</summary>
+                <span class="break-words text-muted-foreground">#{{item.nodes.join('、#')}}</span>
+              </details>
+            </td>
+            <td>{{item.attempt?'第 '+item.attempt+' 次':item.batch?'次数不一':'—'}}</td>
             <td :class="item.code>=200&&item.code<300?'text-primary':'text-destructive'">{{resultLabel(item.code)}}</td>
             <td>{{item.due?clock(item.due):'—'}}</td>
             <td><Button v-if="item.retryable" size="xs" variant="outline" :disabled="busy||loading" @click="open(item.channel,item.id)">提前重试</Button><span v-else>—</span></td>
@@ -171,7 +193,7 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
       <Dialog :open="!!selected" @update:open="!$event&&!busy&&(selected=undefined)">
         <DialogContent v-if="selected" class="sm:max-w-md" :show-close-button="!busy">
           <DialogHeader><DialogTitle>{{selected.id?'提前重试 #'+selected.id:'测试 '+selected.channel}}</DialogTitle>
-            <DialogDescription>{{selected.id?'仅提前当前待重试任务，不会重新创建已取消的消息。':'向主控已配置的 '+selected.channel+' 目标发送一条真实测试消息，不会开启或关闭该渠道。'}}</DialogDescription>
+            <DialogDescription>{{selected.id?'仅提前原任务。合并批次将一并提前，若有任务已更新或取消则不执行。':'向主控已配置的 '+selected.channel+' 目标发送一条真实测试消息，不会开启或关闭该渠道。'}}</DialogDescription>
           </DialogHeader>
           <form class="grid gap-3" @submit.prevent="perform">
             <Input v-model.trim="confirmCode" aria-label="确认动态码" placeholder="新的 6 位动态码" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required :disabled="busy"/>
