@@ -2,7 +2,7 @@
 use rusqlite::{Connection, params};
 use ssh_tg_common::{AgentConfig, DAY, now, read_json, sha256};
 use std::{
-    io::Write,
+    io::{Seek, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -10,24 +10,20 @@ use std::{
 struct Hub<'a>(&'a Path);
 impl Hub<'_> {
     fn run(&self, args: &[&str], input: &str, success: bool) -> String {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_ssh-tg-hub"))
+        // An existing config is rejected before the CLI reads stdin. Prepare
+        // all input before spawning so that a fast exit cannot break a pipe.
+        let mut stdin = tempfile::tempfile_in(self.0).unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        stdin.rewind().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ssh-tg-hub"))
             .current_dir(self.0)
             .args(["--config", "hub.json", "--db", "hub.db"])
             .args(args)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(stdin))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .output()
             .unwrap();
-        if !input.is_empty() {
-            process
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-        }
-        let output = process.wait_with_output().unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(!stdout.contains("123:test") && !stderr.contains("123:test"));
