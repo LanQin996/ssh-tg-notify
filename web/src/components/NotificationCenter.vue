@@ -18,6 +18,7 @@ const props=defineProps<{revision:number}>()
 const emit=defineEmits<{updated:[];rules:[]}>()
 const info=ref<Info>()
 const editing=ref(false)
+const replacingToken=ref(false)
 const busy=ref(false)
 const error=ref('')
 const success=ref('')
@@ -66,16 +67,20 @@ function move(next:number){page.value=next;void load()}
 watch(filters,()=>move(1))
 watch(()=>props.revision,load,{immediate:true})
 function edit(value:boolean){
+  replacingToken.value=false
   form.bot_token='';form.admin_id=String(info.value?.admin_id||'');form.chat_id=info.value?.chat_id||''
   code.value='';editing.value=value;error.value=success.value=''
 }
 async function submit(action:'save'|'test'|'pause'|'resume'){
   if(!info.value||busy.value)return
-  if(editing.value&&(!form.bot_token||!form.admin_id)){error.value='请输入 Token 和管理员 ID。';return}
+  const token=(!info.value.configured||replacingToken.value) ? form.bot_token.trim() : ''
+  if(editing.value&&!info.value.configured&&!token){error.value='首次绑定机器人需要填写 Bot Token。';return}
+  if(editing.value&&!form.admin_id){error.value='请输入管理员 ID。';return}
   if((action==='pause'||action==='save'&&info.value.configured)&&!confirm('切换或停用机器人会取消待发的 Telegram 通知，登录记录不受影响。确认继续？'))return
   busy.value=true;error.value=success.value=''
   try{
-    const result=await api<{username:string|null}>('bot',{action,code:code.value,...(editing.value?form:{})})
+    const changes=editing.value ? {admin_id:form.admin_id,chat_id:form.chat_id,bot_token:token||undefined} : {}
+    const result=await api<{username:string|null}>('bot',{action,code:code.value,...changes})
     if(action!=='test')edit(false)
     success.value=action==='pause'?'已停用 Telegram。':action==='test'?'测试消息已发送，配置未改变。':'已验证并启用 '+(result.username?'@'+result.username:'Telegram')+'。'
     await load();emit('updated')
@@ -92,8 +97,12 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
           <div class="section-title"><h2 class="flex items-center gap-2"><Bot class="size-5 text-primary"/>Telegram Bot</h2><span class="rounded-full bg-muted px-3 py-1 text-xs" :class="info.issue!==null?'text-destructive':'text-primary'">{{info.state}}</span></div>
           <form class="grid gap-4 border-t p-5" @submit.prevent="submit(editing?'save':'test')">
             <template v-if="editing">
-              <p class="text-xs leading-5 text-muted-foreground">请先给机器人发 /start。保存时会自动测试投递，失败则保留原配置。密钥保存后无法查看。</p>
-              <label>Bot Token<Input v-model.trim="form.bot_token" required type="password" autocomplete="off" placeholder="粘贴 BotFather 提供的 Token"/></label>
+              <p class="text-xs leading-5 text-muted-foreground">{{info.configured?'修改管理员或通知群时无需重新填写 Token。':'请先给机器人发 /start。'}}保存时会自动测试投递，失败则保留原配置。</p>
+              <div v-if="info.configured" class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-sm">Bot Token · 已保存</span>
+                <Button type="button" size="sm" variant="outline" :disabled="busy" @click="form.bot_token='';replacingToken=!replacingToken">{{replacingToken?'取消更换':'更换 Token'}}</Button>
+              </div>
+              <label v-if="!info.configured || replacingToken">{{info.configured?'新 Bot Token':'Bot Token'}}<Input v-model.trim="form.bot_token" :required="!info.configured" type="password" autocomplete="new-password" :placeholder="info.configured?'留空沿用已保存的 Token':'粘贴 BotFather 提供的 Token'"/></label>
               <div class="grid gap-3 sm:grid-cols-2"><label>管理员 ID<Input v-model.trim="form.admin_id" required inputmode="numeric" pattern="[1-9][0-9]*"/></label><label>通知 Chat ID<Input v-model.trim="form.chat_id" placeholder="默认使用管理员 ID"/></label></div>
             </template>
             <dl v-else class="detail-list">

@@ -173,8 +173,19 @@ async fn bot_action(
         };
     }
     match action {
-        "save" | "test" if !input.bot_token.trim().is_empty() => {
-            cfg.bot_token = input.bot_token.trim().to_owned();
+        "test"
+            if input.bot_token.trim().is_empty()
+                && input.admin_id.is_empty()
+                && input.chat_id.is_empty()
+                && !cfg.bot_token.is_empty() => {}
+        "save" | "test" => {
+            // A destination edit never needs a round trip of the stored secret.
+            let token = input.bot_token.trim();
+            if !token.is_empty() {
+                cfg.bot_token = token.to_owned();
+            } else if cfg.bot_token.is_empty() {
+                return invalid("首次绑定机器人需要填写 Bot Token");
+            }
             cfg.admin_id = input.admin_id.trim().parse().unwrap_or(0);
             cfg.chat_id = input.chat_id.trim().into();
             if cfg.chat_id.is_empty() {
@@ -184,10 +195,6 @@ async fn bot_action(
         }
         "pause" if cfg.telegram_enabled() => cfg.paused = true,
         "resume" if cfg.paused => cfg.paused = false,
-        "test"
-            if input.admin_id.is_empty()
-                && input.chat_id.is_empty()
-                && !cfg.bot_token.is_empty() => {}
         _ => return invalid("请提供完整的机器人配置"),
     }
     if cfg.validate().is_err() || cfg.bot_token.is_empty() {

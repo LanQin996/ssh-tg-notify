@@ -425,6 +425,13 @@ async fn bot_binding_checks_delivery_before_commit_and_does_not_echo_token() -> 
     let at = now();
     let first = otp().generate(at as u64);
     let second = otp().generate((at + 30) as u64);
+    let missing = browser
+        .post("/ui-api/bot")
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"action":"save","admin_id":"42","chat_id":"42","code":first}))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), 400);
     assert_eq!(send("42", "invalid".into()).await?.status(), 403);
     let failed = send("-100", first).await?;
     assert_eq!(failed.status(), 400);
@@ -445,6 +452,79 @@ async fn bot_binding_checks_delivery_before_commit_and_does_not_echo_token() -> 
         db.run(move |c| Ok(crate::control::profile(c, &cfg, true)?.telegram_enabled()))
             .await?
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_recipient_edits_use_stored_token_for_test_and_save() -> Result<()> {
+    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mock = listen(
+        Router::new()
+            .route(
+                "/getMe",
+                post(|| async { Json(json!({"ok":true,"result":{"username":"fixture_bot"}})) }),
+            )
+            .route(
+                "/getWebhookInfo",
+                post(|| async { Json(json!({"ok":true,"result":{"url":""}})) }),
+            )
+            .route(
+                "/sendMessage",
+                post(move |Json(msg): Json<Value>| {
+                    tx.send(msg["chat_id"].clone()).unwrap();
+                    async { Json(json!({"ok":true,"result":{"message_id":1}})) }
+                }),
+            ),
+    )
+    .await;
+    let cfg = crate::config::Config::from_input(
+        &b"https://notify.example.org\n123:test\n42\n42\nhub\n"[..],
+        None,
+    )?;
+    let c = database::open(Path::new(":memory:"))?;
+    crate::control::profile(&c, &cfg, true)?;
+    let mut db = Db::new(c);
+    db.profile = Some(Arc::new(cfg.clone()));
+    let mut panel = Panel::new(admin(), db.clone(), ORIGIN)?;
+    panel.mock_bot = Some(crate::bot::Telegram::mock(mock));
+    let session = random_hex()?;
+    panel
+        .sessions
+        .lock()
+        .await
+        .insert(sha256(&session), Instant::now() + Duration::from_secs(60));
+    let browser = Browser {
+        http: http_client()?,
+        base: listen(routes(Arc::new(panel), cfg.scope(), 42)).await,
+    };
+    let cookie = format!("{COOKIE}={session}");
+    let at = now() as u64;
+    for (action, delta) in [("test", 0), ("save", 30)] {
+        let mut body = json!({"action":action,"admin_id":"43","chat_id":"-100123","code":otp().generate(at+delta)});
+        if action == "test" {
+            body["bot_token"] = json!("  ");
+        }
+        let response = browser
+            .post("/ui-api/bot")
+            .header(header::COOKIE, &cookie)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 200);
+        assert!(!response.text().await?.contains("123:test"));
+        assert_eq!(received.try_recv()?, "-100123");
+        assert_eq!(received.try_recv()?, 43);
+        let base = cfg.clone();
+        let stored = db
+            .run(move |c| crate::control::profile(c, &base, false))
+            .await?;
+        assert!(stored.bot_token == cfg.bot_token);
+        assert_eq!(
+            stored.chat_id,
+            if action == "test" { "42" } else { "-100123" }
+        );
+        assert_eq!(stored.admin_id, if action == "test" { 42 } else { 43 });
+    }
     Ok(())
 }
 
