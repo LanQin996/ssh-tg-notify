@@ -21,6 +21,8 @@ export interface Server {
   seen: number | null
   status: NodeState
   team: string
+  tags: string[]
+  maintenance_until: number | null
   version: string | null
   previous_version: string | null
   version_changed: number | null

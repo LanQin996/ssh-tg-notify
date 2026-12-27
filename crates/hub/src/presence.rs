@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
 use ssh_tg_common::{HEARTBEAT, Host, RETENTION, now, timestamp};
 use std::time::Duration;
 
@@ -50,11 +51,15 @@ fn scan(db: &Connection, at: i64) -> Result<bool> {
     if !settings::load(&tx)?.status_alerts {
         return Ok(false);
     }
+    // Evaluate the whole outage, not just the instant of this scan: a restart
+    // or a short window may put the first scan after maintenance has ended.
     let changed = tx.execute(
         "INSERT INTO presence_outbox(node,last_seen,occurred,recovered)
          SELECT id,seen,?1,0 FROM nodes WHERE revoked=0 AND secret_hash IS NOT NULL
-           AND seen<?2 AND NOT EXISTS (SELECT 1 FROM presence_down WHERE node=nodes.id)",
-        params![at, at - STALE],
+           AND seen<?2 AND NOT EXISTS (SELECT 1 FROM presence_down WHERE node=nodes.id)
+           AND NOT EXISTS (SELECT 1 FROM node_maintenance WHERE node=nodes.id
+                           AND started<=?1 AND until_at>nodes.seen+?3)",
+        params![at, at - STALE, STALE + 1],
     )?;
     // Track the outage even when only recovery notifications are enabled.
     tx.execute(
@@ -107,10 +112,25 @@ pub fn heartbeat_at(
     let Some((id, previous, outage)) = row else {
         return Ok(false);
     };
+    // The node's last heartbeat is the open interval. Persist it as history
+    // before overwriting seen, independently of the notification switches.
+    if let Some(seen) = previous
+        && seen < at - STALE
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO node_outages(node,last_seen,recovered) VALUES(?,?,?)",
+            params![id, seen, at],
+        )?;
+    }
     if let Some(seen) = previous
         && notify
         && outage != Some(false)
         && (outage.is_some() || seen < at - STALE)
+        && !tx
+            .prepare_cached(
+                "SELECT 1 FROM node_maintenance WHERE node=? AND started<=? AND until_at>?",
+            )?
+            .exists(params![id, at, seen + STALE + 1])?
         && settings::load(&tx).is_ok_and(|prefs| prefs.status_alerts)
     {
         let missed = outage.is_none()
@@ -141,6 +161,22 @@ pub fn heartbeat_at(
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+pub fn history(db: &Connection, id: i64, at: i64) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT seen AS last_seen,NULL AS recovered FROM nodes
+         WHERE id=?1 AND revoked=0 AND secret_hash IS NOT NULL AND seen<?2
+         UNION ALL
+         SELECT last_seen,recovered FROM node_outages WHERE node=?1 AND recovered>=?3
+         ORDER BY last_seen DESC LIMIT 20",
+    )?;
+    let cutoff = at - crate::control::days(db)? * ssh_tg_common::DAY;
+    let rows = stmt.query_map(params![id, at - STALE, cutoff], |r| {
+        let last_seen: i64 = r.get(0)?;
+        Ok(json!({"offline_at": last_seen + STALE + 1, "recovered": r.get::<_,Option<i64>>(1)?}))
+    })?;
+    Ok(json!({"now":at, "outages":rows.collect::<rusqlite::Result<Vec<_>>>()?}))
 }
 
 pub fn next_pending(db: &mut Connection) -> Result<Option<Pending>> {

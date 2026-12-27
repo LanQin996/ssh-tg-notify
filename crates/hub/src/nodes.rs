@@ -114,17 +114,21 @@ pub fn ingest(
         .optional()?;
     let Some(id) = id else { return Ok(None) };
     let prefs = crate::settings::load(&tx).unwrap_or_default();
+    let at = now();
+    // Suppress both live reports and delayed Agent replays from a maintenance window.
     let enabled = prefs.login_alerts
         && tx.query_row(
-            "SELECT COALESCE((SELECT login FROM node_policy WHERE node=?),1)",
-            [id],
+            "SELECT COALESCE((SELECT login FROM node_policy WHERE node=?1),1)
+             AND NOT EXISTS(SELECT 1 FROM node_maintenance WHERE node=?1 AND
+                 ((started<=?2 AND until_at>?2) OR (started<=?3 AND until_at>?3)))",
+            params![id, at, event.occurred_at],
             |r| r.get::<_, bool>(0),
         )?;
-    if event.occurred_at < now() - crate::control::days(&tx)? * ssh_tg_common::DAY {
+    if event.occurred_at < at - crate::control::days(&tx)? * ssh_tg_common::DAY {
         return Ok(Some(false));
     }
     let inserted =
-        crate::login_rules::store(&tx, id, event, &prefs.login_rules, enabled, notify, now())?;
+        crate::login_rules::store(&tx, id, event, &prefs.login_rules, enabled, notify, at)?;
     tx.commit()?;
     Ok(Some(inserted))
 }

@@ -2,7 +2,6 @@
 use super::*;
 use crate::{bot::Telegram, control, snapshots};
 use axum::extract::{Path, Query};
-use rusqlite::params;
 use serde_json::Value;
 
 pub(super) fn routes(p: Shared) -> Router {
@@ -15,7 +14,7 @@ pub(super) fn routes(p: Shared) -> Router {
                 .layer(DefaultBodyLimit::max(65536)),
         )
         .route("/ui-api/system", get(system).post(change))
-        .route("/ui-api/nodes/{id}/policy", post(policy))
+        .route("/ui-api/nodes/{id}/policy", get(history).post(policy))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(p)
 }
@@ -242,56 +241,26 @@ async fn bot_action(
     )
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Policy {
-    team: String,
-    login: bool,
-    offline: bool,
-    recovery: bool,
-}
 async fn policy(
     State(p): State<Shared>,
     Path(id): Path<i64>,
-    Json(input): Json<Policy>,
+    Json(mut input): Json<crate::fleet::Policy>,
 ) -> Response {
-    let team = input.team.trim().to_string();
-    if id < 1 || !team.is_empty() && !ssh_tg_common::label(&team, 64) {
-        return invalid("分组名称不合法，最多 64 字节");
+    if !input.validate(id) {
+        return invalid("请检查分组、标签、维护时长或分机编号（最多 100 台）");
     }
-    let result =
-        p.db.run(move |c| {
-            let tx = c.transaction()?;
-            let n = tx.execute(
-                "INSERT INTO node_policy(node,team,login,offline,recovery)
-             SELECT id,?,?,?,? FROM nodes WHERE id=? AND revoked=0
-             ON CONFLICT(node) DO UPDATE SET team=excluded.team,login=excluded.login,
-             offline=excluded.offline,recovery=excluded.recovery",
-                params![team, input.login, input.offline, input.recovery, id],
-            )?;
-            anyhow::ensure!(n == 1, "分机不可用");
-            if !input.login {
-                tx.execute(
-                    "UPDATE logins SET sent=0 WHERE node=? AND sent IS NULL",
-                    [id],
-                )?;
-            }
-            tx.execute(
-                "DELETE FROM presence_outbox WHERE node=? AND
-             ((recovered=0 AND NOT ?) OR (recovered=1 AND NOT ?))",
-                params![id, input.offline, input.recovery],
-            )?;
-            tx.execute(
-                "DELETE FROM channel_queue WHERE node=? AND ((kind='登录' AND NOT ?)
-             OR (kind='离线' AND NOT ?) OR (kind='恢复' AND NOT ?))",
-                params![id, input.login, input.offline, input.recovery],
-            )?;
-            control::audit(&tx, "更新分组与通知规则", Some(id))?;
-            tx.commit()?;
-            Ok(json!({"ok":true}))
-        })
-        .await;
-    response(result)
+    match p.db.run(move |c| input.save(c)).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => invalid("存在不可用或已撤销的分机，未保存任何更改"),
+        Err(e) => response(Err(e)),
+    }
+}
+
+async fn history(State(p): State<Shared>, Path(id): Path<i64>) -> Response {
+    response(
+        p.db.run(move |c| crate::presence::history(c, id, now()))
+            .await,
+    )
 }
 async fn system(State(p): State<Shared>) -> Response {
     let result =

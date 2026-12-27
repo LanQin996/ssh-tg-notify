@@ -100,8 +100,11 @@ fn snapshot(
          COALESCE(p.team,''),COALESCE(p.login,1),COALESCE(p.offline,1),COALESCE(p.recovery,1),
          o.version,o.previous,o.changed,o.health,
          (SELECT max(occurred) FROM logins WHERE node=n.id),
-         s.node,s.total,s.expiring,s.failed,s.seen,s.updated,r.expires
+         s.node,s.total,s.expiring,s.failed,s.seen,s.updated,r.expires,t.tags,
+         (SELECT max(until_at) FROM node_maintenance WHERE node=n.id AND started<=?1
+          AND until_at>?1 AND n.revoked=0)
          FROM nodes n LEFT JOIN node_policy p ON p.node=n.id
+         LEFT JOIN node_tags t ON t.node=n.id
          LEFT JOIN node_observation o ON o.node=n.id
          LEFT JOIN cert_scope s ON s.node=n.id
          LEFT JOIN cert_requests r ON r.node=n.id AND r.expires>?1 ORDER BY n.id",
@@ -142,6 +145,8 @@ fn snapshot(
             "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
             "hostname": r.get::<_, Option<String>>(2)?, "os": r.get::<_, Option<String>>(3)?,
             "seen": seen, "status": status, "team":r.get::<_,String>(8)?,
+            "tags":r.get::<_,Option<String>>(24)?.map(|s| serde_json::from_str::<Vec<String>>(&s)).transpose()?.unwrap_or_default(),
+            "maintenance_until":r.get::<_,Option<i64>>(25)?,
             "login":r.get::<_,bool>(9)?,"offline":r.get::<_,bool>(10)?,"recovery":r.get::<_,bool>(11)?,
             "version":r.get::<_,Option<String>>(12)?, "previous_version":r.get::<_,Option<String>>(13)?,
             "version_changed":r.get::<_,Option<i64>>(14)?, "health":health,

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Archive, ArrowDownUp, BellOff, Check, ChevronLeft, ChevronRight, Ellipsis, FileClock, Folder, KeyRound, LoaderCircle, Pencil, Plus, RotateCcw, Search, SearchX, Server, Settings2, Unplug, X } from '@lucide/vue'
-import { SwitchRoot, SwitchThumb } from 'reka-ui'
+import { Archive, ArrowDownUp, BellOff, Check, ChevronLeft, ChevronRight, Ellipsis, FileClock, Folder, KeyRound, Pencil, Plus, RotateCcw, Search, SearchX, Server, Settings2, Unplug, X } from '@lucide/vue'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
@@ -9,9 +8,11 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogTitle, DialogHeader, DialogDescription } from '@/components/ui/dialog'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Select, SelectTrigger, SelectContent, SelectValue, SelectItem } from '@/components/ui/select'
-import { ago, api, errorText, clock, labels, type Overview, type Server as Machine } from '@/lib/api'
+import { ago, clock, labels, type Overview, type Server as Machine } from '@/lib/api'
 import { cachedVersion, compareVersion, filterDefaults, fleetSummary, healthIssues, inventoryCsv, paired, serverList, versionLabels, type FleetFilter, type NodeFilter, type NodeFilters } from '@/lib/serverList'
 import NodeHealth from './NodeHealth.vue'
+import FleetPolicy from './FleetPolicy.vue'
+import OutageHistory from './OutageHistory.vue'
 import StatePill from './StatePill.vue'
 
 const props = defineProps<{ data: Overview }>()
@@ -80,27 +81,36 @@ function heartbeat(node: Machine){
 const selected=ref<Machine>()
 const current=computed(()=>props.data.nodes.find(n=>n.id===selected.value?.id))
 const saving=ref(false)
-const error=ref('')
 const notice=ref('')
-const rules=[{key:'login',title:'SSH 登录'},{key:'offline',title:'分机离线'},{key:'recovery',title:'恢复在线'}] as const
 const settings=ref(false)
+const checked=ref<number[]>([])
+const batch=ref<Machine[]>([])
+const allOnPage=computed(()=>rows.value.length>0 && rows.value.every(n=>checked.value.includes(n.id)))
+watch(filters,()=>checked.value=[],{deep:true})
+watch(list,value=>{
+  const available=new Set(value.visible.filter(n=>n.status!=='revoked').map(n=>n.id))
+  checked.value=checked.value.filter(id=>available.has(id))
+})
+function togglePage(){
+  const ids=new Set(rows.value.map(n=>n.id))
+  checked.value=allOnPage.value ? checked.value.filter(id=>!ids.has(id)) : [...new Set([...checked.value,...ids])]
+}
+function startBatch(){
+  batch.value=list.value.visible.filter(n=>checked.value.includes(n.id) && n.status!=='revoked')
+  notice.value=''
+}
 function show(node:Machine, edit=false) {
-  error.value=notice.value=''
+  notice.value=''
   settings.value=edit || !paired(node)
   selected.value={...node}
 }
-async function save(){
-  if(!selected.value || saving.value || !current.value || current.value.status==='revoked')return
-  const {id,team,login,offline,recovery}=selected.value
-  if(new TextEncoder().encode(team.trim()).length>64){error.value='分组名称最长 64 字节，请缩短后再试。';return}
-  saving.value=true;error.value=''
-  try{
-    await api('nodes/'+id+'/policy',{team:team.trim(),login,offline,recovery})
-    if(filters.value.group!=='all' && filters.value.group!=='team:'+team.trim()) filters.value.group='all'
-    notice.value=selected.value.name+' 的分组与通知已保存'
-    selected.value=undefined
-    emit('updated')
-  }catch(e){error.value=errorText(e)}finally{saving.value=false}
+function saved(team?:string){
+  if(team!==undefined && filters.value.group!=='all' && filters.value.group!=='team:'+team) filters.value.group='all'
+  notice.value=(selected.value?.name??(batch.value.length+' 台分机'))+' 的设置已保存'
+  selected.value=undefined
+  batch.value=[]
+  checked.value=[]
+  emit('updated')
 }
 </script>
 <template>
@@ -135,7 +145,7 @@ async function save(){
     <div v-if="counts[filters.state] || filtered" class="toolbar">
       <div class="search-box relative min-w-0">
         <Search class="form-icon"/>
-        <Input v-model="filters.search" class="pr-9 pl-10" placeholder="搜索名称、主机名或 ID" aria-label="搜索分机" @keydown.esc="filters.search=''"/>
+        <Input v-model="filters.search" class="pr-9 pl-10" placeholder="搜索名称、标签、主机名或 ID" aria-label="搜索分机" @keydown.esc="filters.search=''"/>
         <Button v-if="filters.search" variant="ghost" size="icon-xs" aria-label="清空搜索" class="absolute top-1/2 right-2 -translate-y-1/2" @click="filters.search=''"><X/></Button>
       </div>
       <Select v-model="filters.group">
@@ -159,6 +169,14 @@ async function save(){
     </div>
     <div v-if="notice" role="status" class="inline-message"><Check class="size-4 shrink-0"/><span class="min-w-0 flex-1 truncate">{{notice}}</span><Button size="icon-xs" variant="ghost" aria-label="关闭提示" @click="notice=''"><X/></Button></div>
     <div v-if="archive && rows.length" class="inline-message"><Archive class="size-4 shrink-0"/>旧凭据已失效，登录记录仍可查看。重新接入会创建新的分机身份。</div>
+    <div v-if="!archive && rows.length" class="inline-message flex-wrap">
+      <label class="flex cursor-pointer items-center gap-2">
+        <input type="checkbox" :checked="allOnPage" :indeterminate="!allOnPage && rows.some(n=>checked.includes(n.id))" @change="togglePage"/>全选本页
+      </label>
+      <span role="status">已选 {{checked.length}} 台{{checked.length>100?' · 每批最多 100 台':''}}</span>
+      <Button v-if="checked.length" variant="ghost" size="xs" @click="checked=[]">清空</Button>
+      <Button class="ml-auto" size="sm" variant="outline" :disabled="!checked.length || checked.length>100" @click="startBatch"><Settings2/>批量设置</Button>
+    </div>
     <Table v-if="rows.length" class="server-table">
       <TableHeader><TableRow>
         <TableHead class="identity">分机名称</TableHead><TableHead class="status">状态</TableHead>
@@ -168,16 +186,23 @@ async function save(){
       <TableBody>
         <TableRow v-for="node in rows" :key="node.id">
           <TableCell class="identity">
-            <button class="node-name" :aria-label="'查看分机详情：'+node.name" @click="show(node)">
+            <div class="flex items-center gap-2">
+            <input v-if="!archive" v-model="checked" type="checkbox" :aria-label="'选择分机：'+node.name" :value="node.id"/>
+            <button class="node-name min-w-0" :aria-label="'查看分机详情：'+node.name" @click="show(node)">
               <span class="server-icon"><Server/></span>
               <span class="min-w-0"><strong class="block truncate" :title="node.name">{{node.name}}</strong>
                 <small class="meta truncate" :title="node.hostname??undefined">#{{node.id}} · {{node.hostname || '尚未接入'}}</small>
               </span>
             </button>
+            </div>
           </TableCell>
-          <TableCell class="status"><StatePill :status="node.status"/></TableCell>
+          <TableCell class="status">
+            <StatePill :status="node.status"/>
+            <small v-if="node.maintenance_until" class="mt-1 block text-xs text-[var(--warn)]" :title="'至 '+clock(node.maintenance_until)+'（北京时间）'">维护中</small>
+          </TableCell>
           <TableCell class="group-cell">
             <span class="group-name" :class="{'text-muted-foreground':!node.team}" :title="node.team||'未分组'"><Folder class="size-3.5 shrink-0 text-muted-foreground"/><span class="truncate">{{node.team||'未分组'}}</span></span>
+            <small v-if="node.tags.length" class="block min-w-0 truncate text-xs text-muted-foreground" :title="node.tags.join(' · ')">{{node.tags.join(' · ')}}</small>
             <small v-if="!node.login && !archive" class="meta flex items-center gap-1"><BellOff class="size-3"/>登录静音</small>
           </TableCell>
           <TableCell class="system">
@@ -265,28 +290,26 @@ async function save(){
         <dt>分机版本</dt><dd>{{current.version?'v'+current.version:'暂无上报'}} · 主控 v{{data.version}}</dd>
         <dt>最后心跳</dt><dd>{{current.seen?clock(current.seen)+'（北京时间）':heartbeat(current)}}</dd>
         <template v-if="current.status==='revoked' || !settings"><dt>{{current.status==='revoked'?'原分组':'所属分组'}}</dt><dd>{{current.team||'未分组'}}</dd></template>
+        <template v-if="current.tags.length && (!settings || current.status==='revoked')"><dt>标签</dt><dd class="break-words">{{current.tags.join(' · ')}}</dd></template>
+        <template v-if="current.maintenance_until"><dt>维护中</dt><dd class="text-[var(--warn)]">至 {{clock(current.maintenance_until)}}（北京时间）</dd></template>
       </dl>
+      <OutageHistory v-if="!waiting(current) && (!settings || current.status==='revoked')" :key="current.id" :id="current.id"/>
       <NodeHealth v-if="paired(current) && !settings" :node="current" :limit="data.queue_limit" :now="data.now" :target="target" :cached="!!cache" @logs="emit('logs',current.id)"/>
       <template v-else-if="current.status==='revoked'">
         <p class="text-sm text-muted-foreground">旧凭据已失效，重新接入不会恢复旧身份。</p>
         <Button variant="outline" @click="selected=undefined">关闭</Button>
       </template>
-      <form v-else class="grid min-w-0 gap-4 border-t pt-4" @submit.prevent="save">
-        <label class="grid gap-2 font-medium">分组<Input v-model="selected.team" list="teams" placeholder="输入新分组，留空表示未分组" :disabled="saving"/></label>
-        <datalist id="teams"><option v-for="name in teams" :key="name" :value="name"/></datalist>
-        <div v-if="teams.length" class="-mt-2 flex flex-wrap gap-1">
-          <Button v-for="name in teams.slice(0,5)" :key="name" type="button" size="xs" :variant="selected.team===name?'default':'secondary'" class="max-w-full" :disabled="saving" @click="selected.team=name"><span class="truncate">{{name}}</span></Button>
-        </div>
-        <div class="divide-y rounded-lg border px-4">
-          <div v-for="rule in rules" :key="rule.key" class="flex items-center justify-between py-3 text-sm">
-            <label :for="'rule-'+rule.key" class="grow cursor-pointer">{{rule.title}}通知</label>
-            <SwitchRoot :id="'rule-'+rule.key" v-model="selected[rule.key]" class="rule-switch" :aria-label="rule.title+'通知'" :disabled="saving"><SwitchThumb/></SwitchRoot>
-          </div>
-        </div>
-        <p class="text-xs leading-5 text-muted-foreground">全局规则也需开启。关闭会取消对应的待发通知，不会删除登录记录。</p>
-        <p v-if="error" role="alert" class="text-sm text-destructive">{{error}}</p>
-        <div class="flex justify-end gap-2"><Button type="button" variant="outline" :disabled="saving" @click="selected=undefined">取消</Button><Button :disabled="saving"><LoaderCircle v-if="saving" class="animate-spin"/>保存设置</Button></div>
-      </form>
+      <FleetPolicy v-if="current.status!=='revoked'" v-show="settings" v-model:saving="saving" :original="selected" :ids="[selected.id]" :teams="teams" @cancel="selected=undefined" @saved="saved"/>
+    </DialogContent>
+  </Dialog>
+  <Dialog :open="!!batch.length" @update:open="!$event && !saving && (batch=[])">
+    <DialogContent v-if="batch.length" class="max-h-[90dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto" :show-close-button="!saving">
+      <DialogHeader class="text-left">
+        <DialogTitle>批量设置 · {{batch.length}} 台分机</DialogTitle>
+        <DialogDescription>只更新指定项。若有分机失效，整批均不生效。</DialogDescription>
+      </DialogHeader>
+      <div class="max-h-24 overflow-y-auto text-xs break-all text-muted-foreground">{{batch.map(n=>'#'+n.id+' '+n.name).join('、')}}</div>
+      <FleetPolicy v-model:saving="saving" :ids="batch.map(n=>n.id)" :teams="teams" @cancel="batch=[]" @saved="saved"/>
     </DialogContent>
   </Dialog>
 </template>
@@ -339,10 +362,6 @@ async function save(){
 .empty-icon { display:grid;place-items:center;width:46px;height:46px;border:1px solid var(--border);border-radius:13px;background:var(--subtle);box-shadow:var(--lift); }
 .node-empty h2 { font-weight:600;color:var(--foreground);font-size:16px; }
 .node-empty p { max-width:36ch;line-height:1.75;margin:-6px 0 6px; }
-.rule-switch { width:36px;background:var(--input);border-radius:10px;padding:3px; }
-.rule-switch[data-state=checked] { background:var(--primary); }
-.rule-switch :deep(span) { display:block;background:var(--primary-fg);width:14px;height:14px;border-radius:50%;transition:transform .15s; }
-.rule-switch[data-state=checked] :deep(span) { transform:translateX(16px); }
 @container (max-width: 990px) {
   .identity { width:24%; }
   .group-cell { width:13%; }

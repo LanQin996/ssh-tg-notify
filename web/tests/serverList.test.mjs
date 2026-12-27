@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { policyPatch } from '../src/lib/fleetPolicy.ts'
 import { compareVersion, filterDefaults, fleetSummary, healthIssues, inventoryCsv, nextServerName, serverList, unitLabel } from '../src/lib/serverList.ts'
 
 const fixture = [
@@ -10,6 +11,23 @@ const fixture = [
   {id:5,name:'edge-11',status:'expired',seen:null,team:''},
 ]
 const ids = options => serverList(fixture,{...filterDefaults(),...options}).visible.map(n=>n.id)
+
+test('tag search composes with team without changing node status',()=>{
+  const node={...fixture[1],tags:['API','外网'],maintenance_until:300}
+  const result=serverList([node],{...filterDefaults('online'),search:'api',group:'team:all'})
+  assert.deepEqual(result.visible,[node])
+  assert.equal(result.counts.online,1)
+})
+test('partial policies preserve mixed switches, support explicit clears and never extend maintenance implicitly',()=>{
+  const keep={login:'keep',offline:'keep',recovery:'keep'}
+  assert.deepEqual(policyPatch({...keep,login:'off',tags:' prod，prod,数据库 ',minutes:15}),
+    {login:false,tags:['prod','数据库'],maintenance_minutes:15})
+  assert.deepEqual(policyPatch({...keep,team:' ',tags:'',minutes:0}),{team:'',tags:[],maintenance_minutes:0})
+  const original={team:'edge',login:true,offline:false,recovery:true,tags:['prod'],maintenance_until:300}
+  assert.deepEqual(policyPatch({team:' edge ',login:'on',offline:'on',recovery:'on',tags:'prod'},original),{offline:true})
+  for(const patch of [{},{minutes:10081},{minutes:1.5},{team:'网'.repeat(22)},{tags:'网'.repeat(11)}])
+    assert.throws(()=>policyPatch({...keep,...patch}))
+})
 
 test('current excludes the archive; the five statuses are counted before searching',()=>{
   assert.deepEqual(ids({}),[5,4,3,2])

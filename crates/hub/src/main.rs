@@ -10,6 +10,7 @@ mod config;
 mod control;
 mod database;
 mod delivery;
+mod fleet;
 mod login_rules;
 mod node_files;
 mod nodes;

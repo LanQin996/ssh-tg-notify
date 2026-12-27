@@ -114,7 +114,7 @@ export function serverList(nodes: Server[], filters: NodeFilters, target = '') {
     // Prefix real team names so a team named "all" is still selectable.
     if (filters.group !== 'all' && filters.group !== 'team:'+n.team) return false
     if (query.startsWith('#') && /^#[0-9]+$/.test(query)) return String(n.id) === query.slice(1)
-    return !query || [n.name,n.hostname,n.os,n.team,'#'+n.id,n.version && 'v'+n.version]
+    return !query || [n.name,n.hostname,n.os,n.team,'#'+n.id,n.version && 'v'+n.version,...(n.tags??[])]
       .some(field => field?.toLowerCase().includes(query))
   })
   visible.sort((a,b) => {

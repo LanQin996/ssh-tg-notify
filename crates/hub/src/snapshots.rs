@@ -242,6 +242,7 @@ pub fn restore(c: &mut Connection, name: &str) -> Result<String> {
             UPDATE main.console SET days=(SELECT days FROM snapshot.console WHERE id=1) WHERE id=1;
             INSERT OR IGNORE INTO main.logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent)
                 SELECT node,event_id,occurred,utc_offset,username,ip,port,method,COALESCE(sent,0) FROM snapshot.logins;")?;
+        crate::fleet::restore(&tx, now())?;
         // Login sequence numbers can differ after a merge. Match by the original
         // event identity, never by a sequence number from the backup.
         if tx

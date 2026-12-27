@@ -242,6 +242,84 @@ async fn snapshot_delete_requires_a_fresh_code_and_is_audited() -> Result<()> {
 }
 
 #[tokio::test]
+async fn fleet_policy_is_private_atomic_and_preserves_unspecified_fields() -> Result<()> {
+    let db = db();
+    db.run(|c| {
+        c.execute_batch(
+            "INSERT INTO nodes(id,name,secret_hash,seen) VALUES
+            (1,'one','first',unixepoch()-300),(2,'two','second',NULL);
+            INSERT INTO nodes(id,name,revoked) VALUES(3,'archive',1);",
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (web, cookie) = signed_in(db).await?;
+    let path = "/ui-api/nodes/1/policy";
+    assert_eq!(web.get(path).send().await?.status(), 401);
+    let post = |body: Value| {
+        web.post(path)
+            .header(header::COOKIE, &cookie)
+            .json(&body)
+            .send()
+    };
+    let overview = || {
+        web.get("/ui-api/overview")
+            .header(header::COOKIE, &cookie)
+            .send()
+    };
+    assert_eq!(
+        post(json!({"team":"old","login":true,"offline":false,"recovery":true}))
+            .await?
+            .status(),
+        200
+    );
+    for bad in [
+        json!({"ids":[1,3],"login":false,"team":"invalid","maintenance_minutes":60}),
+        json!({"ids":[1,99],"login":false}),
+        json!({"ids":[1,1],"login":false}),
+        json!({"ids":[2],"login":false}),
+        json!({"tags":["same"," same "]}),
+        json!({"maintenance_minutes":10081}),
+        json!({}),
+    ] {
+        assert_eq!(post(bad).await?.status(), 400);
+    }
+    let before = overview().await?.json::<Value>().await?;
+    assert_eq!(before["nodes"][0]["team"], "old");
+    assert_eq!(before["nodes"][0]["login"], true);
+    assert!(before["nodes"][0]["maintenance_until"].is_null());
+    assert_eq!(post(json!({"ids":[1,2],"team":" edge ","login":false,"tags":[" 蓝 "],"maintenance_minutes":15})).await?.status(), 200);
+    let data = overview().await?.json::<Value>().await?;
+    for i in 0..2 {
+        let n = &data["nodes"][i];
+        assert_eq!(n["team"], "edge");
+        assert_eq!(n["login"], false);
+        assert_eq!(n["offline"], i == 1);
+        assert_eq!(n["tags"], json!(["蓝"]));
+        assert!(n["maintenance_until"].as_i64().unwrap() > now());
+    }
+    let history = web
+        .get(path)
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(history["outages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        post(json!({"tags":[],"maintenance_minutes":0}))
+            .await?
+            .status(),
+        200
+    );
+    let after = overview().await?.json::<Value>().await?;
+    assert_eq!(after["nodes"][0]["tags"], json!([]));
+    assert!(after["nodes"][0]["maintenance_until"].is_null());
+    assert_eq!(after["nodes"][0]["offline"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_dns_scope_accepts_large_management_requests() -> Result<()> {
     let (web, cookie) = signed_in(db()).await?;
     let teams: Vec<_> = (0..500)

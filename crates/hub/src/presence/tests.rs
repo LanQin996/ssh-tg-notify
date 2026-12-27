@@ -58,6 +58,52 @@ fn recovery_only_and_per_node_rules_are_independent() -> Result<()> {
 }
 
 #[test]
+fn maintenance_spans_scans_and_preserves_history_without_replaying_gaps() -> Result<()> {
+    let db = open(Path::new(":memory:"));
+    let t = now() - 1200;
+    for name in ["during", "late-scan", "late-heartbeat"] {
+        register(&db, name, Some(t))?;
+    }
+    db.execute("INSERT INTO active_channels VALUES('Webhook')", [])?;
+    db.execute(
+        "INSERT INTO node_maintenance SELECT id,?1,?2 FROM nodes",
+        params![t, t + 300],
+    )?;
+    assert!(!scan(&db, t + 181)?);
+    let open = history(&db, 1, t + 181)?;
+    assert_eq!(open["outages"][0]["offline_at"], t + 181);
+    assert!(open["outages"][0]["recovered"].is_null());
+    heartbeat_at(&db, "during", &host(), t + 240, true)?;
+    // No scan happened for these two nodes before expiry (e.g. Hub restart).
+    db.execute("DELETE FROM presence_down", [])?;
+    heartbeat_at(&db, "late-heartbeat", &host(), t + 301, true)?;
+    assert!(!scan(&db, t + 302)?);
+    heartbeat_at(&db, "late-scan", &host(), t + 310, true)?;
+    assert_eq!(pending_count(&db)?, 0);
+    assert!(!db.prepare("SELECT 1 FROM channel_queue")?.exists([])?);
+    for (id, offset) in [(1, 240), (2, 310), (3, 301)] {
+        let rows = history(&db, id, t + 310)?;
+        assert_eq!(
+            rows["outages"],
+            json!([{"offline_at":t + 181, "recovered":t + offset}])
+        );
+    }
+    assert!(scan(&db, t + 421)?);
+    heartbeat_at(&db, "during", &host(), t + 422, true)?;
+    assert_eq!(pending_count(&db)?, 2);
+    heartbeat_at(&db, "during", &host(), t + 700, false)?;
+    assert_eq!(
+        history(&db, 1, t + 700)?["outages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(pending_count(&db)?, 2);
+    Ok(())
+}
+
+#[test]
 fn first_heartbeat_and_strict_timeout() -> Result<()> {
     let mut db = open(Path::new(":memory:"));
     let t = now();

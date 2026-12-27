@@ -517,6 +517,64 @@ fn backup_limit_preserves_manual_files_on_failure_and_retries_later() -> Result<
 }
 
 #[test]
+fn maintenance_cancels_queues_skips_delayed_logins_and_restores_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = database::open(&dir.path().join("hub.db"))?;
+    let digest = sha256(&register(&c, "edge").credential);
+    c.execute_batch(
+        "INSERT INTO active_channels VALUES('Webhook');
+        INSERT INTO presence_outbox(node,last_seen,occurred,recovered) VALUES(1,1,unixepoch(),0);",
+    )?;
+    nodes::ingest(&mut c, &digest, &login(), true)?;
+    let mut policy: fleet::Policy = serde_json::from_value(json!({
+        "tags":["production"],"maintenance_minutes":15
+    }))?;
+    assert!(policy.validate(1));
+    assert!(policy.save(&mut c)?);
+    let active = snapshots::create(&c)?;
+    let at = now();
+    let event = |key, occurred_at| Event {
+        id: sha256(key),
+        occurred_at,
+        ..login()
+    };
+    assert_eq!(
+        nodes::ingest(&mut c, &digest, &event("live", at - 600), true)?,
+        Some(true)
+    );
+    c.execute(
+        "UPDATE node_maintenance SET started=?1,until_at=?2",
+        params![at - 120, at],
+    )?;
+    assert_eq!(
+        nodes::ingest(&mut c, &digest, &event("late", at - 60), true)?,
+        Some(true)
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM logins WHERE sent=0", [], |r| r
+            .get::<_, i64>(0))?,
+        3
+    );
+    assert!(!c.prepare("SELECT 1 FROM channel_queue")?.exists([])?);
+    assert_eq!(presence::pending_count(&c)?, 0);
+    nodes::ingest(&mut c, &digest, &event("fresh", at), true)?;
+    assert!(database::next_pending(&mut c)?.is_some());
+    assert!(c.prepare("SELECT 1 FROM channel_queue")?.exists([])?);
+    c.execute("DELETE FROM node_tags", [])?;
+    snapshots::restore(&mut c, &active)?;
+    assert!(
+        c.prepare("SELECT 1 FROM node_maintenance WHERE until_at>?")?
+            .exists([at])?
+    );
+    assert_eq!(
+        c.query_row("SELECT tags FROM node_tags", [], |r| r.get::<_, String>(0))?,
+        r#"["production"]"#
+    );
+    assert!(database::next_pending(&mut c)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn snapshot_rolls_back_business_state_not_credentials_or_revocations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut c = database::open(&dir.path().join("hub.db"))?;

@@ -54,6 +54,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     crate::settings::init(&db)?;
     crate::presence::init(&db)?;
     crate::control::init(&db)?;
+    crate::fleet::init(&db)?;
     // Migrate the previous version once per node, without changing the legacy
     // policy schema used by snapshots. Observations are not restored as settings.
     db.execute(
@@ -124,6 +125,7 @@ pub fn cleanup(db: &Connection) -> Result<()> {
         [cutoff],
     )?;
     db.execute("DELETE FROM delivery_history WHERE at < ?", [logs_cutoff])?;
+    crate::fleet::cleanup(db, logs_cutoff)?;
     db.execute("DELETE FROM audit WHERE at < ?", [cutoff])?;
     db.execute("DELETE FROM cert_queue WHERE created<?", [now() - 7 * DAY])?;
     db.execute("DELETE FROM tg_domains WHERE created<?", [now() - 45 * DAY])?;
