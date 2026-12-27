@@ -37,6 +37,7 @@ const CERT_FILES: &[&str] = &[
     SOCKET,
     "lanqin-cert-helper@.service",
     "lanqin-cert-recover.service",
+    NATIVE,
 ];
 const SSH_ID: &str = "/etc/ssh-tg/agent.json";
 const CERT_ID: &str = "/var/lib/lanqin-cert/agent.json";
@@ -96,20 +97,25 @@ impl Component {
         self.inspect(regular, state)
     }
     fn inspect(self, exists: impl Fn(&str) -> bool, service: impl Fn(&str) -> String) -> Health {
-        let present = self
-            .files()
-            .iter()
-            .filter(|name| exists(&destination(name)))
-            .count();
+        let mut present = false;
+        let mut incomplete = false;
+        for &name in self.files() {
+            if exists(&destination(name)) {
+                present = true;
+            } else if name != NATIVE {
+                // Older certificate installations predate the native one-shot.
+                incomplete = true;
+            }
+        }
         let paired = exists(self.identity());
-        if present == 0 {
+        if !present {
             return if paired {
                 Health::Retained
             } else {
                 Health::Missing
             };
         }
-        if present != self.files().len() || !paired || (self == Self::Cert && !exists(SITES)) {
+        if incomplete || !paired || (self == Self::Cert && !exists(SITES)) {
             return Health::Incomplete;
         }
         // The one-shot cert service normally returns to inactive between polls.
@@ -185,9 +191,13 @@ fn check() -> Result<()> {
                 .args(["--no-same-owner", "-xzf", maintenance::AGENT_PACKAGE, "--"])
                 .args(SSH_FILES))?;
         }
-        for name in target.files() {
+        for &name in target.files() {
             let path = destination(name);
-            let expected = fs::read(release.path().join(name))?;
+            let source = release.path().join(name);
+            if name == NATIVE && !source.try_exists()? {
+                continue; // Legacy signed bundle.
+            }
+            let expected = fs::read(source)?;
             let valid = matches_file(Path::new(&path), &expected, path.starts_with(BIN));
             println!(
                 "{} {path}",
@@ -322,6 +332,11 @@ mod tests {
         assert_eq!(cert.inspect(|p| p == CERT_ID, active), Health::Retained);
         assert_eq!(cert.inspect(|p| p != HELPER, active), Health::Incomplete);
         assert_eq!(cert.inspect(|p| p != SITES, active), Health::Incomplete);
+        assert!(cert.files().contains(&NATIVE));
+        assert_eq!(
+            cert.inspect(|p| p != destination(NATIVE), active),
+            Health::Running
+        );
         assert_eq!(
             cert.inspect(
                 |_| true,

@@ -75,7 +75,7 @@ pub(super) fn doctor(json: bool) -> Result<()> {
             "同步服务无失败记录",
             matches!(state(CERT).as_str(), "active" | "inactive" | "activating"),
         );
-        checks.insert("无待恢复事务",matches!(fs::symlink_metadata("/var/lib/lanqin-helper/journal"),Err(e) if e.kind()==io::ErrorKind::NotFound));
+        checks.insert("无待恢复事务",["/var/lib/lanqin-helper/journal", "/var/lib/lanqin-helper/native-journal"].iter().all(|p| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)));
         checks.insert("证书与本地 HTTPS 入口", check(HELPER));
     }
     checks.insert(

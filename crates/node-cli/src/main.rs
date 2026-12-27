@@ -16,6 +16,7 @@ use std::{
 
 const SSH: &str = "ssh-tg-agent.service";
 const CERT: &str = "lanqin-cert.service";
+const NATIVE: &str = "lanqin-cert-native.service";
 const TIMER: &str = "lanqin-cert.timer";
 const SOCKET: &str = "lanqin-cert-helper.socket";
 const HELPER: &str = "/usr/local/bin/lanqin-cert-helper";
@@ -286,6 +287,9 @@ fn execute(action: Action, yes: bool) -> Result<()> {
         Action::Cert(Cert::Status) => {
             show(TIMER)?;
             show(SOCKET)?;
+            if installed(NATIVE) {
+                show(NATIVE)?;
+            }
             return show(CERT);
         }
         _ => require_root()?,
@@ -307,6 +311,8 @@ fn execute(action: Action, yes: bool) -> Result<()> {
                     "lanqin-cert-helper@*.service",
                     "-u",
                     "lanqin-cert-recover.service",
+                    "-u",
+                    NATIVE,
                 ]);
             }
             run(&mut c)
@@ -347,6 +353,10 @@ fn execute(action: Action, yes: bool) -> Result<()> {
                 "必须本机交互确认，不接受 --yes"
             );
             let journal = Path::new("/var/lib/lanqin-helper/journal");
+            ensure!(
+                !Path::new("/var/lib/lanqin-helper/native-journal").try_exists()?,
+                "宝塔原生切换中断，请保留备份并执行 sudo lanqin-node cert authorize 核对恢复"
+            );
             if !journal.try_exists()? {
                 println!("没有未完成的证书部署事务。");
                 return Ok(());
@@ -375,6 +385,10 @@ fn execute(action: Action, yes: bool) -> Result<()> {
         Action::Cert(Cert::Sync) => {
             require_unit(CERT)?;
             ensure!(
+                !Path::new("/var/lib/lanqin-helper/native-journal").try_exists()?,
+                "宝塔原生切换中断，请执行 sudo lanqin-node cert authorize 核对恢复"
+            );
+            ensure!(
                 !Path::new("/var/lib/lanqin-helper/journal").try_exists()?,
                 "有未完成的证书事务；请先执行 sudo lanqin-node cert preflight，勿删除 journal"
             );
@@ -391,7 +405,7 @@ fn execute(action: Action, yes: bool) -> Result<()> {
                 _ => "authorize",
             };
             if op == "authorize" {
-                ensure!(io::stdin().is_terminal(), "新增授权必须在本机终端逐项确认")
+                ensure!(io::stdin().is_terminal(), "新增授权必须在本机终端确认")
             }
             run(fixed(HELPER).arg(op))
         }

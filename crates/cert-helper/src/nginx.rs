@@ -1,7 +1,12 @@
 //! Conservative first-issuance adapter for a single public HTTP vhost.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ssh_tg_common::sha256;
 use std::net::IpAddr;
+
+pub mod panel;
+mod tuning;
+#[cfg(target_os = "linux")]
+pub use tuning::{native_delta, native_hash};
 
 pub const CERT: &str = "/www/server/panel/vhost/cert";
 pub const STUB: &str = "# LanQin: waiting for the first certificate\n";
@@ -30,6 +35,28 @@ impl HttpSite {
         original.replace_range(range.clone(), "");
         sha256(original) == expected
     }
+
+    // Some(false): the pinned bytes, optionally with our exact inert marker.
+    // Some(true): also validate the contents of the newly included stats directory.
+    pub fn binding_delta(&self, expected: &str) -> Option<bool> {
+        if sha256(&self.prepared) == expected {
+            return Some(false);
+        }
+        if self.stats_delta(expected) {
+            return Some(true);
+        }
+        let at = include_end(&self.prepared, &self.host)?;
+        let marker = panel_marker(&self.host);
+        if !self.prepared[at..].starts_with(&marker) {
+            return None;
+        }
+        let mut original = self.prepared.clone();
+        original.replace_range(at..at + marker.len(), "");
+        if sha256(&original) == expected {
+            return Some(false);
+        }
+        http(&original).ok()?.stats_delta(expected).then_some(true)
+    }
 }
 
 pub fn site_total_log(text: &str) -> bool {
@@ -48,6 +75,35 @@ pub fn snippet(host: &str) -> String {
     format!(
         "listen 443 ssl;\nssl_certificate {CERT}/{host}/fullchain.pem;\nssl_certificate_key {CERT}/{host}/privkey.pem;\n"
     )
+}
+
+pub fn panel_marker(host: &str) -> String {
+    format!(
+        "    # LanQin managed SSL compatibility marker\n    # ssl_certificate {CERT}/{host}/fullchain.pem;\n    # ssl_certificate_key {CERT}/{host}/privkey.pem;\n"
+    )
+}
+
+fn include_end(text: &str, host: &str) -> Option<usize> {
+    let include = format!("include {CERT}/{host}/{SNIPPET};");
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        if directive(line) == include {
+            return Some(end);
+        }
+    }
+    None
+}
+
+pub fn add_panel_marker(text: &str, host: &str) -> Result<String> {
+    let at = include_end(text, host).context("缺少已授权的 HTTPS include")?;
+    let marker = panel_marker(host);
+    if text[at..].starts_with(&marker) {
+        return Ok(text.to_owned());
+    }
+    let mut prepared = text.to_owned();
+    prepared.insert_str(at, &marker);
+    Ok(prepared)
 }
 
 fn directive(line: &str) -> &str {
@@ -86,7 +142,7 @@ pub fn reverse_proxy(text: &str) -> bool {
         .any(|line| directive(line).split_whitespace().next() == Some("proxy_pass"))
 }
 
-fn dns_name(name: &str) -> bool {
+pub(crate) fn dns_name(name: &str) -> bool {
     name.contains('.')
         && name.len() <= 253
         && name.parse::<IpAddr>().is_err()
@@ -106,6 +162,8 @@ pub fn http(text: &str) -> Result<HttpSite> {
     let mut opened = false;
     let mut pending = false;
     let mut listen = false;
+    let mut listen6 = false;
+    let mut underscores = false;
     let mut offset = 0;
     let mut at = 0;
     let mut names = vec![];
@@ -119,6 +177,18 @@ pub fn http(text: &str) -> Result<HttpSite> {
         }
         if depth == 0 {
             ensure!(!opened, "仅支持单个 server 块");
+            // This BaoTa http-level option stays in the pinned configuration;
+            // accepting its syntax does not authorize a later value change.
+            if !pending
+                && !underscores
+                && matches!(
+                    line,
+                    "underscores_in_headers on;" | "underscores_in_headers off;"
+                )
+            {
+                underscores = true;
+                continue;
+            }
             // BaoTa puts cache zones before the vhost. Keep their bytes in
             // the original buffer so the include offset and grant hash agree.
             if !pending && line.split_whitespace().next() == Some("proxy_cache_path") {
@@ -141,7 +211,7 @@ pub fn http(text: &str) -> Result<HttpSite> {
             ensure!(
                 (pending && line == "{")
                     || (!pending && line.strip_prefix("server").is_some_and(|v| v.trim() == "{")),
-                "第 {} 行：需要独立的 server 块，前面仅支持单行 proxy_cache_path",
+                "第 {} 行：需要独立的 server 块，前面仅支持单行 proxy_cache_path 或 underscores_in_headers",
                 index + 1
             );
             opened = true;
@@ -170,6 +240,10 @@ pub fn http(text: &str) -> Result<HttpSite> {
             );
             let args = line[key.len()..line.len() - 1].trim();
             if key == "listen" {
+                if !listen6 && args == "[::]:80" {
+                    listen6 = true;
+                    continue;
+                }
                 ensure!(
                     !listen && matches!(args, "80" | "0.0.0.0:80" | "*:80"),
                     "仅支持单独监听公共 80 端口的 HTTP 站点，请核对 listen"

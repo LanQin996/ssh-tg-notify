@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "lanqin-cert-agent"
-version = "1.15.1"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -871,12 +871,13 @@ dependencies = [
 
 [[package]]
 name = "lanqin-cert-helper"
-version = "1.15.1"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "libc",
  "rcgen",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -888,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "lanqin-node"
-version = "1.15.1"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1579,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-tg-agent"
-version = "1.15.1"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1594,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-tg-common"
-version = "1.15.1"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1607,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-tg-hub"
-version = "1.15.1"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "argon2",

@@ -156,8 +156,10 @@ test('upgrade with a pending transaction does not run recovery or start sync',()
  const afterReload=installer.slice(installer.lastIndexOf('systemctl daemon-reload')+'systemctl daemon-reload'.length)
  const guard=afterReload.slice(0,afterReload.indexOf('if [[ ! -s $conf/sites.json ]]'))
  assert.ok(guard.includes('if [[ -e $base/journal ]]'))
- const run='set -eu; helper=false; systemctl(){ exit 10; }; '+guard.replace('$base/journal','/dev/null')+'printf unexpected'
- assert.equal(bash(['-c',run],''),'')
+ for(const file of ['journal','native-journal']) {
+   const run='set -eu; base=/no-such-test-dir; helper=false; systemctl(){ exit 10; }; '+guard.replace('$base/'+file,'/dev/null')+'printf unexpected'
+   assert.equal(bash(['-c',run],''),'')
+ }
 })
 
 test('only an interactive retained identity rejected by DNS can offer one confirmed relink',()=>{

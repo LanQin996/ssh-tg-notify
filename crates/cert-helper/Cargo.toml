@@ -11,6 +11,7 @@ serde_json.workspace = true
 ssh-tg-common.workspace = true
 base64 = "0.22"
 rcgen = { version = "0.13", default-features = false, features=["ring","pem"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 x509-parser = "0.18"
 rustls = {version="0.23", default-features=false, features=["ring","std","tls12"]}
 webpki-roots = "1"

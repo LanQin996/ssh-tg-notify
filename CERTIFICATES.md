@@ -36,7 +36,7 @@ openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$pkg.sig" "$pkg"
 
 **首次安装**：在已更新引导的 HTTPS 面板选择「复制验签安装命令」，在 Linux x86_64 或 ARM64 的交互式 Bash 终端执行。需要 systemd、curl、OpenSSL、GNU tar、coreutils 和 sudo 或 root，不要求预装 CLI 或公钥。更新反代规则，额外允许 `GET /api/v1/node-files/lanqin-bootstrap.sh`，固定 CDN 时也要同步该文件。引导摘要与版本绑定，升级主控时同步更新。旧版仅 SSH 下载命令不属于此流程。
 
-命令默认包含当前面板 10 分钟单次配对码，可能留在剪贴板或历史记录中。可关闭自动配对并在本机单独输入。安装器通过标准输入传递配对码，不向下载源发送。已授权的 SSH 分机可一键配对 DNS；已有身份默认保留。使用 DNS 面板提供的带码命令时，已有证书身份需要明确确认后才会使用新授权，无需重新手填。证书站点由管理员在本机逐项确认。
+命令默认包含当前面板 10 分钟单次配对码，可能留在剪贴板或历史记录中。可关闭自动配对并在本机单独输入。安装器通过标准输入传递配对码，不向下载源发送。已授权的 SSH 分机可一键配对 DNS；已有身份默认保留。使用 DNS 面板提供的带码命令时，已有证书身份需要明确确认后才会使用新授权，无需重新手填。证书站点由管理员在本机确认，可批量选择。
 
 首装先核对命令来源和引导摘要，后检查引导内的公钥、包签名及版本。已有不同公钥时停止，不静默换钥。若主控不可信，不要执行其提供的任何命令；请在独立可信环境核验下列指纹并使用离线安装。更换签名密钥时需同步更新两端引导和指纹。
 
@@ -100,16 +100,20 @@ bash ./install.sh --cert
 
 宝塔反向代理在 `server` 前生成的 `proxy_cache_path` 无需删除。支持一条或多条独立成行、以分号结束的缓存声明，原缓存和代理配置保留不变。其他前置指令、多个 `server` 或不能明确判定边界的配置不会自动改写。
 
-在本机通过 `sudo lanqin-node cert authorize` 逐项确认并保存。原配置备份保存在 `/var/lib/lanqin-helper/<站点 ID>/http-*.bak`。本机写入指向证书目录内 `lanqin-https.inc` 的 include，并通过 Nginx 配置检查确认已加载。初始 include 仅含注释；预演不启用 HTTPS。正式签发校验通过后启用 443、保留原 80 和代理规则、重载并核对本机 SNI。失败尝试回退到空 include。不要随意删除被引用的 include。撤销授权不关闭已部署的 HTTPS。
+在本机通过 `sudo lanqin-node cert authorize` 核对清单，输入 `y` 批量确认，输入 `m` 逐项选择，回车取消。原配置备份保存在 `/var/lib/lanqin-helper/<站点 ID>/http-*.bak`。HTTP 首签先加入空的 `lanqin-https.inc` 并检查加载状态；预演不会开启 443。正式签发后先校验证书链与本机 SNI，失败尝试恢复 HTTP。撤销授权不关闭已部署的 HTTPS。
 
-**宝塔统计兼容**：HTTP 首签授权后，如果宝塔只在 server 层新增一行 `include /www/server/panel/vhost/nginx/extension/<本站 SNI>/*.conf;`，分机会在每次校验时核对其余配置是否与原授权逐字节一致，并检查目录权限、唯一匹配的 `site_total.conf` 和指向本机统计套接字的标准日志指令。通过后无需重新授权，也不会改写授权摘要。其他配置变化仍须人工复核。遇到 `site policy unavailable`，先运行 `sudo lanqin-node cert list` 定位站点，不要自动更新摘要或重新配对。
+**宝塔 Docker 反向代理**：支持与站点同名的标准 Nginx 配置及 `/www/dk_project/sites/<站点>/<站点>.json`。首次授权时确认转换范围，默认保留已有 IPv6 设置；如果已配置指向本机的 AAAA，且系统支持 IPv6，可以在出现提示时选 `v` 全选并为新首签项目启用双栈 443。首签成功后独立的 `lanqin-cert-native.service` 按本机授权把临时引用切换为原生监听和证书路径，只更新项目的 SSL 和必要的 IPv6 开关。不修改反代目标、强制跳转或宝塔自动续签设置。其他非该模板的站点保留原有部署方式。
+
+旧站点请在本机运行 `sudo lanqin-node cert authorize` 核对迁移提示。切换前的配置备份在 `/var/lib/lanqin-helper/<站点 ID>/native-*.json`。通过 `nginx -t`、重载和相应地址族的 SNI 指纹校验后才更新授权。若切换失败，尝试恢复原配置；如检测到外部并发改写则停止，保留 `native-journal`，核对现场后再执行授权命令确认恢复。正常续签仅替换证书和私钥。遇到 `panel_ssl_drift`，先核对项目 SSL 开关、监听、域名和证书路径；不要通过重新签发解决。无法证明配置等价时不自动采纳变更。
+
+**宝塔统计兼容**：有授权基线的站点，如果宝塔只在 server 层新增一行 `include /www/server/panel/vhost/nginx/extension/<本站 SNI>/*.conf;`，分机会在每次校验时核对除允许调参项以外的配置是否仍与原授权一致，并检查目录权限、唯一匹配的 `site_total.conf` 和指向本机统计套接字的标准日志指令。通过后无需重新授权，也不会改写授权摘要。其他配置变化仍须人工复核。遇到 `site policy unavailable`，先运行 `sudo lanqin-node cert list` 定位站点，不要自动更新摘要或重新配对。
 
 **已有 HTTPS 接管**：
 
 - 本机交互授权会汇总已知的宝塔系统配置；带业务域名或证书指令的配置仍单独检查。若 root 所有的普通私钥文件仅多出组或其他用户的读取权限，会显示站点、路径及建议模式（例如 `644 → 600`）。确认无非 root 服务依赖后，输入 `y` 立即收紧权限，回车则跳过。修复前后都会执行 Nginx 配置检查，不重载服务。修复和站点授权分开确认，取消后续授权不会恢复原先过宽的权限。非交互同步和检查不会修复权限。
 - 读取 `/www/server/panel/vhost/nginx/*.conf`，适配明确、单独成行的 `server_name`、`ssl_certificate`、`ssl_certificate_key`，证书和私钥须分别指向 `/www/server/panel/vhost/cert/<站点>/fullchain.pem`、`privkey.pem`。不处理变量、动态路径、多套证书、只给通配符而无具体 SNI 的配置。私钥仅限 root 访问，相关文件和父目录不得为符号链接或对组、其他用户可写；不要为了通过检查而放宽权限。
 - 依赖 `/www/server/nginx/sbin/nginx` 及本地 `127.0.0.1:443` 对所选 SNI 返回实际文件对应的有效、受信任证书。使用内置 WebPKI 公共根，私有 CA、自签证书或已过期站点可能无法接管。一次最多 64 个站点，每站 1–25 个纯 DNS SAN。
-- 先在本地排查并停止同站点的宝塔、cron 或其他自动写入任务。程序不接管宝塔续签设置。逐项核对授权，默认不选；可确认一次窗口外初始接管。注意同一目录的其他虚拟主机也会受到证书切换影响。
+- 先在本地排查并停止同站点的宝塔、cron 或其他自动写入任务。程序不接管宝塔续签设置。全选不会开启窗口外初始接管；如有需要，请使用 `m` 逐项确认。注意同一目录的其他虚拟主机也会受到证书切换影响。
 - 只有本地管理员能改站点清单。重选会使未完成的本地请求失效；先暂停对应 DNS 计划，核对 SAN 和指纹后重建。切勿共享分机身份、私钥、备份或复用主控已有私钥。
 
 <a id="local-cli"></a>
@@ -140,7 +144,7 @@ bash ./install.sh --cert
 | `sudo lanqin-node cert auto` | 一次扫描本机全部已授权站点，按需批量迁移、隔离预检、恢复遗留事务、检查证书并启动同步。仅本机交互确认。 |
 | `sudo lanqin-node cert trust` | 仅修改上游信任证书，输入序号选择单站，或输入 `a` 批量扫描。不重载、不恢复事务、不启动同步。 |
 | `sudo lanqin-node cert recover` | 定时器已停止且没有同步运行时，由本机管理员确认后启动隔离恢复服务，可能回滚和重载。不是重新签发。 |
-| `sudo lanqin-node cert authorize` | 逐项追加新授权，保留已授权站点及在途请求；不同于 `--cert-sites` 全量重选 |
+| `sudo lanqin-node cert authorize` | 批量追加新授权或确认旧 HTTPS 基线，保留已授权站点及在途请求；不同于 `--cert-sites` 全量重选 |
 | `sudo lanqin-node cert revoke` | 选择一个站点并确认，只撤销本地授权，不吊销 CA 证书或删除文件。也可指定完整站点 ID |
 | `sudo lanqin-node fail2ban status`、`enable`、`disable` | 查看、启用或撤回本安装器管理的 SSH 防护规则 |
 | `sudo lanqin-node ssh repair` | 在本机输入新的 SSH Hub 地址与单次码。旧身份需在原主控撤销 |
@@ -198,7 +202,17 @@ Hub 可用 [Docker](DOCKER.md) 或原生模式，需使用包含新代码的构�
 
 **单站校验失败**：先升级 DNS 主控，再升级分机证书组件。授权清单中某个站点校验失败时，分机会保留它的 ID 和域名，使用固定类别报告异常，不会泄露本机路径或把它当作新站点。主控仅停止该站点的任务下发，修复后再次同步即可。旧主控拒绝异常清单时不会删掉该站点重发，以免误撤原计划。
 
-用 `sudo lanqin-node cert list` 查看具体站点。确认站点已永久删除后才执行 `sudo lanqin-node cert revoke <完整站点 ID>`，核对提示中的域名再确认，然后执行 `sudo lanqin-node cert sync`。改名后的新站点需要独立授权和计划，不继承旧证书。
+**宝塔删除站点**：标准单域名站点的同名 Nginx 配置消失后，只读核对普通站点库 `site.db` 的 `sites`、`domain` 和其他 Nginx 站点文件。如果存在 Docker 面板数据或已有 Docker 授权，还要检查 `docker.db` 的 `docker_sites`、`docker_domain`、`dk_sites`、`dk_domain`，以及 `/www/dk_project/sites/<项目>/<项目>.json` 的项目名和域名列表。纯 Docker 环境可以用另一个同时存在于配置、Docker 表和项目 JSON 中的站点证明面板正常。不要求普通站点表有数据。
+
+任何域名、别名、可能覆盖该域名的通配符或其他站点引用均阻止自动退出。项目残缺、链接异常、数据库缺表、读取失败、没有其他正常站点或存在待处理请求时，不视为已删除。只有连续确认 10 分钟均已删除才会退出托管。观察间隔超过 3 分钟、时钟回退或证据中断将重新计时。不会删除证书、私钥、备份或 DNS 记录，也不会吊销证书。分机在 `/var/lib/lanqin-helper/retirement.json` 记录退出状态；下次本机保存授权清单时才整理只读配置。已退出的站点重建后需要重新授权。
+
+使用 `sudo lanqin-node cert list` 核对站点。不能确认已删除时（例如多域名证书、非标准路径、最后一个站点、宝塔库不可读或有待处理订单），分机继续报告异常，不自动清理。确认已永久删除才执行 `sudo lanqin-node cert revoke <完整站点 ID>`，再执行 `sudo lanqin-node cert sync`。
+
+**反代参数调整**：允许在 `server` 或 `location` 中单独成行的代理连接、发送与读取超时、上传大小、响应和请求缓冲开关、`proxy_buffer_size`、`proxy_buffers`、`proxy_busy_buffers_size`、`proxy_temp_file_write_size`、`client_body_buffer_size`、分块传输、无效请求头处理开关及无语义空白行变化。域名、证书路径、反代目标、上游 TLS 校验和其他指令仍受原授权约束。HTTP 首签须能用受保护的备份重建原授权摘要，否则不自动接受更改。
+
+**原生 HTTPS 升级**：新授权自动保存配置基线。旧版原生 HTTPS 授权没有记录反代目标，升级后仍按旧授权校验；请在本机核对配置后执行 `sudo lanqin-node cert authorize`，选择 `m` 可只确认旧站点基线。不会因此更换证书或重置在途订单。无法安全解析的语法按原文严格校验；改动反代目标等敏感配置时必须重新授权。
+
+**宝塔保存后重生成**：标准 Docker 反代项目在本机确认时，额外记录经识别的 `ssl_info.ssl_conf` 模板和业务配置摘要。原始校验不通过时，只有与已确认模板相符的完整 SSL 段及受支持的 HTTP/2、HTTP/3、QUIC 组合才做等价比较。模板可能包含 TLSv1.1，HTTP/3 组合可能包含会话票据和 0-RTT；请在确认前审阅。兼容检查不会主动启用这些功能，也不会执行模板或改写授权摘要。缺失 443、错误证书路径、域名或反代变化、不同套件、取消 HSTS、未知指令或同时修改模板和站点策略时均不能靠此规则通过。自定义模板继续使用原有严格校验。
 
 ### Nginx 信任文件与 ProtectHome
 

@@ -66,10 +66,12 @@ fn guard(root: &Path) -> Result<()> {
             "检测到原生 SSH-TG Hub，拒绝全部卸载。需要时请仅卸载独立证书组件。"
         )
     }
-    ensure!(
-        metadata(&path(root, HELPER_DATA).join("journal"))?.is_none(),
-        "存在未完成的证书部署事务，请先在本机检查并恢复；未删除任何文件"
-    );
+    for marker in ["journal", "native-journal"] {
+        ensure!(
+            metadata(&path(root, HELPER_DATA).join(marker))?.is_none(),
+            "存在未完成的证书部署事务（{marker}），请先在本机检查并恢复；未删除任何文件"
+        );
+    }
     Ok(())
 }
 fn purge_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -87,6 +89,7 @@ fn purge_files(root: &Path) -> Result<Vec<PathBuf>> {
     check_dirs(root, &base.join("lock"))?;
     if base.try_exists()? {
         items.push(base.join("reload"));
+        items.push(base.join("native-pending"));
         for entry in fs::read_dir(&base)? {
             let entry = entry?;
             if parse_id(&entry.file_name().to_string_lossy()).is_err() {
@@ -191,8 +194,10 @@ impl Plan {
                 ctl(&["disable", "--now", unit])?;
             }
         }
-        if self.units.contains(&CERT) {
-            ctl(&["stop", CERT])?;
+        for unit in [CERT, NATIVE] {
+            if self.units.contains(&unit) {
+                ctl(&["stop", unit])?;
+            }
         }
         check_stopped()?;
         guard(root)?;
@@ -217,6 +222,7 @@ fn idle(after_stop: bool) -> Result<()> {
         "--plain",
         "--state=active,activating,deactivating,reloading",
         CERT,
+        NATIVE,
         RECOVER,
         "lanqin-cert-helper@*.service",
     ]);
@@ -333,6 +339,7 @@ mod tests {
                 path(root, "/etc/lanqin-cert/uid"),
                 site.join("state"),
                 site.join("pending.pem"),
+                path(root, HELPER_DATA).join("native-pending"),
             ];
             let keep = [
                 path(root, "/etc/ssh-tg/fail2ban.sha256"),
@@ -372,6 +379,7 @@ mod tests {
                     format!("disable --now {RECOVER}"),
                     format!("disable --now {SSH}"),
                     format!("stop {CERT}"),
+                    format!("stop {NATIVE}"),
                     "daemon-reload".into()
                 ]
             );
@@ -422,13 +430,17 @@ mod tests {
             "/etc/ssh-tg/hub.json",
             "/etc/systemd/system/ssh-tg-hub.service",
             "/var/lib/lanqin-helper/journal",
+            "/var/lib/lanqin-helper/native-journal",
         ] {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
             let bin = installed_cli(root);
+            let plan = Plan::inspect(root, true)?;
             put(&path(root, marker));
             assert!(Plan::inspect(root, true).is_err());
             assert!(Plan::inspect(root, false).is_err());
+            assert!(plan.apply(root, &bin, |_| Ok(()), || Ok(())).is_err());
+            assert!(path(root, marker).exists());
             assert!(bin.exists())
         }
         Ok(())

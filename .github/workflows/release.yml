@@ -283,6 +283,6 @@ jobs:
           extra=(lanqin-node-version.txt lanqin-node-linux-{x86_64,aarch64}.tar.gz.sig lanqin-release.pem lanqin-bootstrap.sh)
           notes="已附签名、公钥和首装引导。ghfast.top 仅作为第三方兜底。引导 SHA-256: $(sha256sum lanqin-bootstrap.sh | cut -d ' ' -f1)。"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes "支持 x86_64 与 ARM64（aarch64），请更新反代和引导摘要。自动备份默认关闭，分机可用 sudo lanqin-node doctor --json 导出脱敏报告。$notes" "${extra[@]}" \
+            --notes "支持 x86_64 与 ARM64。新增宝塔原生 SSL、批量授权、标准模板兼容及 Docker 站点删除识别。先升级 DNS 主控至 v1.2.0，再升级分机；旧站点请在本机执行 sudo lanqin-node cert authorize 核对基线。$notes" "${extra[@]}" \
             compose.yml docker-hub.sh install.sh SHA256SUMS {lanqin-node,ssh-tg-hub,ssh-tg-agent}-linux-{x86_64,aarch64}.tar.gz \
             ssh-tg-notify-{linux,docker}-{x86_64,aarch64}.tar.gz

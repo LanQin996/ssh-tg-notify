@@ -1,10 +1,14 @@
 //! Linux-only, socket-activated certificate installer. No HTTP client or general command API.
+#[cfg(any(target_os = "linux", test))]
+mod baota;
 #[cfg(target_os = "linux")]
 mod local;
 #[cfg(any(target_os = "linux", test))]
 mod nginx;
 #[cfg(any(target_os = "linux", test))]
 mod policy;
+#[cfg(any(target_os = "linux", test))]
+mod retirement;
 #[cfg(any(target_os = "linux", test))]
 mod tls;
 #[cfg(any(target_os = "linux", test))]

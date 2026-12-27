@@ -1,7 +1,8 @@
 use crate::{
     nginx::{self, CERT, SNIPPET, STUB},
-    policy, tls, trust,
+    policy, retirement, tls, trust,
 };
+mod native;
 mod upstream;
 use anyhow::{Context, Result, ensure};
 use rcgen::KeyPair;
@@ -37,6 +38,14 @@ struct Grant {
     initial: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     config_hash: String,
+    // Empty for HTTP bootstrap grants and pre-upgrade native TLS grants.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    https_hash: String,
+    // Set only after local review. Some(false) is an IPv4-only panel site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel_ipv6: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel_template: Option<nginx::panel::TemplatePin>,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Stats {
@@ -133,12 +142,48 @@ fn location(text: &str) -> Result<(PathBuf, String)> {
     rustls::pki_types::ServerName::try_from(host.as_str())?;
     Ok((dir.to_owned(), host))
 }
+#[derive(Debug)]
+struct PanelDrift;
+impl std::fmt::Display for PanelDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "宝塔 SSL 开关、443 监听或证书引用已变化，请核对后运行 sudo lanqin-node cert authorize",
+        )
+    }
+}
+
+fn native_binding(g: &Grant, text: &str) -> Result<()> {
+    native::check(g, text).context(PanelDrift)?;
+    native_pin(g, text)
+}
+
+fn native_pin(g: &Grant, text: &str) -> Result<()> {
+    let (d, sni) = location(text)?;
+    ensure!(d == g.dir && sni == g.sni, "site changed");
+    if !g.https_hash.is_empty() {
+        let stats = match nginx::native_delta(text, &g.sni, &g.https_hash) {
+            Some(stats) => stats,
+            None => native::regenerated(g, text)?
+                .context("HTTPS 配置超出已确认的宝塔模板或调参范围，请重新核对授权")?,
+        };
+        if stats {
+            check_site_total(&g.sni)?;
+        }
+    }
+    Ok(())
+}
+
 fn current(g: &Grant) -> Result<Site> {
     let text = String::from_utf8(bytes(&g.conf)?)?;
     if g.config_hash.is_empty() {
-        let (d, sni) = location(&text)?;
-        ensure!(d == g.dir && sni == g.sni, "site changed");
-    } else if pending(g, &text)? {
+        native_binding(g, &text)?;
+    } else if pending(g, &text).map_err(|e| {
+        if !text.contains(SNIPPET) && g.dir.join("fullchain.pem").is_file() {
+            e.context(PanelDrift)
+        } else {
+            e
+        }
+    })? {
         return Ok(Site {
             id: g.id.clone(),
             names: g.names.clone(),
@@ -148,6 +193,12 @@ fn current(g: &Grant) -> Result<Site> {
             local_issue: None,
         });
     }
+    if !g.config_hash.is_empty()
+        && native::needs_conversion(g).context(PanelDrift)?
+        && !native::queued(g)
+    {
+        return Err(anyhow::anyhow!(PanelDrift));
+    }
     let key =
         checked(&g.dir.join("privkey.pem"), false).context("请检查 privkey.pem 文件及权限")?;
     ensure!(key.mode() & 0o077 == 0, "privkey.pem 仅限 root 访问");
@@ -156,6 +207,9 @@ fn current(g: &Grant) -> Result<Site> {
     Ok(site)
 }
 fn local_issue(g: &Grant, err: &anyhow::Error) -> LocalIssue {
+    if err.is::<PanelDrift>() {
+        return LocalIssue::PanelSslDrift;
+    }
     match err.downcast_ref::<io::Error>().map(io::Error::kind) {
         Some(io::ErrorKind::NotFound) => match fs::symlink_metadata(&g.conf) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => LocalIssue::ConfigMissing,
@@ -179,9 +233,155 @@ fn inventory(g: &Grant) -> Site {
     })
 }
 
+// The socket service must not gain write access to /etc. The separate ledger
+// is protected by the existing transaction lock and can only subtract grants.
+fn ledger() -> Result<retirement::Ledger> {
+    let path = root("retirement.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+        _ => Ok(serde_json::from_slice(&bytes(&path)?)?),
+    }
+}
+
 fn grants() -> Result<Vec<Grant>> {
     checked(Path::new(CONFIG), false)?;
-    read_json(Path::new(CONFIG))
+    let mut sites: Vec<Grant> = read_json(Path::new(CONFIG))?;
+    let state = ledger()?;
+    sites.retain(|g| !state.get(&g.id).is_some_and(|s| s.retired));
+    Ok(sites)
+}
+
+fn missing_config(g: &Grant) -> bool {
+    g.names.len() == 1
+        && g.names[0] == g.sni
+        && nginx::dns_name(&g.sni)
+        && g.conf.as_os_str() == Path::new(CONF).join(format!("{}.conf", g.sni)).as_os_str()
+        && g.dir.as_os_str() == Path::new(CERT).join(&g.sni).as_os_str()
+        && g.id == sha256(g.dir.as_os_str().as_encoded_bytes())
+        && matches!(fs::symlink_metadata(&g.conf), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn panel_deletions(sites: &[Grant]) -> Result<Vec<String>> {
+    use rusqlite::{Connection, OpenFlags};
+    let missing =
+        |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let sidecars = |p: &Path| ["db-wal", "db-shm", "db-journal"].map(|ext| p.with_extension(ext));
+    let open = |path: &Path| -> Result<Connection> {
+        ensure!(checked(path, false)?.mode() & 0o400 != 0, "站点库不可读");
+        for file in sidecars(path) {
+            if !missing(&file) {
+                checked(&file, false)?;
+            }
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(Duration::from_millis(500))?;
+        Ok(db)
+    };
+    checked(Path::new(CONF), true)?;
+    let db = Path::new("/www/server/panel/data/db");
+    let mut site = open(&db.join("site.db"))?;
+    let tx = site.transaction()?;
+    let docker = db.join("docker.db");
+    let base = Path::new("/www/dk_project");
+    // Only a host with no Docker evidence can use site.db alone. A partial
+    // installation, dangling link or read error invalidates this observation.
+    let panel = if sites.iter().all(|g| g.panel_ipv6.is_none())
+        && missing(&docker)
+        && sidecars(&docker).iter().all(|file| missing(file))
+        && missing(base)
+    {
+        retirement::Panel::read(&tx, None)?
+    } else {
+        checked(base, true)?;
+        let mut docker = open(&docker)?;
+        let docker_tx = docker.transaction()?;
+        retirement::Panel::read(&tx, Some((&docker_tx, &base.join("sites"))))?
+    };
+    drop(tx);
+    let queue = root("native-pending");
+    let queued: Option<String> = if missing(&queue) {
+        None
+    } else {
+        Some(serde_json::from_slice(&bytes(&queue)?)?)
+    };
+    let mut candidates = Vec::new();
+    let mut live = false;
+    for g in sites {
+        if missing_config(g) {
+            if panel.absent(&g.sni)
+                && queued.as_ref() != Some(&g.id)
+                && checked(&root(&g.id).join("state"), false).is_ok()
+                && stats(g).is_ok_and(|s| s.active.is_empty())
+                && missing(&root(&g.id).join("pending.pem"))
+            {
+                candidates.push(g);
+            }
+        } else if !live && checked(&g.conf, false).is_ok() && panel.live(&g.sni) {
+            live = true;
+        }
+    }
+    // No independent live binding: the panel may be migrating or unmounted.
+    ensure!(live, "无法确认宝塔站点库与配置目录可用");
+    // A renamed vhost or another config referencing the old name is ambiguous.
+    for entry in fs::read_dir(CONF)? {
+        if candidates.is_empty() {
+            break;
+        }
+        let file = entry?.path();
+        if file.extension().is_some_and(|ext| ext == "conf") {
+            let text = String::from_utf8(bytes(&file)?)?.to_ascii_lowercase();
+            candidates.retain(|g| !text.contains(&g.sni.to_ascii_lowercase()));
+        }
+    }
+    Ok(candidates.into_iter().map(|g| g.id.clone()).collect())
+}
+
+fn sync_grants() -> Result<Vec<Grant>> {
+    let mut sites = grants()?;
+    let mut state = ledger()?;
+    let before = state.clone();
+    let deleted = if sites.iter().any(missing_config) {
+        panel_deletions(&sites).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let ts = now();
+    for g in &sites {
+        retirement::observe(
+            &mut state,
+            &g.id,
+            deleted.contains(&g.id) && missing_config(g),
+            ts,
+        );
+    }
+    if state != before {
+        if write_json(&root("retirement.json"), &state).is_err() {
+            eprintln!("无法保存站点退出记录，本轮保留原授权清单");
+            return Ok(sites);
+        }
+        sites.retain(|g| {
+            let retired = state.get(&g.id).is_some_and(|v| v.retired);
+            if retired {
+                eprintln!("宝塔站点持续缺失，已退出托管，证书文件保留：{}", g.id);
+            }
+            !retired
+        });
+    }
+    Ok(sites)
+}
+
+fn save_grants(sites: &[Grant]) -> Result<()> {
+    // Only a confirmed local edit compacts the read-only list. Commit it first:
+    // if interrupted, a retired site stays disabled until local reauthorization.
+    let mut state = ledger()?;
+    write_json(Path::new(CONFIG), &sites)?;
+    let count = state.len();
+    state.retain(|id, entry| !entry.retired && sites.iter().any(|g| &g.id == id));
+    if state.len() != count {
+        write_json(&root("retirement.json"), &state)?;
+    }
+    Ok(())
 }
 
 // Local CLI only; none of these operations is an IPC request. Hold the same
@@ -228,6 +428,9 @@ fn inspect(check: bool) -> Result<()> {
             if left <= 0
                 || &site.fingerprint != expected
                 || probe(&g.sni, &site.fingerprint).is_err()
+                || (g.panel_ipv6 == Some(true)
+                    && g.config_hash.is_empty()
+                    && probe_at(&g.sni, &site.fingerprint, "[::1]:443").is_err())
             {
                 failures += 1;
                 eprintln!("  异常：请核对有效期、授权指纹、证书链及本地 HTTPS 入口");
@@ -275,7 +478,7 @@ fn revoke(id: Option<String>, confirmed: bool) -> Result<()> {
         }
     }
     sites.remove(i);
-    write_json(Path::new(CONFIG), &sites)?;
+    save_grants(&sites)?;
     println!("本地授权已撤销，DNS 将在下次同步时更新。此操作不会吊销 CA 证书。");
     Ok(())
 }
@@ -310,6 +513,29 @@ fn check_site_total(host: &str) -> Result<()> {
     Ok(())
 }
 
+// Backups are candidates, not authority: tuning_delta must reproduce the
+// root-approved digest before it compares any normalized configuration.
+fn verified_tuning(g: &Grant, http: &nginx::HttpSite) -> Option<bool> {
+    if g.id != sha256(g.dir.as_os_str().as_encoded_bytes()) {
+        return None;
+    }
+    let dir = root(&g.id);
+    checked(&dir, true).ok()?;
+    let exact = dir.join(format!("http-{}.bak", g.config_hash));
+    let backups = fs::read_dir(dir).ok()?.flatten().filter_map(|e| {
+        let f = e.file_name();
+        let hash = f.to_str()?.strip_prefix("http-")?.strip_suffix(".bak")?;
+        let hash = hash.strip_prefix("panel-").unwrap_or(hash);
+        (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| e.path())
+    });
+    std::iter::once(exact)
+        .chain(backups.take(16))
+        .find_map(|path| {
+            let backup = String::from_utf8(bytes(&path).ok()?).ok()?;
+            http.tuning_delta(&backup, &g.config_hash)
+        })
+}
+
 fn managed_binding(g: &Grant, text: &str) -> Result<()> {
     let http = nginx::http(text)?;
     ensure!(
@@ -319,11 +545,11 @@ fn managed_binding(g: &Grant, text: &str) -> Result<()> {
             && g.dir == Path::new(CERT).join(&http.host),
         "首签配置与本机授权不符"
     );
-    if sha256(text) != g.config_hash {
-        ensure!(
-            http.stats_delta(&g.config_hash),
-            "站点配置已变化，请重新核对授权"
-        );
+    if http
+        .binding_delta(&g.config_hash)
+        .or_else(|| verified_tuning(g, &http))
+        .context("站点配置已变化，请重新核对授权")?
+    {
         check_site_total(&http.host)?;
     }
     checked(&g.dir, true)?;
@@ -405,7 +631,7 @@ fn confirm_key_access(g: &Grant, text: &str, chain: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn candidate(p: &Path) -> Result<Option<(Grant, Site)>> {
+fn candidate(p: &Path, allow_key_repair: bool) -> Result<Option<(Grant, Site)>> {
     let text = String::from_utf8(bytes(p).context("请核对配置文件及父目录权限")?)?;
     if nginx::auxiliary(
         p.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
@@ -439,6 +665,13 @@ fn candidate(p: &Path) -> Result<Option<(Grant, Site)>> {
         conf: p.to_owned(),
         expected: String::new(),
         initial: false,
+        panel_ipv6: None,
+        panel_template: None,
+        https_hash: if config_hash.is_empty() {
+            nginx::native_hash(&text)
+        } else {
+            String::new()
+        },
         config_hash,
     };
     let first = if g.config_hash.is_empty() {
@@ -473,9 +706,22 @@ fn candidate(p: &Path) -> Result<Option<(Grant, Site)>> {
         );
         g.names = site.names.clone();
         g.expected = site.fingerprint.clone();
-        confirm_key_access(&g, &text, &chain)?;
+        if allow_key_repair {
+            confirm_key_access(&g, &text, &chain)?;
+        } else {
+            ensure!(
+                checked(&g.dir.join("privkey.pem"), false)?.mode() & 0o077 == 0,
+                "私钥权限过宽；请先在本机核对并收紧权限"
+            );
+        }
         site
     };
+    if first {
+        g.panel_ipv6 = native::first_issue(&g, &text)?;
+    } else if g.config_hash.is_empty() {
+        g.panel_ipv6 = native::check(&g, &text).context(PanelDrift)?;
+    }
+    g.panel_template = native::capture(&g, &text)?;
     Ok(Some((g, site)))
 }
 
@@ -485,8 +731,10 @@ fn prepare_http(g: &mut Grant, base: &Path) -> Result<()> {
     let original = bytes(&g.conf)?;
     ensure!(sha256(&original) == g.config_hash, "确认期间配置已改变");
     let http = nginx::http(std::str::from_utf8(&original)?)?;
-    ensure!(http.prepared.len() <= LIMIT, "配置过大");
-    if http.prepared.as_bytes() != original {
+    // Bootstrap only. Never put fake certificate directives in comments.
+    let prepared = http.prepared;
+    ensure!(prepared.len() <= LIMIT, "配置过大");
+    if prepared.as_bytes() != original {
         nginx_cmd(&["-t"])?;
         if !g.dir.try_exists()? {
             fs::create_dir(&g.dir)?;
@@ -503,16 +751,16 @@ fn prepare_http(g: &mut Grant, base: &Path) -> Result<()> {
         atomic(&backup, &original, 0o600)?;
         let mode = checked(&g.conf, false)?.mode() & 0o644;
         ensure!(bytes(&g.conf)? == original, "配置已改变");
-        atomic(&g.conf, http.prepared.as_bytes(), mode)?;
+        atomic(&g.conf, prepared.as_bytes(), mode)?;
+        g.config_hash = sha256(&prepared);
         if let Err(e) = check_include(g) {
             ensure!(
-                bytes(&g.conf)? == http.prepared.as_bytes(),
+                bytes(&g.conf)? == prepared.as_bytes(),
                 "配置被外部修改，请检查备份"
             );
             atomic(&g.conf, &original, mode)?;
             return Err(e.context("已恢复原 HTTP 配置"));
         }
-        g.config_hash = sha256(&http.prepared);
         println!("原 HTTP 配置备份：{}", backup.display());
     } else {
         check_include(g)?;
@@ -536,19 +784,24 @@ fn configure(append: bool) -> Result<()> {
     checked(Path::new(CONF), true)?;
     let mut grants = if append { grants()? } else { vec![] };
     let retained = grants.len();
-    println!("宝塔 Nginx：HTTP 首签或 HTTPS 接管。先停用其他工具的重复续签。默认不选。");
+    println!("宝塔 Nginx：扫描可授权站点。请先停用其他工具的重复续签。");
     if append {
         println!("保留 {retained} 个已授权站点及其未完成的请求。")
     } else {
         println!("重新配置会替换整个授权清单。")
     }
     let mut auxiliary = 0;
-    for entry in fs::read_dir(CONF)? {
-        let p = entry?.path();
+    let mut choices: Vec<(Grant, Site)> = Vec::new();
+    let mut legacy = Vec::new();
+    let mut paths = fs::read_dir(CONF)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort();
+    for p in paths {
         if p.extension().is_none_or(|x| x != "conf") {
             continue;
         }
-        let (mut grant, site) = match candidate(&p) {
+        let (grant, site) = match candidate(&p, !append) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
                 auxiliary += 1;
@@ -559,44 +812,184 @@ fn configure(append: bool) -> Result<()> {
                 continue;
             }
         };
-        if grants.iter().any(|g| g.dir == grant.dir) {
-            println!("{}：已授权相同证书目录", grant.sni);
+        if let Some((i, old)) = grants.iter().enumerate().find(|(_, g)| g.dir == grant.dir)
+            && old.config_hash.is_empty()
+            && (old.https_hash.is_empty()
+                || (old.panel_template.is_none() && grant.panel_template.is_some()))
+            && !grant.https_hash.is_empty()
+            && old.conf == grant.conf
+            && old.sni == grant.sni
+            && old.names == grant.names
+        {
+            let state = stats(old)?;
+            let expected = if state.fingerprint.is_empty() {
+                &old.expected
+            } else {
+                &state.fingerprint
+            };
+            if *expected == site.fingerprint
+                && probe(&old.sni, expected).is_ok()
+                && current(old).is_ok()
+            {
+                println!(
+                    "{}：旧版 HTTPS 授权，待确认当前配置基线 {:?}，不换证。",
+                    old.sni, old.conf
+                );
+                legacy.push((
+                    i,
+                    grant.https_hash,
+                    site.fingerprint,
+                    grant.panel_ipv6,
+                    grant.panel_template,
+                ));
+            } else {
+                eprintln!("跳过 {}：旧授权指纹或 HTTPS 入口不一致", old.sni);
+            }
             continue;
         }
-        println!("{:?} · {}", p, site.names.join(", "));
-        if site.first_issue {
-            println!(
-                "HTTP 首签：保存时备份配置并加入空的 HTTPS include。正式签发后将开启公网 443，不改变 HTTP 或反代。确认授权？[y/N]"
-            );
-        } else {
-            println!(
-                "HTTPS · 剩余 {} 天。确认无其他自动续签并授权？[y/N]",
-                (site.expires - now()) / 86400
-            );
-        }
-        if !yes()? {
+        if grants.iter().any(|g| g.dir == grant.dir)
+            || choices.iter().any(|(g, _)| g.dir == grant.dir)
+        {
+            println!("{}：相同证书目录已授权或已列出", grant.sni);
             continue;
         }
-        if !site.first_issue {
-            ensure!(
-                probe(&grant.sni, &site.fingerprint).is_ok(),
-                "当前 127.0.0.1:443 SNI 与文件证书不一致"
-            );
-            println!("允许一次窗口外的首次接管签发？[y/N]");
-            grant.initial = yes()?;
+        if !site.first_issue && probe(&grant.sni, &site.fingerprint).is_err() {
+            eprintln!("跳过 {}：本机 HTTPS 与证书指纹不一致或不可用", grant.sni);
+            continue;
         }
-        grants.push(grant);
+        choices.push((grant, site));
     }
     if auxiliary > 0 {
         println!("已略过 {auxiliary} 个宝塔系统配置。");
     }
-    ensure!(grants.len() <= 64, "最多 64 个站点");
-    if append && grants.len() == retained {
-        println!("没有新增授权。");
+    // Migration keeps the original order, fingerprint and rolling budget.
+    let mut migrations = vec![];
+    for g in &grants {
+        match native::preview(g, false) {
+            Ok(Some(plan)) => {
+                println!(
+                    "{}：{}，将更新宝塔项目、检查并重载 Nginx。",
+                    g.sni,
+                    plan.describe()
+                );
+                migrations.push((g.sni.clone(), plan));
+            }
+            Err(e) => eprintln!("跳过 {} 的宝塔原生迁移：{e}", g.sni),
+            _ => {}
+        }
+    }
+    if choices.is_empty() && migrations.is_empty() && legacy.is_empty() {
+        println!("没有可新增的站点，保留原授权。");
         return Ok(());
     }
-    println!("保存 {} 个授权站点？[y/N]", grants.len());
-    ensure!(yes()?, "未保存");
+    for (i, (g, site)) in choices.iter().enumerate() {
+        let state = if site.first_issue {
+            match g.panel_ipv6 {
+                Some(true) => "HTTP 首签后同步宝塔原生 SSL · 双栈",
+                Some(false) => "HTTP 首签后同步宝塔原生 SSL · IPv4",
+                None => "HTTP 首签",
+            }
+            .to_string()
+        } else {
+            format!("HTTPS · 剩余 {} 天", (site.expires - now()) / 86400)
+        };
+        println!(
+            "{}. {} · {state} · {:?}",
+            i + 1,
+            site.names.join(", "),
+            g.conf
+        );
+    }
+    println!(
+        "HTTP 站点将备份配置并加入空的 HTTPS 引用。新增授权不等于立即签发，需在 DNS 后台创建计划。"
+    );
+    println!(
+        "默认全选 {} 个，剩余名额 {}。全选不允许已有证书提前换签。",
+        choices.len(),
+        64usize.saturating_sub(retained)
+    );
+    let dual = choices
+        .iter()
+        .any(|(g, site)| site.first_issue && g.panel_ipv6 == Some(false));
+    if dual {
+        println!(
+            "若这些宝塔首签站点还需 IPv6，可输入 v 全选并额外开启 IPv6 443。请先核对 AAAA 与本机 IPv6。"
+        );
+    }
+    if choices.iter().any(|(g, _)| g.panel_template.is_some())
+        || legacy.iter().any(|v| v.4.is_some())
+        || !migrations.is_empty()
+    {
+        println!(
+            "宝塔反代：同时确认当前标准 SSL 模板和 HTTP/2、HTTP/3 生成格式。请核对 ssl_conf 的 TLS 版本、套件、HSTS；部分模板含 TLSv1.1，HTTP/3 模板可含会话票据及 0-RTT。分机不会主动开启这些选项。"
+        );
+    }
+    println!("输入 y 确认以上站点及配置基线，m 逐项选择及设置提前接管，回车取消：");
+    let mut mode = String::new();
+    io::stdin().read_line(&mut mode)?;
+    let manual = match mode.trim().to_ascii_lowercase().as_str() {
+        "y" => false,
+        "v" if dual => false,
+        "m" => true,
+        _ => return Ok(()),
+    };
+    for (mut grant, site) in choices {
+        if mode.trim().eq_ignore_ascii_case("v") && site.first_issue && grant.panel_ipv6.is_some() {
+            grant.panel_ipv6 = Some(true);
+        }
+        if manual {
+            println!("授权 {}？[y/N]", site.names.join(", "));
+            if !yes()? {
+                continue;
+            }
+            if !site.first_issue {
+                println!("允许一次窗口外的首次接管签发？[y/N]");
+                grant.initial = yes()?;
+            }
+        }
+        grants.push(grant);
+    }
+    ensure!(grants.len() <= 64, "最多 64 个站点，请用 m 选择子集");
+    let mut pinned = vec![];
+    for (i, hash, fp, ipv6, template) in legacy {
+        let g = &mut grants[i];
+        if manual {
+            println!("确认 {} 当前 HTTPS 配置作为基线？[y/N]", g.sni);
+            if !yes()? {
+                continue;
+            }
+        }
+        g.https_hash = hash;
+        g.panel_ipv6 = ipv6;
+        g.panel_template = template;
+        pinned.push((i, fp));
+    }
+    if grants.len() == retained && migrations.is_empty() && pinned.is_empty() {
+        return Ok(());
+    }
+    if manual {
+        println!("保存 {} 个授权站点？[y/N]", grants.len());
+        ensure!(yes()?, "未保存");
+    }
+    // The review can take time. Check all targets again before changing any vhost.
+    for (i, fp) in pinned {
+        let g = &grants[i];
+        native::confirm_template(g)?;
+        ensure!(current(g)?.fingerprint == fp, "确认期间证书已改变");
+        probe(&g.sni, &fp)?;
+    }
+    for g in &grants[retained..] {
+        native::confirm_template(g)?;
+        if g.expected.is_empty() {
+            ensure!(
+                sha256(bytes(&g.conf)?) == g.config_hash,
+                "确认期间配置已改变"
+            );
+        } else {
+            ensure!(current(g)?.fingerprint == g.expected, "确认期间证书已改变");
+            probe(&g.sni, &g.expected)?;
+        }
+    }
     // A local re-authorization invalidates any outstanding request. Keep
     // the rolling rate limit and previous successful backups intact.
     for g in &mut grants[retained..] {
@@ -605,6 +998,18 @@ fn configure(append: bool) -> Result<()> {
         checked(&base, true)?;
         if !g.config_hash.is_empty() && g.expected.is_empty() {
             prepare_http(g, &base)?;
+        }
+        if !g.config_hash.is_empty() {
+            let pinned = bytes(&g.conf)?;
+            ensure!(
+                sha256(&pinned) == g.config_hash,
+                "配置已改变，拒绝记录授权基线"
+            );
+            atomic(
+                &base.join(format!("http-{}.bak", g.config_hash)),
+                &pinned,
+                0o600,
+            )?;
         }
         let mut state = stats(g)?;
         state.active.clear();
@@ -615,7 +1020,18 @@ fn configure(append: bool) -> Result<()> {
         }
         save(g, &state)?;
     }
-    write_json(Path::new(CONFIG), &grants)
+    save_grants(&grants)?;
+    for (host, plan) in migrations {
+        if manual {
+            println!("切换 {host} 为宝塔原生 SSL 并重载 Nginx？[y/N]");
+            if !yes()? {
+                continue;
+            }
+        }
+        plan.apply()
+            .with_context(|| format!("{host} 原生切换未完成"))?;
+    }
+    Ok(())
 }
 fn yes() -> Result<bool> {
     let mut a = String::new();
@@ -721,6 +1137,9 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     if !policy::may_reload(ts, last) {
         return Ok(Reply::Wait);
     }
+    if old.first_issue && g.panel_ipv6.is_some() && root("native-pending").try_exists()? {
+        return Ok(Reply::Wait);
+    }
     // Run inside the actual socket-activated unit, before backups, cooldown,
     // journal creation, or any live certificate/configuration write. The same
     // pending key and order can be reused after the local issue is resolved.
@@ -770,6 +1189,9 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
                 None
             };
             save(g, &s)?;
+            if old.first_issue {
+                native::queue(g)?;
+            }
             clear_journal()?;
             let _ = fs::remove_file(keypath);
             if let Some(id) = expired {
@@ -866,7 +1288,11 @@ fn replace(g: &Grant, chain: &[u8], key: &[u8], expected: &str) -> Result<()> {
     let mode = checked(&cert, false)?.mode() & 0o644;
     atomic(&g.dir.join("privkey.pem"), key, 0o600)?;
     atomic(&cert, chain, mode)?;
-    reload(&g.sni, expected)
+    reload(&g.sni, expected)?;
+    if g.panel_ipv6 == Some(true) && g.config_hash.is_empty() {
+        probe_at(&g.sni, expected, "[::1]:443")?;
+    }
+    Ok(())
 }
 fn nginx_process() -> Result<Command> {
     checked(Path::new(NGINX), false)?;
@@ -978,8 +1404,11 @@ fn reload(host: &str, expected: &str) -> Result<()> {
     anyhow::bail!("fingerprint mismatch")
 }
 fn probe(host: &str, fp: &str) -> Result<()> {
+    probe_at(host, fp, "127.0.0.1:443")
+}
+fn probe_at(host: &str, fp: &str, address: &str) -> Result<()> {
     let timeout = Duration::from_secs(1);
-    let mut sock = TcpStream::connect_timeout(&"127.0.0.1:443".parse()?, timeout)?;
+    let mut sock = TcpStream::connect_timeout(&address.parse()?, timeout)?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
     let cfg = rustls::ClientConfig::builder_with_provider(tls::provider())
@@ -1028,6 +1457,7 @@ pub fn run() -> Result<()> {
             matches!(
                 cmd.as_str(),
                 "configure"
+                    | "native"
                     | "recover"
                     | "list"
                     | "check"
@@ -1044,6 +1474,23 @@ pub fn run() -> Result<()> {
     checked(Path::new(BASE), true)?;
     let lock = File::create(root("lock"))?;
     lock.lock()?;
+    if cmd == "native" || cmd == "authorize" {
+        ensure!(!root("journal").try_exists()?, "请先处理未完成的证书事务");
+        if cmd == "native" {
+            return native::after_sync();
+        }
+        if root("native-journal").try_exists()? {
+            println!(
+                "检测到未完成的宝塔原生切换，恢复可能重载 Nginx。已确认没有其他写入，继续？[y/N]"
+            );
+            ensure!(yes()?, "保留原生部署日志，未修改");
+            native::recover()?;
+        }
+    }
+    ensure!(
+        !root("native-journal").try_exists()?,
+        "宝塔原生切换未完成，请核对并运行 sudo lanqin-node cert authorize"
+    );
     if cmd == "auto" {
         return upstream::automatic(lock);
     }
@@ -1094,6 +1541,9 @@ pub fn run() -> Result<()> {
             .context("recovery grant")?;
         let s = stats(g)?;
         if s.finished == j.order {
+            if j.old.is_empty() && s.result == "deployed" {
+                native::queue(g)?;
+            }
             clear_journal()?
         } else {
             rollback(g, &j)?;
@@ -1103,9 +1553,12 @@ pub fn run() -> Result<()> {
         "configure" => configure(false),
         "recover" => Ok(()),
         _ => {
-            checked(Path::new(CONFIG), false)?;
-            let grants: Vec<Grant> = read_json(Path::new(CONFIG))?;
             let request: Request = serde_json::from_reader(io::stdin().take(131072))?;
+            let grants = if matches!(request, Request::List) {
+                sync_grants()?
+            } else {
+                grants()?
+            };
             let reply = process(&grants, request).unwrap_or(Reply::Denied);
             serde_json::to_writer(io::stdout(), &reply)?;
             Ok(())
@@ -1129,6 +1582,9 @@ mod tests {
             expected: String::new(),
             initial: true,
             config_hash: "a".repeat(64),
+            https_hash: String::new(),
+            panel_ipv6: None,
+            panel_template: None,
         };
         let Reply::Sites { sites } = process(std::slice::from_ref(&g), Request::List)? else {
             panic!("missing site must not deny inventory")

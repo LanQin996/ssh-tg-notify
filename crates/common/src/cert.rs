@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum LocalIssue {
     ConfigMissing,
+    PanelSslDrift,
     FileMissing,
     PermissionDenied,
     ValidationFailed,

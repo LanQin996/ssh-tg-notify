@@ -104,8 +104,7 @@ fn plan(g: &Grant) -> Result<Option<Plan<'_>>> {
         g.config_hash.is_empty(),
         "不自动改写绑定了首签配置指纹的站点"
     );
-    let (dir, sni) = location(text)?;
-    ensure!(dir == g.dir && sni == g.sni, "授权站点已变化");
+    native_binding(g, text)?;
     let record = source_record(g);
     let old_record = record.try_exists()?.then(|| bytes(&record)).transpose()?;
     let source = if trust::source_path(from) {
@@ -227,7 +226,36 @@ fn apply_batch(plans: &[Plan<'_>]) -> Result<()> {
         p.prepare()
             .with_context(|| format!("{}：准备失败，未改写站点", p.grant.sni))?;
     }
-    trust::batch(plans, Plan::apply, validate, Plan::restore)?;
+    // Only this locally confirmed rewrite may advance an existing native pin.
+    // Don't absorb any other edit that raced the review or nginx -t.
+    let validate_batch = || -> Result<()> {
+        validate()?;
+        if plans.iter().any(|p| !p.grant.https_hash.is_empty()) {
+            let mut sites: Vec<Grant> = read_json(Path::new(CONFIG))?;
+            for p in plans.iter().filter(|p| !p.grant.https_hash.is_empty()) {
+                let site = sites
+                    .iter_mut()
+                    .find(|g| g.id == p.grant.id)
+                    .context("站点授权已变化")?;
+                ensure!(
+                    site.conf == p.grant.conf
+                        && site.https_hash == p.grant.https_hash
+                        && bytes(&site.conf)? == p.updated.as_bytes(),
+                    "配置或授权已变化"
+                );
+                site.https_hash = nginx::native_hash(&p.updated);
+                if let Some(pin) = &site.panel_template {
+                    // The trust wizard confirms only the upstream CA path, not a
+                    // new panel SSL policy. Keep the strict hash on any mismatch.
+                    site.panel_template = native::capture(site, &p.updated)?
+                        .filter(|changed| pin.same_policy(changed));
+                }
+            }
+            write_json(Path::new(CONFIG), &sites)?;
+        }
+        Ok(())
+    };
+    trust::batch(plans, Plan::apply, validate_batch, Plan::restore)?;
     println!("已更新 {} 个站点并通过 Nginx 检查。", plans.len());
     Ok(())
 }

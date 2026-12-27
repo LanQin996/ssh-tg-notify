@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use ssh_tg_common::{
-    cert::{Reply, Request, Site, Task},
+    cert::{LocalIssue, Reply, Request, Site, Task},
     http_client, origin, read_json, write_json,
 };
 use std::time::Duration;
@@ -312,7 +312,22 @@ async fn main() -> Result<ExitCode> {
             "{blocked} 个站点本机校验异常，请执行 sudo lanqin-node cert list 核对；其余站点继续同步"
         );
     }
-    let response = c.request("sync", Some(json!({"sites":sites}))).await?;
+    let mut response = c.request("sync", Some(json!({"sites":sites}))).await?;
+    // Older controllers reject the new diagnostic before committing inventory.
+    // Preserve every ID and the blocked status on a single compatibility retry.
+    if response.status() == reqwest::StatusCode::CONFLICT
+        && sites
+            .iter()
+            .any(|s| s.local_issue == Some(LocalIssue::PanelSslDrift))
+    {
+        let mut compatible = sites.clone();
+        for site in &mut compatible {
+            if site.local_issue == Some(LocalIssue::PanelSslDrift) {
+                site.local_issue = Some(LocalIssue::ValidationFailed);
+            }
+        }
+        response = c.request("sync", Some(json!({"sites":compatible}))).await?;
+    }
     // Older controllers reject this report. Never resend a truncated inventory.
     if blocked > 0 && matches!(response.status().as_u16(), 400 | 409) {
         anyhow::bail!("主控拒绝异常站点清单，请升级 DNS 主控并核对本机授权；未省略异常站点")

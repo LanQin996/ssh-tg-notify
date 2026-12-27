@@ -1,7 +1,7 @@
 [Unit]
 Description=LanQin HTTPS certificate client
 After=network-online.target lanqin-cert-helper.socket lanqin-cert-recover.service
-Wants=network-online.target lanqin-cert-recover.service
+Wants=network-online.target lanqin-cert-recover.service lanqin-cert-native.service
 Requires=lanqin-cert-helper.socket
 
 [Service]

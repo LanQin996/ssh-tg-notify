@@ -98,7 +98,7 @@ if [[ $mode == --both || $mode == --signed-ssh ]]; then
     fi
     if [[ $mode == --signed-ssh ]]; then exit 0; fi
 fi
-units=(lanqin-cert.service lanqin-cert.timer lanqin-cert-helper.socket lanqin-cert-helper@.service lanqin-cert-recover.service)
+units=(lanqin-cert.service lanqin-cert.timer lanqin-cert-helper.socket lanqin-cert-helper@.service lanqin-cert-recover.service lanqin-cert-native.service)
 active=(lanqin-cert.timer lanqin-cert-helper.socket lanqin-cert-recover.service)
 helper=/usr/local/bin/lanqin-cert-helper
 agent=/usr/local/bin/lanqin-cert-agent
@@ -112,10 +112,22 @@ if [[ $mode == --cert-sites ]]; then
     exit 0
 fi
 if [[ $mode == --cert-uninstall ]]; then
-    [[ ! -e $base/journal ]] || { printf '%s\n' '存在未完成的证书事务，请先检查并恢复，勿删除 journal。' >&2; exit 1; }
+    check_transactions() {
+        local marker
+        for marker in "$base/journal" "$base/native-journal"; do
+            if [[ -e $marker || -L $marker ]]; then
+                printf '存在未完成的事务，已取消卸载。请先检查并恢复，勿删除 %s。\n' "$marker" >&2
+                exit 1
+            fi
+        done
+    }
+    check_transactions
     systemctl disable --now "${active[@]}"
     systemctl stop lanqin-cert.service
-    [[ ! -e $base/journal ]] || { printf '%s\n' '停止过程中发现未完成的事务，已取消卸载。' >&2; exit 1; }
+    if [[ -f /etc/systemd/system/lanqin-cert-native.service ]]; then
+        systemctl stop lanqin-cert-native.service
+    fi
+    check_transactions
     for unit in "${units[@]}"; do rm -f -- "/etc/systemd/system/$unit"; done
     rm -f -- "$helper" "$agent"
     systemctl daemon-reload
@@ -240,7 +252,7 @@ if [[ $mode == --cert-associate ]]; then
 fi
 # Partial installs can lack a timer, socket or helper. Stop only loaded units;
 # never execute an old, possibly damaged helper during a repair.
-for unit in lanqin-cert.timer lanqin-cert.service lanqin-cert-helper.socket; do
+for unit in lanqin-cert.timer lanqin-cert.service lanqin-cert-native.service lanqin-cert-helper.socket; do
     if systemctl is-active --quiet "$unit" || [[ -f /etc/systemd/system/$unit ]]; then
         systemctl stop "$unit"
     fi
@@ -254,6 +266,10 @@ if [[ -e $base/journal ]]; then
     printf '%s\n' '证书程序已更新，发现遗留事务，未启动定时器、未执行恢复或同步。' >&2
     printf '%s\n' '请保留 journal 与备份，先运行 sudo lanqin-node cert preflight。确认后执行 sudo lanqin-node cert recover。' >&2
     printf '%s\n' '恢复并核对成功后，请启动 lanqin-cert-helper.socket 和 lanqin-cert.timer。' >&2
+    exit 0
+fi
+if [[ -e $base/native-journal ]]; then
+    printf '%s\n' '宝塔原生切换中断，已保留备份，未启动同步。请执行 sudo lanqin-node cert authorize 核对恢复，再启动证书套接字和定时器。' >&2
     exit 0
 fi
 if [[ ! -s $conf/sites.json ]]; then "$helper" configure; fi

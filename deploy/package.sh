@@ -49,7 +49,7 @@ version=${version##*#}
 printf '%s\n' "$version" > "$out/lanqin-node-version.txt"
 tar -czf "$out/lanqin-node-linux-$arch.tar.gz" --owner=0 --group=0 --numeric-owner -C "$out" \
     install.sh node-install.sh lanqin-node-version.txt lanqin-node lanqin-cert-agent lanqin-cert-helper lanqin-cert.service lanqin-cert.timer \
-    lanqin-cert-helper.socket lanqin-cert-helper@.service lanqin-cert-recover.service \
+    lanqin-cert-helper.socket lanqin-cert-helper@.service lanqin-cert-recover.service lanqin-cert-native.service \
     "ssh-tg-agent-linux-$arch.tar.gz" SHA256SUMS
 tar -czf "$dest/ssh-tg-notify-linux-$arch.tar.gz" --owner=0 --group=0 --numeric-owner \
     --transform='s,^,ssh-tg-notify/,' README.md DOCKER.md CERTIFICATES.md CHANGELOG.md VERIFICATION.md \
