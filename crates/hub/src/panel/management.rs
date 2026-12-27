@@ -258,7 +258,7 @@ async fn policy(
 
 async fn history(State(p): State<Shared>, Path(id): Path<i64>) -> Response {
     response(
-        p.db.run(move |c| crate::presence::history(c, id, now()))
+        p.db.read_main(move |c| crate::presence::history(c, id, now()))
             .await,
     )
 }

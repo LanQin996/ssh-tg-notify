@@ -464,8 +464,68 @@ fn upgrade_old_business_tables_and_restore_pre_schedule_snapshot() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn scheduled_backups_survive_restart_and_only_rotate_managed_copies() -> Result<()> {
+#[tokio::test]
+async fn wal_overview_and_logs_keep_export_auditing() -> Result<()> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    async fn get(db: &database::Db, uri: &str, success: bool) -> Result<Value> {
+        let response = ui::router(db.clone(), "https://notify.example.org".into())
+            .oneshot(Request::get(uri).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status().is_success(), success);
+        Ok(serde_json::from_slice(
+            &to_bytes(response.into_body(), 65536).await?,
+        )?)
+    }
+    let dir = tempfile::tempdir()?;
+    let c = database::open(&dir.path().join("hub.db"))?;
+    nodes::add(&c, "web")?;
+    c.execute(
+        "INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method)
+        VALUES(1,'event',?,0,'alice','::1',22,'password')",
+        [now()],
+    )?;
+    c.execute_batch(
+        "INSERT INTO node_tags VALUES(1,'[\"edge\"]');
+        INSERT INTO node_maintenance VALUES(1,unixepoch()-60,unixepoch()+600);
+        INSERT INTO login_notes(seq,reason,quiet,until_at) VALUES(1,'【高风险】测试',0,0);",
+    )?;
+    let db = database::Db::new(c);
+    let overview = get(&db, "/ui-api/overview", true).await?;
+    assert_eq!(overview["nodes"][0]["tags"], json!(["edge"]));
+    assert!(overview["nodes"][0]["maintenance_until"].is_number());
+    let compact = get(&db, "/ui-api/logs?summary=false&limit=1", true).await?;
+    assert_eq!(compact["total"], 1);
+    assert_eq!(compact["items"][0]["risk"], "high");
+    assert_eq!(overview["waiting"], 1);
+    assert_eq!(overview["status_waiting"], 0);
+    let page = get(&db, "/ui-api/logs", true).await?;
+    let export = "/ui-api/logs?export=true";
+    assert_eq!(get(&db, export, true).await?["items"], page["items"]);
+    db.run(|c| {
+        let count: i64 = c.query_row(
+            "SELECT count(*) FROM audit WHERE action='导出登录记录'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        c.execute_batch(
+            "CREATE TEMP TRIGGER reject_export BEFORE INSERT ON audit
+            BEGIN SELECT RAISE(ABORT, 'audit failed'); END;",
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert!(get(&db, export, false).await?["items"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_backups_survive_restart_and_only_rotate_managed_copies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("hub.db");
     let mut c = database::open(&path)?;
@@ -474,29 +534,34 @@ fn scheduled_backups_survive_restart_and_only_rotate_managed_copies() -> Result<
     assert!(snapshots::configure(&mut c, 24, 0).is_err());
     snapshots::configure(&mut c, 6, 2)?;
     let start = snapshots::schedule(&c)?["due"].as_i64().unwrap();
-    snapshots::tick(&mut c, start - 1)?;
-    assert_eq!(snapshots::list(&c)?.len(), 1);
-    snapshots::tick(&mut c, start)?;
-    drop(c);
-    let mut c = database::open(&path)?;
-    snapshots::tick(&mut c, start)?;
-    let fallback = snapshots::restore(&mut c, &manual)?;
-    snapshots::tick(&mut c, start + 21600)?;
-    snapshots::tick(&mut c, start + 43200)?;
-    let rows = snapshots::list(&c)?;
+    let db = database::Db::new(c);
+    snapshots::tick(&db, start - 1).await?;
+    let manual_lock = db.control_lock.lock().await;
+    snapshots::tick(&db, start).await?;
+    assert_eq!(db.run(|c| snapshots::list(c)).await?.len(), 1);
+    drop(manual_lock);
+    snapshots::tick(&db, start).await?;
+    drop(db);
+    let db = database::Db::new(database::open(&path)?);
+    snapshots::tick(&db, start).await?;
+    let id = manual.clone();
+    let fallback = db.run(move |c| snapshots::restore(c, &id)).await?;
+    snapshots::tick(&db, start + 21600).await?;
+    snapshots::tick(&db, start + 43200).await?;
+    let rows = db.run(|c| snapshots::list(c)).await?;
     assert_eq!(rows.len(), 4);
     assert_eq!(rows.iter().filter(|r| r["automatic"] == true).count(), 2);
     assert!(rows.iter().any(|r| r["id"] == manual));
     assert!(rows.iter().any(|r| r["id"] == fallback));
     assert!(!rows.iter().any(|r| r["at"] == start));
-    snapshots::configure(&mut c, 0, 1)?;
-    snapshots::tick(&mut c, start + DAY)?;
-    assert_eq!(snapshots::list(&c)?.len(), 4);
+    db.run(|c| snapshots::configure(c, 0, 1)).await?;
+    snapshots::tick(&db, start + DAY).await?;
+    assert_eq!(db.run(|c| snapshots::list(c)).await?.len(), 4);
     Ok(())
 }
 
-#[test]
-fn backup_limit_preserves_manual_files_on_failure_and_retries_later() -> Result<()> {
+#[tokio::test]
+async fn backup_limit_preserves_manual_files_on_failure_and_retries_later() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut c = database::open(&dir.path().join("hub.db"))?;
     snapshots::configure(&mut c, 24, 1)?;
@@ -505,14 +570,15 @@ fn backup_limit_preserves_manual_files_on_failure_and_retries_later() -> Result<
         snapshots::create(&c)?;
     }
     let due = snapshots::schedule(&c)?["due"].as_i64().unwrap();
-    assert!(snapshots::tick(&mut c, due).is_err());
-    assert_eq!(snapshots::schedule(&c)?["failed"], due);
-    assert_eq!(snapshots::list(&c)?.len(), 19);
-    snapshots::delete(&mut c, &first)?;
-    snapshots::tick(&mut c, due + 3600)?;
-    snapshots::tick(&mut c, due + 3600 + DAY)?;
-    assert!(snapshots::schedule(&c)?["failed"].is_null());
-    assert_eq!(snapshots::list(&c)?.len(), 19);
+    let db = database::Db::new(c);
+    assert!(snapshots::tick(&db, due).await.is_err());
+    assert_eq!(db.run(|c| snapshots::schedule(c)).await?["failed"], due);
+    assert_eq!(db.run(|c| snapshots::list(c)).await?.len(), 19);
+    db.run(move |c| snapshots::delete(c, &first)).await?;
+    snapshots::tick(&db, due + 3600).await?;
+    snapshots::tick(&db, due + 3600 + DAY).await?;
+    assert!(db.run(|c| snapshots::schedule(c)).await?["failed"].is_null());
+    assert_eq!(db.run(|c| snapshots::list(c)).await?.len(), 19);
     Ok(())
 }
 

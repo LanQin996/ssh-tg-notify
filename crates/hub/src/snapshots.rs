@@ -1,5 +1,5 @@
 //! Server-local SQLite snapshots only. No download/upload of credentials over the panel.
-use crate::{control, settings};
+use crate::{control, database::Db, settings};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -8,6 +8,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+mod backup;
 
 pub const LIMIT: usize = 20;
 
@@ -57,7 +59,7 @@ pub fn configure(c: &mut Connection, hours: i64, keep: i64) -> Result<()> {
 
 // Only the Hub service runs this timer. Never rotate by filename alone; manual
 // and recovery copies have no entry in the automatic snapshot inventory.
-pub fn tick(c: &mut Connection, at: i64) -> Result<()> {
+fn due(c: &Connection, at: i64) -> Result<Option<(i64, usize)>> {
     use rusqlite::OptionalExtension;
     let due = c
         .query_row(
@@ -68,13 +70,53 @@ pub fn tick(c: &mut Connection, at: i64) -> Result<()> {
         )
         .optional()?;
     let Some((hours, keep)) = due else {
-        return Ok(());
+        return Ok(None);
     };
     ensure!(
         matches!(hours, 6 | 12 | 24 | 168) && (1..=14).contains(&keep),
         "自动备份配置无效"
     );
-    let result = rotate(c, keep, at);
+    Ok(Some((hours, keep)))
+}
+
+pub async fn tick(db: &Db, at: i64) -> Result<()> {
+    tick_with(db, at, backup::automatic).await
+}
+
+async fn tick_with(
+    db: &Db,
+    at: i64,
+    stage: impl FnOnce(&str, usize) -> Result<tempfile::TempPath> + Send + 'static,
+) -> Result<()> {
+    let lock = db.control_lock.clone();
+    let plan = db
+        .run(move |c| {
+            let Some((hours, keep)) = due(c, at)? else {
+                return Ok(None);
+            };
+            // Manual create/delete, schedule changes and restore use this same
+            // lock. If busy, leave the schedule due for the next timer tick.
+            Ok(lock
+                .try_lock_owned()
+                .ok()
+                .map(|guard| (guard, hours, keep, c.path().unwrap_or_default().to_owned())))
+        })
+        .await?;
+    let Some((guard, hours, keep, path)) = plan else {
+        return Ok(());
+    };
+    // Keep exclusion inside each blocking job even on service reload. Only
+    // the writer publishes a validated copy or changes inventory and audit.
+    let (guard, staged) = tokio::task::spawn_blocking(move || (guard, stage(&path, keep))).await?;
+    db.run(move |c| {
+        let _guard = guard;
+        let result = staged.and_then(|temp| rotate(c, keep, at, temp));
+        finish(c, at, hours, result)
+    })
+    .await
+}
+
+fn finish(c: &Connection, at: i64, hours: i64, result: Result<()>) -> Result<()> {
     if result.is_err() {
         c.execute(
             "UPDATE snapshot_schedule SET failed=?,due=? WHERE id=1",
@@ -90,13 +132,23 @@ pub fn tick(c: &mut Connection, at: i64) -> Result<()> {
     result
 }
 
-fn rotate(c: &mut Connection, keep: usize, at: i64) -> Result<()> {
+fn rotation(c: &Connection, keep: usize) -> Result<Vec<Value>> {
     let rows = list(c)?;
-    let old: Vec<_> = rows.iter().filter(|v| v["automatic"] == true).collect();
+    let count = rows.len();
+    let old: Vec<_> = rows
+        .into_iter()
+        .filter(|v| v["automatic"] == true)
+        .collect();
     // Make a complete replacement before removing any previous good copy.
     // At 19 slots, only a rotation that frees a slot may stage the 20th.
     let limit = if old.len() >= keep { LIMIT } else { LIMIT - 1 };
-    let name = save(c, limit, at)?;
+    ensure!(count < limit, "快照已达上限");
+    Ok(old)
+}
+
+fn rotate(c: &mut Connection, keep: usize, at: i64, temp: tempfile::TempPath) -> Result<()> {
+    let old = rotation(c, keep)?;
+    let name = backup::publish(c, temp, at)?;
     c.execute(
         "INSERT INTO automatic_snapshots(name,created) VALUES(?,?)",
         params![name, at],
@@ -157,32 +209,7 @@ pub fn create(c: &Connection) -> Result<String> {
 
 fn save(c: &Connection, limit: usize, at: i64) -> Result<String> {
     ensure!(list(c)?.len() < limit, "快照已达上限");
-    let name = format!("{at}-{}.db", &crate::panel::random_hex()?[..16]);
-    let dir = folder(c)?;
-    // VACUUM INTO accepts an empty file. TempPath removes incomplete copies
-    // on failure; never sacrifice an older backup before validating the new one.
-    let temp = tempfile::Builder::new()
-        .suffix(".partial")
-        .tempfile_in(&dir)?
-        .into_temp_path();
-    c.execute(
-        "VACUUM main INTO ?",
-        [temp.to_str().context("目录编码错误")?],
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
-    }
-    {
-        let copy = Connection::open_with_flags(&temp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let result: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        ensure!(result == "ok", "新快照完整性检查失败");
-    }
-    fs::File::options().write(true).open(&temp)?.sync_all()?;
-    temp.persist_noclobber(dir.join(&name))?;
-    control::audit(c, "创建本地快照", None)?;
-    Ok(name)
+    backup::publish(c, backup::stage(c)?, at)
 }
 
 fn existing(c: &Connection, name: &str) -> Result<PathBuf> {
@@ -278,4 +305,53 @@ pub fn restore(c: &mut Connection, name: &str) -> Result<String> {
     })();
     c.execute_batch("DETACH DATABASE snapshot")?;
     result
+}
+
+#[tokio::test]
+async fn staging_releases_the_writer_and_excludes_competing_backups() -> Result<()> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let dir = tempfile::tempdir()?;
+    let mut c = crate::database::open(&dir.path().join("hub.db"))?;
+    c.execute("INSERT INTO nodes(name,seen) VALUES('web',1)", [])?;
+    configure(&mut c, 6, 1)?;
+    let at = schedule(&c)?["due"].as_i64().unwrap();
+    let db = Db::new(c);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let timer = tick_with(&db, at, move |path, keep| {
+        let temp = backup::automatic(path, keep)?;
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10))?;
+        Ok(temp)
+    });
+    let heartbeat = async {
+        ready.await?;
+        assert!(db.control_lock.try_lock().is_err());
+        db.run(|c| {
+            assert!(list(c)?.is_empty());
+            assert_eq!(c.execute("UPDATE nodes SET seen=2 WHERE id=1", [])?, 1);
+            Ok(())
+        })
+        .await?;
+        resume.send(())?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(timer, heartbeat)
+    })
+    .await??;
+    db.run(|c| {
+        let rows = list(c)?;
+        assert_eq!(rows.len(), 1);
+        let path = existing(c, rows[0]["id"].as_str().unwrap())?;
+        let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let seen =
+            |db: &Connection| db.query_row("SELECT seen FROM nodes", [], |r| r.get::<_, i64>(0));
+        assert_eq!(seen(&copy)?, 1);
+        assert_eq!(seen(c)?, 2);
+        Ok(())
+    })
+    .await
 }

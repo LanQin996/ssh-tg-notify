@@ -79,7 +79,7 @@ async fn check_request(req: Request, next: Next) -> Response {
 
 async fn overview(State(ui): State<Ui>) -> Reply {
     ui.db
-        .run(move |db| snapshot(db, &ui.public_url, now(), ui.db.telegram_enabled))
+        .read_main(move |db| snapshot(db, &ui.public_url, now(), ui.db.telegram_enabled))
         .await
         .map(Json)
         .map_err(db_error)
@@ -243,8 +243,8 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
         Some(Delivery::Skipped) => format!("{sent} = 0"),
         None => "1".to_owned(),
     };
-    ui.db
-        .run(move |db| {
+    let (data, audit_export) = ui.db
+        .read_main(move |db| {
             let tx = db.transaction()?;
             let after = now() - i64::from(days) * DAY;
             let risk = if f.flagged.unwrap_or(false) { "a.reason<>''" } else { "1" };
@@ -274,10 +274,7 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
                     (0, None, None, None)
                 };
             if exporting && total > 10000 {
-                return Ok(json!({"total":total,"items":[]}));
-            }
-            if exporting {
-                crate::control::audit(&tx, "导出登录记录", None)?;
+                return Ok((json!({"total":total,"items":[]}), false));
             }
             let mut stmt = tx.prepare(&format!(
                 "SELECT l.seq,l.node,n.name,l.username,l.ip,l.port,l.method,l.occurred,
@@ -305,11 +302,19 @@ async fn logs(State(ui): State<Ui>, query: Result<Query<Filters>, QueryRejection
             drop(stmt);
             tx.commit()?;
             let total = if summary || exporting { total } else { items.len() as i64 };
-            Ok(json!({"total":total,"items":items,"flagged":flagged,"users":users,"ips":ips}))
+            Ok((json!({"total":total,"items":items,"flagged":flagged,"users":users,"ips":ips}), exporting))
         })
         .await
-        .map(Json)
-        .map_err(db_error)
+        .map_err(db_error)?;
+    // Keep the long scan read-only. Do not release export data unless the
+    // audit write succeeded; over-limit requests still return without one.
+    if audit_export {
+        ui.db
+            .run(|db| crate::control::audit(db, "导出登录记录", None))
+            .await
+            .map_err(db_error)?;
+    }
+    Ok(Json(data))
 }
 
 #[derive(Deserialize)]

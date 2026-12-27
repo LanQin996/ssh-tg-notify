@@ -1,5 +1,11 @@
 # SSH-TG Notify 验证记录
 
+## 1.20.0 SQLite 读写分离与自动快照
+
+- Windows：189 项 Rust、29 项前端、8 项安装加固、6 项镜像测试通过；Rust 格式、Clippy 严格检查、Vue 类型检查、单文件构建、Bash 语法和 Git 差异检查通过。
+- 使用 Zig 交叉检查 x86_64 和 aarch64 Linux musl 的整个 Rust 工作区（`cargo check --all-targets`）。未实际在 Linux、Nginx、生产宝塔或 Telegram 网络环境运行。
+- 临时 WAL 库验证双只读连接上限、内存库回退、临时表隔离、导出审计失败拒绝返回、维护标签和风险状态可见性。验证快照暂存期间主连接可写、互斥轮换以及两批清理之间重新读取保留期。
+
 ## 1.19.0 分层登录策略
 
 - Windows：110 项 Hub 单元、4 项 CLI、29 项前端测试通过；Hub Clippy、格式、Vue 类型检查和生产构建通过。

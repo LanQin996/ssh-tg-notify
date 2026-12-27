@@ -1,8 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use ssh_tg_common::{DAY, RETENTION, now, timestamp};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{Mutex, Notify};
+
+mod readers;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path).context("打开总控 SQLite 数据库失败")?;
@@ -78,6 +84,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 #[derive(Clone)]
 pub struct Db {
     inner: Arc<Mutex<Connection>>,
+    readers: Option<readers::Readers>,
     pub ready: Arc<Notify>,
     pub telegram_enabled: bool,
     pub profile: Option<Arc<crate::config::Config>>,
@@ -94,6 +101,7 @@ impl Db {
     }
     pub fn for_hub(db: Connection, telegram_enabled: bool) -> Self {
         Self {
+            readers: readers::Readers::open(&db),
             inner: Arc::new(Mutex::new(db)),
             ready: Arc::new(Notify::new()),
             telegram_enabled,
@@ -111,20 +119,99 @@ impl Db {
     {
         // Serialize before entering the blocking pool. Concurrent heartbeats must
         // not allocate one OS thread per request just to wait for the same DB.
-        let mut conn = self.inner.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || op(&mut conn)).await?
+        let start = Instant::now();
+        let conn = self.inner.clone().lock_owned().await;
+        execute("primary", start, conn, op).await
     }
 }
 
+async fn execute<T, F>(
+    lane: &'static str,
+    start: Instant,
+    mut conn: tokio::sync::OwnedMutexGuard<Connection>,
+    op: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let running = Instant::now();
+        let result = op(&mut conn);
+        drop(conn);
+        if start.elapsed() >= Duration::from_millis(250) {
+            // Static call site only: never log SQL, parameters or error details.
+            eprintln!(
+                "SQLite 慢操作 {lane} {} wait={}ms run={}ms",
+                std::any::type_name::<F>(),
+                running.duration_since(start).as_millis(),
+                running.elapsed().as_millis(),
+            );
+        }
+        result
+    })
+    .await?
+}
+
 pub fn cleanup(db: &Connection) -> Result<()> {
-    let cutoff = now() - RETENTION;
     let logs_cutoff = now() - crate::control::days(db)? * DAY;
     db.execute("DELETE FROM logins WHERE occurred < ?", [logs_cutoff])?;
+    db.execute("DELETE FROM delivery_history WHERE at < ?", [logs_cutoff])?;
+    cleanup_remaining(db, logs_cutoff)
+}
+
+// Release the writer between hourly cleanup pages. Explicit retention
+// changes still use cleanup() in their original all-or-nothing transaction.
+fn cleanup_page(db: &Connection) -> Result<bool> {
+    const PAGE: usize = 512;
+    let cutoff = now() - crate::control::days(db)? * DAY;
+    let logs = db.execute(
+        "DELETE FROM logins WHERE seq IN
+         (SELECT seq FROM logins WHERE occurred<? ORDER BY occurred LIMIT ?)",
+        params![cutoff, PAGE],
+    )?;
+    let history = db.execute(
+        "DELETE FROM delivery_history WHERE seq IN
+         (SELECT seq FROM delivery_history WHERE at<? ORDER BY at LIMIT ?)",
+        params![cutoff, PAGE],
+    )?;
+    if logs == PAGE || history == PAGE {
+        return Ok(true);
+    }
+    cleanup_remaining(db, cutoff)?;
+    Ok(false)
+}
+
+#[test]
+fn periodic_cleanup_rechecks_retention_between_pages() -> Result<()> {
+    let c = open(Path::new(":memory:"))?;
+    c.execute_batch(
+        "INSERT INTO nodes(id,name) VALUES(1,'sample');
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<520)
+         INSERT INTO logins(node,event_id,occurred,utc_offset,username,ip,port,method,sent)
+         SELECT 1,i,unixepoch()-40*86400,0,'alice','::1',22,'publickey',0 FROM n;
+         INSERT INTO delivery_history(at,channel,kind,code)
+         SELECT occurred,'Telegram','登录',200 FROM logins;",
+    )?;
+    assert!(cleanup_page(&c)?);
+    c.execute("UPDATE console SET days=90", [])?;
+    assert!(!cleanup_page(&c)?);
+    for table in ["logins", "delivery_history"] {
+        assert_eq!(
+            c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            8
+        );
+    }
+    Ok(())
+}
+
+fn cleanup_remaining(db: &Connection, logs_cutoff: i64) -> Result<()> {
+    let cutoff = now() - RETENTION;
     db.execute(
         "UPDATE logins SET sent=0 WHERE sent IS NULL AND occurred<?",
         [cutoff],
     )?;
-    db.execute("DELETE FROM delivery_history WHERE at < ?", [logs_cutoff])?;
     crate::fleet::cleanup(db, logs_cutoff)?;
     db.execute("DELETE FROM audit WHERE at < ?", [cutoff])?;
     db.execute("DELETE FROM cert_queue WHERE created<?", [now() - 7 * DAY])?;
@@ -152,9 +239,13 @@ pub async fn maintain(db: Db) -> Result<()> {
     backups.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = cleanup_timer.tick() => db.run(|c|cleanup(c)).await?,
+            _ = cleanup_timer.tick() => {
+                while db.run(|c| cleanup_page(c)).await? {
+                    tokio::task::yield_now().await;
+                }
+            }
             _ = backups.tick() => {
-                if db.run(|c|crate::snapshots::tick(c,now())).await.is_err() {
+                if crate::snapshots::tick(&db, now()).await.is_err() {
                     eprintln!("自动快照失败，请检查磁盘、权限及剩余名额。");
                 }
             }
