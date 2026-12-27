@@ -38,10 +38,12 @@ impl Filter {
         self.channel
             .as_deref()
             .is_none_or(|s| matches!(s, "Telegram" | "Bark" | "Webhook" | "Email"))
-            && self
-                .kind
-                .as_deref()
-                .is_none_or(|s| matches!(s, "登录" | "上下线" | "离线" | "恢复" | "证书" | "测试"))
+            && self.kind.as_deref().is_none_or(|s| {
+                matches!(
+                    s,
+                    "登录" | "上下线" | "离线" | "恢复" | "证书" | "域名" | "日报" | "测试"
+                )
+            })
             && self.node.is_none_or(|n| n > 0)
             && self.page != Some(0)
     }

@@ -305,6 +305,78 @@ async fn panel_stays_available_without_telegram_but_visitor_verification_does_no
 }
 
 #[tokio::test]
+async fn route_changes_check_topic_and_otp_before_commit() -> Result<()> {
+    let mock = listen(Router::new().route(
+        "/sendMessage",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["chat_id"], "-100123");
+            Json(json!({"ok":true,"result":{"chat":{"id":-100123},"message_thread_id":12}}))
+        }),
+    ))
+    .await;
+    let cfg = crate::config::Config::from_input(
+        &b"https://notify.example.org\n123:test\n42\n-100123\nhub\n"[..],
+        None,
+    )?;
+    let c = database::open(Path::new(":memory:"))?;
+    crate::control::profile(&c, &cfg, true)?;
+    let mut db = Db::new(c);
+    db.profile = Some(Arc::new(cfg.clone()));
+    let mut p = Panel::new(admin(), db.clone(), ORIGIN)?;
+    p.mock_bot = Some(crate::bot::Telegram::mock(mock));
+    let session = random_hex()?;
+    p.sessions
+        .lock()
+        .await
+        .insert(sha256(&session), Instant::now() + Duration::from_secs(60));
+    let browser = Browser {
+        http: http_client()?,
+        base: listen(routes(Arc::new(p), cfg.scope(), 42)).await,
+    };
+    let cookie = format!("{COOKIE}={session}");
+    let send = |topic: i32, code: String| {
+        let mut rules = json!({});
+        for key in [
+            "login",
+            "risk",
+            "offline",
+            "recovery",
+            "deployed",
+            "failure",
+            "expiry",
+            "component",
+            "domain",
+        ] {
+            rules[key] = json!({"mode":"batch","topic":topic,"silent":true});
+        }
+        browser
+            .post("/ui-api/bot")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({
+                "action":"routes_save","generation":0,"code":code,"routing":{
+                "enabled":true,"group":"-100123","window":60,"minute":1320,"offset":480,
+                "report":false,"report_topic":0,"report_silent":true,"rules":rules}
+            }))
+            .send()
+    };
+    assert_eq!(send(12, "invalid".into()).await?.status(), 403);
+    let at = now() as u64;
+    assert_eq!(send(25, otp().generate(at)).await?.status(), 400);
+    assert!(!db.run(|c| crate::routing::active(c)).await?);
+    assert_eq!(send(12, otp().generate(at + 30)).await?.status(), 200);
+    let info = browser
+        .get("/ui-api/bot")
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(info["routing"]["config"]["rules"]["login"]["topic"], 12);
+    assert!(!info.to_string().contains("123:test"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn bot_binding_checks_delivery_before_commit_and_does_not_echo_token() -> Result<()> {
     let mock = listen(
         Router::new()

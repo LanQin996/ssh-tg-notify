@@ -1,4 +1,4 @@
-//! One explicitly scoped DNS integration. No agent secret, address or free-form message crosses this API.
+//! Scoped DNS integration. Certificate alerts may carry one DNS name, never a free-form message.
 use crate::{bot::Telegram, database::Db};
 use anyhow::{Result, ensure};
 use axum::{
@@ -23,6 +23,12 @@ pub fn init(c: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS cert_queue(id TEXT PRIMARY KEY,node INTEGER NOT NULL REFERENCES cert_scope(node) ON DELETE CASCADE,kind TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS cert_due ON cert_queue(sent,due);
  CREATE INDEX IF NOT EXISTS cert_cool ON cert_queue(node,kind,created);")?;
+    if !c
+        .prepare("SELECT 1 FROM pragma_table_info('cert_queue') WHERE name='site'")?
+        .exists([])?
+    {
+        c.execute_batch("ALTER TABLE cert_queue ADD COLUMN site TEXT;")?;
+    }
     policy::init(c)
 }
 fn random() -> Result<String> {
@@ -116,7 +122,7 @@ pub fn routes() -> Router<Db> {
         .route("/api/v1/cert-pair", post(request_pair))
         .route("/api/v1/apps/pair-claim", post(claim_pair))
         .route("/api/v1/apps/cert-status", post(summary))
-        .route("/api/v1/apps/alerts", post(alert))
+        .route("/api/v1/apps/alerts", post(incoming))
 }
 type Reply = Result<Json<Value>, StatusCode>;
 async fn run(
@@ -130,8 +136,12 @@ async fn run(
  if let Some(n)=node{ensure!(c.prepare("SELECT 1 FROM cert_scope JOIN nodes ON node=nodes.id WHERE node=? AND revoked=0 AND secret_hash IS NOT NULL")?.exists([n])?,"scope")};op(c,id)}).await.map(Json).map_err(|_|StatusCode::FORBIDDEN)
 }
 async fn info(State(db): State<Db>, h: HeaderMap) -> Reply {
-    run(db, h, None, |_, id| {
-        Ok(json!({"id":id,"version":1,"scopes":["nodes:read","cert-status:write","alerts:write"]}))
+    run(db, h, None, |c, id| {
+        Ok(json!({
+            "id": id, "version": 1, "alert_site": true,
+            "domain_alerts": crate::routing::accept_domains(c)?,
+            "scopes": ["nodes:read", "cert-status:write", "alerts:write"]
+        }))
     })
     .await
 }
@@ -214,7 +224,7 @@ async fn summary(State(db): State<Db>, h: HeaderMap, Json(s): Json<Summary>) -> 
     })
     .await
 }
-fn title(kind: &str) -> Option<&'static str> {
+pub(crate) fn title(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "deployed" => "证书部署成功",
         "connected" => "证书组件已接入",
@@ -237,7 +247,40 @@ struct Alert {
     id: String,
     node: i64,
     kind: String,
+    #[serde(default)]
+    site: Option<String>,
 }
+
+// Accept a canonical ASCII SAN, not a URL, IP address or display label.
+pub(crate) fn valid_site(site: &str) -> bool {
+    let host = site.strip_prefix("*.").unwrap_or(site);
+    site.len() <= 253
+        && host.contains('.')
+        && host.parse::<std::net::IpAddr>().is_err()
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Incoming {
+    Node(Alert),
+    Domains(crate::routing::DomainBatch),
+}
+
+async fn incoming(db: State<Db>, h: HeaderMap, Json(body): Json<Incoming>) -> Reply {
+    match body {
+        Incoming::Node(a) => alert(db, h, Json(a)).await,
+        Incoming::Domains(batch) => run(db.0, h, None, move |c, app| batch.store(c, app)).await,
+    }
+}
+
 async fn alert(State(db): State<Db>, h: HeaderMap, Json(a): Json<Alert>) -> Reply {
     let enabled = db.telegram_enabled;
     run(db, h, Some(a.node), move |c, _| {
@@ -247,14 +290,21 @@ async fn alert(State(db): State<Db>, h: HeaderMap, Json(a): Json<Alert>) -> Repl
                 && title(&a.kind).is_some(),
             "event"
         );
+        if let Some(site) = &a.site {
+            ensure!(
+                !matches!(a.kind.as_str(), "connected" | "offline" | "recovered")
+                    && valid_site(site),
+                "site"
+            );
+        }
         // Also check the connection-local flag: a pause may have committed
         // while this request was waiting for the database.
         if enabled {
             c.execute(
-                "INSERT OR IGNORE INTO cert_queue(id,node,kind,created,due)
-                 SELECT ?1,?2,?3,?4,?4 WHERE (SELECT tg FROM runtime_flags)=1
-                 AND NOT EXISTS(SELECT 1 FROM cert_queue WHERE node=?2 AND kind=?3 AND created>?4-600)",
-                params![a.id, a.node, a.kind, now()],
+                "INSERT OR IGNORE INTO cert_queue(id,node,kind,created,due,site)
+                 SELECT ?1,?2,?3,?4,?4,?5 WHERE (SELECT tg FROM runtime_flags)=1
+                 AND NOT EXISTS(SELECT 1 FROM cert_queue WHERE node=?2 AND kind=?3 AND site IS ?5 AND created>?4-600)",
+                params![a.id, a.node, a.kind, now(), a.site],
             )?;
         }
         Ok(json!({}))
@@ -272,8 +322,11 @@ pub async fn deliver(db: Db, bot: Telegram, chat: String) -> Result<()> {
 async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
     let job = db
         .run(|c| {
+            if crate::routing::active(c)? {
+                return Ok(None);
+            }
             Ok(c.query_row(
-                "SELECT q.id,n.name,q.kind,q.node,q.attempts FROM cert_queue q
+                "SELECT q.id,n.name,q.kind,q.node,q.attempts,q.site FROM cert_queue q
                  JOIN nodes n ON n.id=q.node JOIN cert_scope s ON s.node=q.node
                  WHERE n.revoked=0 AND q.sent=0 AND q.due<=?1 AND q.created>?1-86400
                  ORDER BY q.due LIMIT 1",
@@ -285,18 +338,23 @@ async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, u32>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?)
         })
         .await?;
-    if let Some((id, name, kind, node, attempts)) = job {
-        let msg = format!(
+    if let Some((id, name, kind, node, attempts, site)) = job {
+        let mut msg = format!(
             "【LanQin DNS】{}\n服务器：{}",
             title(&kind).unwrap_or("证书通知"),
             name
         );
+        if let Some(site) = site {
+            msg.push_str("\n证书域名：");
+            msg.push_str(&site);
+        }
         let res = bot
             .call(
                 "sendMessage",
@@ -328,6 +386,30 @@ async fn deliver_one(db: &Db, bot: &Telegram, chat: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn alert_site_is_one_canonical_dns_name() {
+        for site in ["example.org", "*.xn--bcher-kva.example", "x-1.example.org"] {
+            assert!(valid_site(site));
+        }
+        for site in [
+            "",
+            "*.localhost",
+            "*.*.example.org",
+            "192.0.2.10",
+            "*.192.0.2.10",
+            "example.org.",
+            "example..org",
+            "-invalid.example.org",
+            "A.example.org",
+            "https://example.org",
+            "example.org\nmessage",
+            &format!("{}.org", "a".repeat(64)),
+            &format!("*.{}org", "a.".repeat(125)),
+        ] {
+            assert!(!valid_site(site), "{site:?}");
+        }
+    }
+
     #[tokio::test]
     async fn cert_alerts_never_follow_a_recipient_change_or_pause() -> Result<()> {
         use crate::{config::Config, control};
@@ -358,6 +440,7 @@ mod tests {
                     node: 1,
                     kind: kind.into(),
                     id: sha256(kind),
+                    site: None,
                 }),
             )
         };
@@ -403,7 +486,36 @@ mod tests {
         deliver_one(&db, &bot, &cfg.chat_id).await?;
         let received = rx.try_recv()?;
         assert_eq!(received["chat_id"], "43");
-        assert!(received["text"].as_str().unwrap().contains("恢复同步"));
+        assert_eq!(
+            received["text"],
+            "【LanQin DNS】证书组件恢复同步\n服务器：one"
+        );
+        assert_eq!(pending().await?, 0);
+
+        // A second certificate on the same server must not be suppressed by
+        // the ten-minute cooldown. Duplicate events for one site still coalesce.
+        let deployed = |id: &str, site: &str| {
+            let body = json!({"id": sha256(id), "node": 1, "kind": "deployed", "site": site});
+            alert(
+                State(db.clone()),
+                h.clone(),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        assert!(deployed("first", "www.example.org").await.is_ok());
+        assert!(deployed("retry", "www.example.org").await.is_ok());
+        assert_eq!(pending().await?, 1);
+        deliver_one(&db, &bot, &cfg.chat_id).await?;
+        assert!(deployed("second", "*.example.net").await.is_ok());
+        deliver_one(&db, &bot, &cfg.chat_id).await?;
+        for site in ["www.example.org", "*.example.net"] {
+            let body = rx.try_recv()?;
+            assert_eq!(body["chat_id"], "43");
+            assert_eq!(
+                body["text"],
+                format!("【LanQin DNS】证书部署成功\n服务器：one\n证书域名：{site}")
+            );
+        }
         assert_eq!(pending().await?, 0);
         let status = db
             .run(move |c| control::status(c, &cfg, &Default::default()))
@@ -521,9 +633,11 @@ mod tests {
             format!("Bearer {}", app["token"].as_str().unwrap()).parse()?,
         );
         let db = Db::new(c);
+        let capabilities = info(State(db.clone()), h.clone()).await.unwrap().0;
+        assert_eq!(capabilities["alert_site"], true);
         let list = nodes(State(db.clone()), h.clone()).await.unwrap().0;
         assert_eq!(list, json!([{"id":1,"name":"one","os":"","online":false}]));
-        let post = |id, kind: &str| {
+        let post = |id, kind: &str, site: Option<&str>| {
             alert(
                 State(db.clone()),
                 h.clone(),
@@ -531,13 +645,18 @@ mod tests {
                     node: id,
                     kind: kind.into(),
                     id: "EXAMPLEEVENTNUMBER01".into(),
+                    site: site.map(str::to_owned),
                 }),
             )
         };
-        assert!(post(2, "rejected").await.is_err());
-        assert!(post(1, "arbitrary").await.is_err());
-        assert!(post(1, "rejected").await.is_ok());
-        assert!(post(1, "rejected").await.is_ok());
+        assert!(post(2, "rejected", Some("example.org")).await.is_err());
+        assert!(post(1, "arbitrary", None).await.is_err());
+        assert!(post(1, "deployed", Some("free text")).await.is_err());
+        for kind in ["connected", "offline", "recovered"] {
+            assert!(post(1, kind, Some("example.org")).await.is_err());
+        }
+        assert!(post(1, "rejected", None).await.is_ok());
+        assert!(post(1, "rejected", None).await.is_ok());
         assert_eq!(
             db.run(
                 |c| Ok(c.query_row("SELECT count(*) FROM cert_queue", [], |r| r
@@ -551,7 +670,7 @@ mod tests {
             Ok(())
         })
         .await?;
-        assert!(post(1, "deployed").await.is_err());
+        assert!(post(1, "deployed", None).await.is_err());
         Ok(())
     }
     #[test]

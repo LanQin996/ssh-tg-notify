@@ -229,7 +229,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnExit))
           </div>
           <p class="px-5 pb-4 text-xs text-muted-foreground">使用北京时间，含开始、不含结束。可跨午夜，起止相同时关闭。</p>
           <div class="setting-row flex-wrap">
-            <div class="flex-1"><Label for="merge-minutes">合并普通登录</Label><p>同一分机、用户、IP 和认证方式的登录在窗口结束后合发。0 关闭，最多 60 分钟。</p></div>
+            <div class="flex-1"><Label for="merge-minutes">合并普通登录</Label><p>同一分机、用户、IP 和认证方式的登录在窗口结束后合发。0 关闭，最多 60 分钟。开启消息路由后，Telegram 改用路由策略。</p></div>
             <div class="numeric"><Input id="merge-minutes" v-model.number="draft.login_rules.merge_minutes" type="number" min="0" max="60" required :disabled="saving"/><span>分钟</span></div>
           </div>
         </Card>

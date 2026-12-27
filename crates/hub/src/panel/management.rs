@@ -81,6 +81,8 @@ struct BotRequest {
     bot_token: String,
     admin_id: String,
     chat_id: String,
+    routing: Option<crate::routing::Policy>,
+    generation: Option<i64>,
 }
 async fn bot_action(
     State(p): State<Shared>,
@@ -131,6 +133,45 @@ async fn bot_action(
     };
     let mut cfg = base.clone();
     let action = input.action.as_str();
+    if matches!(action, "routes_save" | "routes_test") {
+        let (Some(policy), Some(generation)) = (input.routing, input.generation) else {
+            return invalid("缺少路由配置");
+        };
+        if !policy.valid(&cfg) {
+            return invalid("请先设置群组通知 Chat ID，并检查话题、时间及日报策略");
+        }
+        if !step(&p, &input.code).await {
+            return otp_error();
+        }
+        if policy.enabled || action == "routes_test" {
+            let Ok(bot) = Telegram::new(&cfg) else {
+                return internal();
+            };
+            #[cfg(test)]
+            let bot = p.mock_bot.clone().unwrap_or(bot);
+            match tokio::time::timeout(Duration::from_secs(45), policy.test(&bot)).await {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => return invalid(&e.to_string()),
+                Err(_) => return invalid("话题测试超时，路由未更改"),
+            }
+        }
+        let save = action == "routes_save";
+        let result =
+            p.db.run(move |c| {
+                if save {
+                    crate::routing::save(c, &cfg, policy, generation)?;
+                } else {
+                    control::audit(c, "测试 Telegram 消息路由", None)?;
+                }
+                Ok(())
+            })
+            .await;
+        return if result.is_ok() {
+            Json(json!({"ok":true})).into_response()
+        } else {
+            invalid("配置已变化或未能保存，请刷新后重试")
+        };
+    }
     match action {
         "save" | "test" if !input.bot_token.trim().is_empty() => {
             cfg.bot_token = input.bot_token.trim().to_owned();

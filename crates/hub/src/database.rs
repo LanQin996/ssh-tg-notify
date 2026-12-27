@@ -67,6 +67,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::login_rules::init(&tx)?;
     crate::delivery::init(&tx)?;
+    crate::routing::init(&tx)?;
     crate::snapshots::init(&tx)?;
     tx.commit()?;
     Ok(db)
@@ -125,6 +126,7 @@ pub fn cleanup(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM delivery_history WHERE at < ?", [logs_cutoff])?;
     db.execute("DELETE FROM audit WHERE at < ?", [cutoff])?;
     db.execute("DELETE FROM cert_queue WHERE created<?", [now() - 7 * DAY])?;
+    db.execute("DELETE FROM tg_domains WHERE created<?", [now() - 45 * DAY])?;
     db.execute("DELETE FROM cert_requests WHERE expires<=?", [now()])?;
     db.execute(
         "DELETE FROM channel_queue WHERE at < ?",

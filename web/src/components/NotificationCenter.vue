@@ -7,7 +7,9 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { rate, reportPath, resultLabel, type Attempt, type ChannelStats } from '@/lib/delivery'
 import { api, clock, errorText } from '@/lib/api'
+import MessageRoutes, { type RouteState } from './MessageRoutes.vue'
 interface Info {
+  routing?: RouteState
   state:string; username:string|null; configured:boolean; paused:boolean; admin_id:number; chat_id:string
   checked:number|null; last:number|null; issue:number|null; channels:string[]; extra_pending:number
   events:Attempt[]; stats:ChannelStats[]; more:boolean
@@ -124,6 +126,8 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
           </div>
         </Card>
       </div>
+      <MessageRoutes v-if="info.configured && info.routing" :key="info.routing.generation" :state="info.routing"
+        :disabled="busy || editing || info.paused" @busy="busy=$event" @saved="success='消息路由已更新。';load()"/>
       <Card class="surface min-w-0 gap-0 overflow-hidden py-0">
         <div class="section-title"><h2>投递记录</h2><span class="text-xs text-muted-foreground">北京时间</span></div>
         <div v-if="info.stats.length" class="grid gap-2 px-5 pb-4">
@@ -136,7 +140,7 @@ async function submit(action:'save'|'test'|'pause'|'resume'){
         </div>
         <div class="grid grid-cols-2 gap-2 px-5 pb-4 sm:grid-cols-4">
           <select v-model="filters.channel" aria-label="渠道筛选"><option value="">全部渠道</option><option v-for="n in ['Telegram','Webhook','Bark','Email']" :key="n">{{n}}</option></select>
-          <select v-model="filters.kind" aria-label="类型筛选"><option value="">全部类型</option><option v-for="n in ['登录','上下线','离线','恢复','证书','测试']" :key="n">{{n}}</option></select>
+          <select v-model="filters.kind" aria-label="类型筛选"><option value="">全部类型</option><option v-for="n in ['登录','上下线','离线','恢复','证书','域名','日报','测试']" :key="n">{{n}}</option></select>
           <select v-model="filters.failed" aria-label="投递结果"><option value="">全部结果</option><option value="false">已投递</option><option value="true">失败</option></select>
           <Input :model-value="filters.node" placeholder="分机 ID" aria-label="分机 ID" inputmode="numeric" @update:model-value="v=>filters.node=String(v).replace(/\D/g,'').replace(/^0+/,'').slice(0,15)"/>
         </div>

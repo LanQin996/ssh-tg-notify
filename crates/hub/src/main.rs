@@ -17,6 +17,7 @@ mod onboarding;
 mod panel;
 mod presence;
 mod relay;
+mod routing;
 mod settings;
 mod snapshots;
 #[cfg(test)]
@@ -133,6 +134,10 @@ async fn notifications(
     let (app_db, app_bot, chat) = (db.clone(), telegram.clone(), cfg.chat_id.clone());
     relay_task.spawn(supervise("证书提醒", move || {
         apps::deliver(app_db.clone(), app_bot.clone(), chat.clone())
+    }));
+    let (ops_db, ops_bot, group) = (db.clone(), telegram.clone(), cfg.chat_id.clone());
+    relay_task.spawn(supervise("运维消息路由", move || {
+        routing::deliver(ops_db.clone(), ops_bot.clone(), group.clone())
     }));
     if let Some(gate) = gate {
         let bot = telegram.clone();

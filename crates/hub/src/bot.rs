@@ -147,6 +147,9 @@ fn next_alert(
     conn: &mut rusqlite::Connection,
     prefer_presence: bool,
 ) -> Result<Option<(Source, database::Pending)>> {
+    if crate::routing::active(conn)? {
+        return Ok(None);
+    }
     // A presence settings error must never prevent delivery of login events.
     if !prefer_presence && let Some(item) = database::next_pending(conn)? {
         return Ok(Some((Source::Login, item)));

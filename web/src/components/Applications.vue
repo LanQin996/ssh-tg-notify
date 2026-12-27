@@ -12,6 +12,7 @@ import CertificateStatus from './CertificateStatus.vue'
 
 const props = defineProps<{ nodes: Server[]; revision: number; now: number }>()
 defineEmits<{ servers: [] }>()
+const permissions = '应用可读取所选分机状态、写入证书摘要并发送预设告警，不能查看 SSH 日志或控制服务器。Telegram 证书提醒可包含一个证书域名。'
 const actions = {
   create: { title: '确认关联 LanQin-DNS', submit: '确认关联', description: '验证后将生成一次性展示的应用凭据，请在 DNS 面板保存。' },
   scope: { title: '确认修改授权', submit: '保存授权', description: '仅移除不再授权的分机及其摘要和待发提醒，其他分机不受影响。更改面板地址将取消进行中的配对。' },
@@ -180,7 +181,7 @@ async function copyToken() {
               <li><strong>在 DNS 面板确认</strong><p>首次保存应用凭据。之后分机发起申请，只需在 DNS 面板核对编号和识别码。</p></li>
             </ol>
             <div class="mt-6 border-t pt-5"><h3 class="flex items-center gap-2 font-medium"><ShieldCheck class="size-4" />应用权限</h3>
-              <p>可读取所选分机的状态、写入证书摘要并发送预设告警。不能查看 SSH 日志或控制服务器。</p>
+              <p>{{ permissions }}</p>
             </div>
           </aside>
         </div>
@@ -214,7 +215,7 @@ async function copyToken() {
       <template v-else-if="step">
         <DialogHeader class="pr-5 text-left">
           <DialogTitle>{{ step === 'edit' ? '管理授权' : actions[action].title }}</DialogTitle>
-          <DialogDescription>{{ step === 'edit' ? '应用仅能读取所选分机状态、写入证书摘要和发送预设告警，不能查看 SSH 日志或控制服务器。' : actions[action].description }}</DialogDescription>
+          <DialogDescription>{{ step === 'edit' ? permissions : actions[action].description }}</DialogDescription>
         </DialogHeader>
         <div v-if="conflict" role="alert" class="grid gap-4 text-sm">
           授权信息或分机状态已变更，请关闭后重新操作。

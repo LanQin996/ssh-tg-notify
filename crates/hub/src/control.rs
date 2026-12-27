@@ -82,6 +82,7 @@ pub fn profile(c: &Connection, base: &Config, activate: bool) -> Result<Config> 
         let tx = c.unchecked_transaction()?;
         if !prior.is_empty() {
             reset_delivery(&tx)?;
+            crate::routing::clear(&tx)?;
         }
         tx.execute(
             "UPDATE console SET base=?,bot=NULL,username=NULL WHERE id=1",
@@ -97,7 +98,9 @@ fn reset_delivery(c: &Connection) -> Result<()> {
     c.execute_batch(
         "UPDATE logins SET sent=0 WHERE sent IS NULL;
     UPDATE cert_queue SET sent=1 WHERE sent=0;
-    DELETE FROM presence_outbox; DELETE FROM bot_state;",
+    DELETE FROM presence_outbox; DELETE FROM bot_state;
+    UPDATE tg_domains SET sent=1 WHERE sent=0;
+    UPDATE tg_plan SET amount=0; UPDATE tg_policy SET generation=generation+1,retry=0;",
     )?;
     crate::presence::set_enabled(c, true)
 }
@@ -105,6 +108,9 @@ pub fn save_bot(c: &mut Connection, cfg: &Config, username: Option<String>) -> R
     cfg.validate()?;
     let tx = c.transaction()?;
     reset_delivery(&tx)?;
+    if !cfg.paused && !crate::routing::same_target(&tx, cfg)? {
+        crate::routing::clear(&tx)?;
+    }
     tx.execute(
         "UPDATE console SET bot=?,username=COALESCE(?,username) WHERE id=1",
         params![serde_json::to_string(cfg)?, username],
@@ -187,5 +193,6 @@ pub fn status(c: &Connection, cfg: &Config, filter: &crate::delivery::Filter) ->
     let pending: i64 = c.query_row("SELECT count(*) FROM channel_queue", [], |r| r.get(0))?;
     let mut info = json!({"state":state,"username":username,"configured":!cfg.bot_token.is_empty(),"paused":cfg.paused,"admin_id":cfg.admin_id,"chat_id":cfg.chat_id,"checked":checked,"last":last,"issue":issue,"extra_pending":pending,"channels":crate::channels::available()});
     crate::delivery::report(c, filter, &mut info)?;
+    info["routing"] = crate::routing::status(c, cfg)?;
     Ok(info)
 }

@@ -168,10 +168,12 @@ pub fn store(
     let quiet = reason.is_empty() && during(at, rules.quiet_start, rules.quiet_end);
     let send = enabled && !quiet;
     let tg = send && notify;
+    // Forum batches are cross-node. Keep per-origin batching for other channels.
+    let routed = tg && crate::routing::active(c)?;
     let merge = send
         && reason.is_empty()
         && rules.merge_minutes > 0
-        && (tg
+        && (tg && !routed
             || c.prepare_cached("SELECT 1 FROM active_channels")?
                 .exists([])?);
     let leader = if merge {
@@ -196,8 +198,8 @@ pub fn store(
             e.ip.to_string(),
             e.port,
             e.method,
-            (!tg || leader.is_some()).then_some(0),
-            due
+            (!tg || (!routed && leader.is_some())).then_some(0),
+            if routed { 0 } else { due }
         ],
     )?;
     let seq = c.last_insert_rowid();
