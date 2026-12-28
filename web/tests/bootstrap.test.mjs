@@ -153,12 +153,14 @@ test('certificate repair discovers the linked controller, never silently falls b
 
 test('upgrade with a pending transaction does not run recovery or start sync',()=>{
  const installer=readFileSync(new URL('../../deploy/node-install.sh',import.meta.url),'utf8')
- const afterReload=installer.slice(installer.lastIndexOf('systemctl daemon-reload')+'systemctl daemon-reload'.length)
- const guard=afterReload.slice(0,afterReload.indexOf('if [[ ! -s $conf/sites.json ]]'))
- assert.ok(guard.includes('if [[ -e $base/journal ]]'))
+ const start=installer.indexOf('if [[ -e $base/journal',installer.lastIndexOf('systemctl daemon-reload'))
+ const end=installer.indexOf('if [[ $mode == --cert-update ]]',start)
+ assert.ok(start>0 && end>start)
+ const guard=installer.slice(start,end)
  for(const file of ['journal','native-journal']) {
-   const run='set -eu; base=/no-such-test-dir; helper=false; systemctl(){ exit 10; }; '+guard.replace('$base/'+file,'/dev/null')+'printf unexpected'
-   assert.equal(bash(['-c',run],''),'')
+   assert.ok(guard.includes('-L $base/'+file))
+   const run='set -eu; base=/no-such-test-dir; helper=false; systemctl(){ exit 10; }; commit_upgrade(){ printf committed; }; '+guard.replaceAll('$base/'+file,'/dev/null')+'printf unexpected'
+   assert.equal(bash(['-c',run],''),'committed')
  }
 })
 
@@ -184,7 +186,7 @@ test('only an interactive retained identity rejected by DNS can offer one confir
  const invoke=(code,retained='yes',tty='yes',answer='y')=>bash(['-c',runner,'test',code,retained,tty],answer+'\n')
  assert.match(invoke('0'),/starts=1 repairs=0/)
  assert.match(invoke('77'),/starts=2 repairs=1/)
- for (const result of [invoke('1'),invoke('77','no'),invoke('77','yes','no'),invoke('77','yes','yes','n')]) {
+ for (const result of [invoke('1'),invoke('78'),invoke('77','no'),invoke('77','yes','no'),invoke('77','yes','yes','n')]) {
    assert.match(result,/stopped\s+starts=1 repairs=0/)
  }
 })
