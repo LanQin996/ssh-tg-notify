@@ -1,4 +1,4 @@
-# SSH-TG Notify · Rust Edition 1.20.1
+# SSH-TG Notify · Rust Edition 1.20.2
 
 [版本变更](CHANGELOG.md) · [验证记录](VERIFICATION.md)
 

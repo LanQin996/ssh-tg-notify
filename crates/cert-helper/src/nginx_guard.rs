@@ -118,7 +118,7 @@ pub fn classify(op: Operation, status: Option<i32>, stderr: &[u8]) -> NginxIssue
         SandboxRestricted
     } else if text.contains("Permission denied") {
         PermissionDenied
-    } else if !text.contains("nginx:") {
+    } else if !text.contains("nginx:") && !text.contains("[emerg]") {
         SandboxRestricted
     } else if op == Operation::Reload {
         ReloadFailed
@@ -247,6 +247,12 @@ mod tests {
                 assert_eq!(a[i + 3..], ["-s", "reload"]);
             }
         }
+    }
+
+    #[test]
+    fn timestamped_nginx_emergency_is_not_a_sandbox_failure() {
+        let stderr = b"nginx: [alert] Permission denied\n2026/12/28 08:56:07 [emerg] 123#123: unknown directive \"not_a_directive\" in /example.conf:1\nnginx: configuration file /nginx.conf test failed";
+        assert_eq!(classify(Test, Some(1), stderr), NginxIssue::ConfigInvalid);
     }
 
     #[test]
