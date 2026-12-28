@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use ssh_tg_common::{
-    cert::{LocalIssue, Reply, Request, Site, Task},
+    cert::{LocalIssue, NginxIssue, Reply, Request, Site, Task},
     http_client, origin, read_json, write_json,
 };
 use std::time::Duration;
@@ -86,16 +86,33 @@ impl Client {
         }
         Ok(serde_json::from_slice(&buf)?)
     }
-    async fn report(&self, task: &Task, state: &str, fp: &str) -> Result<()> {
-        let ack: Ack = self
-            .call(
-                "results",
-                Some(json!({
-                    "site":task.site, "order":task.order, "state":state, "fingerprint":fp
-                })),
-            )
+    async fn report(
+        &self,
+        task: &Task,
+        state: &str,
+        fp: &str,
+        reply: Option<&Reply>,
+    ) -> Result<()> {
+        let mut body = json!({
+            "site":task.site, "order":task.order, "state":state, "fingerprint":fp
+        });
+        if let Some(detail) = nginx_detail(reply) {
+            eprintln!("Nginx 部署诊断：{detail}");
+            body["error"] = detail;
+        }
+        let failed = |_| anyhow::anyhow!("部署状态回传失败，请核对主控版本及连接");
+        let mut response = self
+            .request("results", Some(body.clone()))
             .await
-            .map_err(|_| anyhow::anyhow!("部署状态回传失败，请核对主控版本及连接"))?;
+            .map_err(failed)?;
+        // Only retry an explicit schema rejection. Never re-run an installation.
+        if body.get("error").is_some() && matches!(response.status().as_u16(), 400 | 409 | 422) {
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("error");
+            }
+            response = self.request("results", Some(body)).await.map_err(failed)?;
+        }
+        let ack: Ack = Self::decode(response).await.map_err(failed)?;
         ensure!(ack.accepted, "主控未确认部署结果");
         Ok(())
     }
@@ -136,7 +153,7 @@ impl Client {
                 {
                     Ok(order) if order.installable() => order,
                     _ => {
-                        self.report(&task, "pull_failed", "").await?;
+                        self.report(&task, "pull_failed", "", None).await?;
                         anyhow::bail!("证书链拉取失败")
                     }
                 };
@@ -160,7 +177,7 @@ impl Client {
             chain: order.chain,
         });
         let (state, fp) = deployment_result(reply.as_ref().ok());
-        self.report(&task, state, fp).await?;
+        self.report(&task, state, fp, reply.as_ref().ok()).await?;
         ensure!(
             matches!(state, "deployed" | "reload_wait"),
             "部署未完成：{state}"
@@ -218,9 +235,31 @@ impl Order {
         self.state == "ready" && (1..=65536).contains(&self.chain.len())
     }
 }
-// Only fixed codes and the deployed leaf fingerprint leave the node.
+fn nginx_detail(reply: Option<&Reply>) -> Option<Value> {
+    let Reply::NginxFailed { issue, rolled_back } = reply? else {
+        return None;
+    };
+    let (code, message, suggestion) = issue.details();
+    let stage = if rolled_back.is_none() {
+        "nginx_preflight"
+    } else if *issue == NginxIssue::ReloadFailed {
+        "nginx_reload"
+    } else {
+        "nginx_validation"
+    };
+    Some(json!({"stage":stage,"error_code":code,"message":message,"suggestion":suggestion}))
+}
+
+// Keep existing order transitions, including the distinction between a
+// pre-write failure and a failed rollback requiring local recovery.
 fn deployment_result(reply: Option<&Reply>) -> (&'static str, &str) {
     match reply {
+        Some(Reply::NginxFailed { issue, rolled_back }) => match rolled_back {
+            Some(true) => ("rolled_back", ""),
+            Some(false) => ("rollback_failed", ""),
+            None if *issue == NginxIssue::ProtectedHome => ("preflight_home", ""),
+            None => ("preflight_failed", ""),
+        },
         Some(Reply::PreflightFailed { home: true }) => ("preflight_home", ""),
         Some(Reply::PreflightFailed { home: false }) => ("preflight_failed", ""),
         Some(Reply::Wait) => ("reload_wait", ""),
@@ -248,6 +287,33 @@ fn linked_pairing(mode: &str, enrolled: bool) -> Result<bool> {
         "repair" => Ok(false),
         _ => anyhow::bail!("配对状态已改变，请确认当前证书身份后重试"),
     }
+}
+
+fn compatible_inventory(sites: &[Site], status: u16) -> Option<Vec<Site>> {
+    if !matches!(status, 400 | 409 | 422) {
+        return None;
+    }
+    let mut changed = false;
+    let mut compatible = sites.to_vec();
+    for site in &mut compatible {
+        if matches!(
+            site.local_issue,
+            Some(LocalIssue::PanelSslDrift | LocalIssue::LegacyHttpsMigration)
+        ) {
+            site.local_issue = Some(LocalIssue::ValidationFailed);
+            changed = true;
+        }
+    }
+    changed.then_some(compatible)
+}
+
+fn sync_outcome(errors: usize, blocked: usize) -> Result<ExitCode> {
+    ensure!(errors == 0, "{errors} certificate tasks incomplete");
+    if blocked > 0 {
+        eprintln!("本轮同步部分完成：仍有 {blocked} 个授权站点被本机校验阻止，未对其执行部署。");
+        return Ok(ExitCode::from(78));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -307,6 +373,15 @@ async fn main() -> Result<ExitCode> {
         )
     };
     let blocked = sites.iter().filter(|s| s.local_issue.is_some()).count();
+    let legacy = sites
+        .iter()
+        .filter(|s| s.local_issue == Some(LocalIssue::LegacyHttpsMigration))
+        .count();
+    if legacy > 0 {
+        eprintln!(
+            "{legacy} 个站点仍使用历史 lanqin-https.inc，请执行 sudo lanqin-node cert migrate 预览或运行 sudo lanqin-node cert auto"
+        );
+    }
     if blocked > 0 {
         eprintln!(
             "{blocked} 个站点本机校验异常，请执行 sudo lanqin-node cert list 核对；其余站点继续同步"
@@ -315,21 +390,11 @@ async fn main() -> Result<ExitCode> {
     let mut response = c.request("sync", Some(json!({"sites":sites}))).await?;
     // Older controllers reject the new diagnostic before committing inventory.
     // Preserve every ID and the blocked status on a single compatibility retry.
-    if response.status() == reqwest::StatusCode::CONFLICT
-        && sites
-            .iter()
-            .any(|s| s.local_issue == Some(LocalIssue::PanelSslDrift))
-    {
-        let mut compatible = sites.clone();
-        for site in &mut compatible {
-            if site.local_issue == Some(LocalIssue::PanelSslDrift) {
-                site.local_issue = Some(LocalIssue::ValidationFailed);
-            }
-        }
+    if let Some(compatible) = compatible_inventory(&sites, response.status().as_u16()) {
         response = c.request("sync", Some(json!({"sites":compatible}))).await?;
     }
     // Older controllers reject this report. Never resend a truncated inventory.
-    if blocked > 0 && matches!(response.status().as_u16(), 400 | 409) {
+    if blocked > 0 && matches!(response.status().as_u16(), 400 | 409 | 422) {
         anyhow::bail!("主控拒绝异常站点清单，请升级 DNS 主控并核对本机授权；未省略异常站点")
     }
     // Only an explicit 401 on the authenticated inventory request is a
@@ -358,8 +423,7 @@ async fn main() -> Result<ExitCode> {
         }
     }
     errors += c.follow(pending).await;
-    ensure!(errors == 0, "{errors} certificate tasks incomplete");
-    Ok(ExitCode::SUCCESS)
+    sync_outcome(errors, blocked)
 }
 // A pending approval is not a credential. Never retry a failed grant or send
 // the local proof to the Hub, a mirror, or a redirected endpoint.
@@ -453,6 +517,63 @@ async fn follow_only_active_production_orders() -> Result<()> {
 }
 
 #[test]
+fn two_legacy_sites_do_not_disappear_or_turn_a_partial_sync_green() {
+    let sites: Vec<_> = (0..3)
+        .map(|i| Site {
+            id: format!("site{i}"),
+            names: vec![format!("site{i}.test")],
+            fingerprint: String::new(),
+            expires: 0,
+            first_issue: false,
+            local_issue: (i != 1).then_some(LocalIssue::LegacyHttpsMigration),
+        })
+        .collect();
+    assert_eq!(json!(sites)[0]["local_issue"], "legacy_https_migration");
+    for status in [400, 409, 422] {
+        let legacy = compatible_inventory(&sites, status).unwrap();
+        assert_eq!(legacy.len(), 3);
+        assert_eq!(legacy[1].id, "site1");
+        assert_eq!(legacy[1].local_issue, None);
+        assert_eq!(legacy[0].local_issue, Some(LocalIssue::ValidationFailed));
+        assert_eq!(legacy[2].local_issue, Some(LocalIssue::ValidationFailed));
+    }
+    assert!(compatible_inventory(&sites, 401).is_none());
+    assert_eq!(sync_outcome(0, 2).unwrap(), ExitCode::from(78));
+    assert_eq!(sync_outcome(0, 0).unwrap(), ExitCode::SUCCESS);
+    assert!(sync_outcome(1, 2).is_err());
+}
+
+#[test]
+fn nginx_errors_preserve_transaction_state_and_do_not_accept_free_text() {
+    for (rolled_back, state) in [
+        (None, "preflight_failed"),
+        (Some(true), "rolled_back"),
+        (Some(false), "rollback_failed"),
+    ] {
+        let reply = Reply::NginxFailed {
+            issue: NginxIssue::DnsResolutionFailed,
+            rolled_back,
+        };
+        assert_eq!(deployment_result(Some(&reply)), (state, ""));
+        let detail = nginx_detail(Some(&reply)).unwrap();
+        assert_eq!(detail["error_code"], "nginx_dns_resolution_failed");
+        assert_eq!(detail.as_object().unwrap().len(), 4);
+        if rolled_back.is_none() {
+            assert_eq!(detail["stage"], "nginx_preflight");
+        }
+    }
+    assert!(serde_json::from_str::<Reply>(r#"{"result":"nginx_failed","issue":"dns_resolution_failed","rolled_back":null,"stderr":"secret"}"#).is_err());
+    let failed = Reply::NginxFailed {
+        issue: NginxIssue::ReloadFailed,
+        rolled_back: Some(true),
+    };
+    assert_eq!(
+        nginx_detail(Some(&failed)).unwrap()["stage"],
+        "nginx_reload"
+    );
+}
+
+#[test]
 fn deployment_reports_are_sanitized() {
     for (home, code) in [(true, "preflight_home"), (false, "preflight_failed")] {
         assert_eq!(
@@ -467,6 +588,66 @@ fn deployment_reports_are_sanitized() {
     assert_eq!(deployment_result(Some(&reply)), ("deploy_failed", ""));
     assert_eq!(deployment_result(None), ("helper_unavailable", ""));
     assert_eq!(deployment_result(Some(&Reply::Wait)), ("reload_wait", ""));
+}
+
+#[tokio::test]
+async fn schema_rejection_retries_only_the_legacy_result() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let client = Client {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?,
+        cfg: Config {
+            url: format!("http://{}", server.local_addr()?),
+            credential: String::new(),
+        },
+    };
+    let handler = std::thread::spawn(move || -> Result<()> {
+        for status in ["422 Unprocessable Entity", "200 OK"] {
+            let (mut socket, _) = server.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&socket);
+            let mut length = 0;
+            for line in reader.by_ref().lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.parse()?;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            let body: Value = serde_json::from_slice(&body)?;
+            assert_eq!(body["state"], "preflight_failed");
+            assert_eq!(body.get("error").is_some(), status.starts_with("422"));
+            let ack = r#"{"accepted":true}"#;
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{ack}",
+                ack.len()
+            )?;
+        }
+        Ok(())
+    });
+    let task = Task {
+        site: "a".into(),
+        order: "b".repeat(18),
+        state: "ready".into(),
+        stage: false,
+        days: 20,
+    };
+    let reply = Reply::NginxFailed {
+        issue: NginxIssue::DnsResolutionFailed,
+        rolled_back: None,
+    };
+    client
+        .report(&task, "preflight_failed", "", Some(&reply))
+        .await?;
+    handler.join().unwrap()
 }
 
 #[test]

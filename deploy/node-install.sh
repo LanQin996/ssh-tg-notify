@@ -66,8 +66,15 @@ install_cli() {
     printf '本机分机菜单：sudo %s（备用入口：sudo lanqin-node）\n' "$entry"
 }
 case $mode in
+    --cert|--both|--cert-update)
+        for tool in /usr/bin/systemd-run /usr/bin/env /usr/bin/timeout /usr/bin/true; do
+            [[ -x $tool ]] || { printf '缺少隔离预检依赖：%s，未升级。\n' "$tool" >&2; exit 1; }
+        done
+        ;;
+esac
+case $mode in
     --cli) install_cli; exit 0 ;;
-    --cert|--both|--cert-update|--signed-ssh|--signed-ssh-update) install_cli ;;
+    --cert|--both|--signed-ssh|--signed-ssh-update) install_cli ;;
 esac
 if [[ -n $origin ]]; then
     cli=/usr/local/bin/lanqin-node
@@ -141,7 +148,11 @@ IFS=: read -r _ _ account_uid _ _ account_home account_shell < <(getent passwd "
 [[ $(id -u "$account") != 0 && $(id -Gn "$account") == "$account" && ! -L $conf && ! -L $base && ! -L $state ]]
 install -d -o root -g root -m 0700 "$base" "$conf"
 install -d -o "$account" -g "$account" -m 0700 "$state"
-id -u "$account" > "$conf/uid"
+if [[ ! -f $conf/uid || $(<"$conf/uid") != "$account_uid" ]]; then
+    uid_tmp=$(mktemp "$conf/uid.XXXXXXXX")
+    printf '%s\n' "$account_uid" > "$uid_tmp"
+    mv -fT -- "$uid_tmp" "$conf/uid"
+fi
 if [[ $mode == --cert-update ]]; then [[ -s $conf/sites.json && -s $state/agent.json ]]; fi
 
 # Generate the verifier locally. Only its hash is passed to the Hub, under the
@@ -215,8 +226,14 @@ interactive_terminal() { [[ -t 0 ]]; }
 
 sync_certificate() {
     local retained=$1 answer status
-    if systemctl start lanqin-cert.service; then return 0; fi
+    local -a jobs=(lanqin-cert.service)
+    if [[ -f /etc/systemd/system/lanqin-cert-native.service ]]; then jobs+=(lanqin-cert-native.service); fi
+    if systemctl start "${jobs[@]}"; then return 0; fi
     status=$(systemctl show -p ExecMainStatus --value lanqin-cert.service) || status=''
+    if [[ $status == 78 ]]; then
+        printf '同步部分完成：存在受阻站点。请执行 sudo lanqin-node cert list；旧版 HTTPS 可通过 sudo lanqin-node cert auto 迁移，无需重新配对。\n' >&2
+        return 1
+    fi
     if [[ $status == 77 ]]; then
         printf '证书同步被拒绝（HTTP 401）。请核对 DNS 节点是否已撤销、反代是否转发 Authorization。\n' >&2
         if [[ $retained == yes ]] && interactive_terminal && ssh_pairing_available; then
@@ -224,7 +241,7 @@ sync_certificate() {
             if [[ $answer == y || $answer == Y ]]; then
                 pair_certificate repair || return 1
                 printf '已保存新的配对身份，正在同步。\n'
-                if systemctl start lanqin-cert.service; then return 0; fi
+                if systemctl start "${jobs[@]}"; then return 0; fi
             fi
         fi
     fi
@@ -250,28 +267,151 @@ if [[ $mode == --cert-associate ]]; then
     pair_via_ssh associate
     exit 0
 fi
-# Partial installs can lack a timer, socket or helper. Stop only loaded units;
-# never execute an old, possibly damaged helper during a repair.
-for unit in lanqin-cert.timer lanqin-cert.service lanqin-cert-native.service lanqin-cert-helper.socket; do
-    if systemctl is-active --quiet "$unit" || [[ -f /etc/systemd/system/$unit ]]; then
-        systemctl stop "$unit"
+# Certificate package transaction. Never snapshot orders, keys, grants or
+# administrator drop-ins. Stop admission, not an in-flight service.
+unit_dir=/etc/systemd/system
+timer=lanqin-cert.timer
+socket=lanqin-cert-helper.socket
+restart=() targets=()
+backup='' staged='' changed=no timer_running=no start_attempted=no
+
+restore_upgrade() {
+    local status=$? file failed=no restore
+    trap - EXIT
+    set +e
+    if [[ -n $staged ]]; then rm -f -- "$staged"; fi
+    if [[ $changed == yes ]]; then
+        if [[ $start_attempted == yes ]]; then
+            systemctl stop "${restart[@]}" >/dev/null 2>&1 || failed=yes
+        fi
+        for file in "${targets[@]}"; do
+            if [[ -f $backup/${file##*/} ]]; then
+                restore=$(mktemp "$file.restore.XXXXXXXX") || { failed=yes; continue; }
+                if ! cp -a -- "$backup/${file##*/}" "$restore" || ! mv -fT -- "$restore" "$file"; then
+                    rm -f -- "$restore"
+                    failed=yes
+                fi
+            else
+                rm -f -- "$file" || failed=yes
+            fi
+        done
+        systemctl daemon-reload || failed=yes
+    fi
+    if [[ $failed == no ]] && (( ${#restart[@]} )); then
+        systemctl start "${restart[@]}" || failed=yes
+    fi
+    if [[ $failed == yes ]]; then
+        printf '升级回退未完成，请人工核对程序与服务，保留快照：%s\n' "$backup" >&2
+    elif [[ -n $backup ]]; then
+        rm -rf -- "$backup"
+        printf '证书组件升级未完成，已恢复原程序与服务状态。\n' >&2
+    fi
+    exit "$status"
+}
+
+commit_upgrade() {
+    trap - EXIT
+    exec 9>&-
+    rm -rf -- "$backup"
+}
+
+replace_component() {
+    local source=$1 dest=$2 perm=$3
+    staged=$(mktemp "$dest.XXXXXXXX")
+    install -o root -g root -m "$perm" "$source" "$staged"
+    mv -fT -- "$staged" "$dest"
+    staged=''
+}
+
+exec 9>>"$base/lock"
+flock -n 9 || { printf '证书事务正在运行，请稍后重试升级。\n' >&2; exit 1; }
+if [[ $mode == --cert-update ]]; then
+    [[ -s $conf/sites.json && -s $state/agent.json ]] || { printf '升级前授权或身份已变化，已停止。\n' >&2; exit 1; }
+fi
+trap restore_upgrade EXIT
+for unit in "$timer" "$socket"; do
+    if systemctl is-active --quiet "$unit"; then
+        restart+=("$unit")
+        if [[ $unit == "$timer" ]]; then timer_running=yes; fi
     fi
 done
-install -o root -g root -m 0755 ./lanqin-cert-agent ./lanqin-cert-helper /usr/local/bin/
-install -o root -g root -m 0644 "${units[@]}" /etc/systemd/system/
-systemctl daemon-reload
-if [[ -e $base/journal ]]; then
+if [[ $timer_running == yes ]]; then systemctl stop "$timer"; fi
+for unit in lanqin-cert.service lanqin-cert-native.service lanqin-cert-recover.service; do
+    if [[ -f $unit_dir/$unit ]]; then
+        state_now=$(systemctl show -p ActiveState --value "$unit")
+        case $state_now in
+            inactive|failed) ;;
+            *) printf '%s 正在运行，未中断任务，请稍后重试。\n' "$unit" >&2; exit 1 ;;
+        esac
+    fi
+done
+if systemctl is-active --quiet "$socket"; then systemctl stop "$socket"; fi
+backup=$(mktemp -d "$base/.upgrade.XXXXXXXX")
+targets=("$agent" "$helper" "${units[@]/#/$unit_dir/}")
+if [[ $mode == --cert-update ]]; then
+    cli_home=/usr/local/lib/lanqin-node
+    pkg=$cli_home/release/lanqin-node-linux-$arch.tar.gz
+    [[ ! -L $cli_home && ! -L $cli_home/release ]]
+    targets+=("$cli_home/lanqin-node" "$pkg" "$pkg.sig" "$cli_home/release/version")
+fi
+for file in "${targets[@]}"; do
+    [[ ! -L $file && ( ! -e $file || -f $file ) ]] || exit 1
+    if [[ -e $file ]]; then cp -a -- "$file" "$backup/"; fi
+done
+changed=yes
+if [[ $mode == --cert-update ]]; then install_cli; fi
+replace_component ./lanqin-cert-agent "$agent" 0755
+replace_component ./lanqin-cert-helper "$helper" 0755
+# Test the newly installed signed binary before committing the upgrade.
+# This operation never acquires the lock on fd 9 or loads a live vhost.
+"$helper" sandbox-check
+reload_units=no
+for unit in "${units[@]}"; do
+    dest=$unit_dir/$unit
+    if ! cmp -s "$unit" "$dest" || [[ $(stat -c '%u:%g:%a' "$dest") != 0:0:644 ]]; then
+        replace_component "$unit" "$dest" 0644
+        reload_units=yes
+    fi
+done
+if [[ $reload_units == yes ]]; then systemctl daemon-reload; fi
+if [[ -e $unit_dir/lanqin-cert-helper@.service.d/90-local-dns.conf ]]; then
+    printf '已保留本机 90-local-dns.conf；新版本不需要 Helper 直连 DNS，请核验后撤销临时放行并 daemon-reload。\n' >&2
+fi
+if [[ -e $base/journal || -L $base/journal ]]; then
     # Leave recovery to the isolated unit, never run the installer as a
     # substitute for the recovery sandbox or trigger a new order on upgrade.
     printf '%s\n' '证书程序已更新，发现遗留事务，未启动定时器、未执行恢复或同步。' >&2
     printf '%s\n' '请保留 journal 与备份，先运行 sudo lanqin-node cert preflight。确认后执行 sudo lanqin-node cert recover。' >&2
     printf '%s\n' '恢复并核对成功后，请启动 lanqin-cert-helper.socket 和 lanqin-cert.timer。' >&2
+    commit_upgrade
     exit 0
 fi
-if [[ -e $base/native-journal ]]; then
+if [[ -e $base/native-journal || -L $base/native-journal ]]; then
     printf '%s\n' '宝塔原生切换中断，已保留备份，未启动同步。请执行 sudo lanqin-node cert authorize 核对恢复，再启动证书套接字和定时器。' >&2
+    commit_upgrade
     exit 0
 fi
+if [[ $mode == --cert-update ]]; then
+    # Upgrading must not enable a disabled timer, unpause a maintenance
+    # window or start interactive configuration under the deployment lock.
+    if (( ${#restart[@]} )); then
+        start_attempted=yes
+        systemctl start "${restart[@]}"
+    fi
+    commit_upgrade
+    if ! "$helper" migrate; then
+        printf '升级后站点检查未全部通过，请执行 sudo lanqin-node cert list 核对。\n' >&2
+    fi
+    if [[ $timer_running == no ]]; then
+        printf '证书组件已升级；保留原定时器暂停状态，未触发同步。\n'
+        exit 0
+    fi
+    sync_certificate yes
+    printf '证书组件已升级，已按原配对同步。\n'
+    exit 0
+fi
+# Interactive setup itself acquires the same deployment lock.
+commit_upgrade
 if [[ ! -s $conf/sites.json ]]; then "$helper" configure; fi
 
 retained=no
@@ -296,5 +436,7 @@ fi
 unset pair
 systemctl enable "${active[@]}"
 systemctl start lanqin-cert-helper.socket lanqin-cert.timer
+# A controller outage or a rejected order is a sync failure, not a reason
+# to downgrade a running binary after deployment may have started.
 sync_certificate "$retained"
 printf '%s\n' '证书模块已安装，请在 DNS 面板核对节点及授权站点。'

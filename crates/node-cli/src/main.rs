@@ -149,6 +149,11 @@ enum Cert {
     Preflight,
     /// 扫描已授权站点，本机一次确认批量迁移、恢复、检查并启动同步
     Auto,
+    /// 预览已授权的旧版 HTTPS 迁移；仅 --apply 执行，不签发、不新增授权
+    Migrate {
+        #[arg(long)]
+        apply: bool,
+    },
     /// 本机交互迁移单个或多个反代站点的公开信任证书，不重载
     Trust,
     /// 确认后在隔离恢复服务内处理遗留事务，可能重载 Nginx
@@ -330,6 +335,11 @@ fn execute(action: Action, yes: bool) -> Result<()> {
             maintenance::script(&bundle, "node-install.sh", &["--cert-associate"])
         }
         Action::Cert(Cert::Preflight) => run(fixed(HELPER).arg("preflight")),
+        Action::Cert(Cert::Migrate { apply }) => {
+            require_unit(CERT)?;
+            ensure!(!yes, "迁移仅接受 --apply，不使用 --yes");
+            run(fixed(HELPER).arg(if apply { "migrate-apply" } else { "migrate" }))
+        }
         Action::Cert(Cert::Auto) => {
             ensure!(
                 !yes && io::stdin().is_terminal(),
@@ -392,8 +402,21 @@ fn execute(action: Action, yes: bool) -> Result<()> {
                 !Path::new("/var/lib/lanqin-helper/journal").try_exists()?,
                 "有未完成的证书事务；请先执行 sudo lanqin-node cert preflight，勿删除 journal"
             );
-            run(fixed(CTL).args(["start", CERT]))
-                .context("同步或部署未完成，请执行 sudo lanqin-node logs cert -n 40")?;
+            let mut sync = fixed(CTL);
+            sync.args(["start", CERT]);
+            if installed(NATIVE) {
+                sync.arg(NATIVE);
+            }
+            run(&mut sync)
+                .context("同步或部署未全部完成，请执行 sudo lanqin-node cert list 和 sudo lanqin-node logs cert -n 40；历史 HTTPS 可执行 cert migrate 预览")?;
+            for marker in ["journal", "native-journal", "native-pending"] {
+                ensure!(
+                    !Path::new("/var/lib/lanqin-helper")
+                        .join(marker)
+                        .try_exists()?,
+                    "同步后仍有 {marker}，请检查 sudo lanqin-node logs cert -n 40"
+                );
+            }
             println!("本轮同步结束。部署结果请查看主控站点状态；签发中的任务会在后续同步处理。");
             Ok(())
         }
@@ -469,6 +492,9 @@ mod tests {
             "cert auto --path /tmp/cert",
             "cert auto --force",
             "cert auto example.org",
+            "cert migrate --force",
+            "cert migrate --path /tmp/site",
+            "cert migrate example.org",
             "cert trust --path /tmp/key",
             "cert trust /etc/example",
             "cert recover --force",
@@ -486,6 +512,14 @@ mod tests {
             )
         }
         assert!(parse_id(&"a".repeat(64)).is_ok());
+        for (args, expected) in [
+            (vec!["lanqin", "cert", "migrate"], false),
+            (vec!["lanqin", "cert", "migrate", "--apply"], true),
+        ] {
+            assert!(
+                matches!(Cli::try_parse_from(args).unwrap().action, Some(Action::Cert(Cert::Migrate { apply })) if apply == expected)
+            );
+        }
         assert!(
             Cli::try_parse_from(["lanqin", "cert", "revoke", &"a".repeat(64), "--yes"])
                 .unwrap()

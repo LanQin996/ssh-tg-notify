@@ -1,10 +1,43 @@
 //! Times and rolling counters come from the locked local state, never the HTTP response.
+use serde::{Deserialize, Serialize};
+use ssh_tg_common::{
+    cert::{NginxIssue, Reply},
+    sha256,
+};
 const DAY: i64 = 86_400;
 const MAX_PER_DAY: usize = 3;
 const RELOAD_INTERVAL: i64 = 600;
 
 pub fn valid_days(days: u8) -> bool {
     (7..=30).contains(&days)
+}
+
+/// An empty trust-certificate scan alone does not mean the site is current.
+pub fn auto_check_only(
+    trust_empty: bool,
+    migrations_empty: bool,
+    journal: bool,
+    timer: &str,
+) -> bool {
+    trust_empty && migrations_empty && !journal && timer == "active"
+}
+
+// The timer can launch a sync between the first status check and stop.
+// Until writes begin, a busy service is not a reason to leave a timer off.
+pub fn pause_for_maintenance(
+    active: bool,
+    mut idle: impl FnMut() -> anyhow::Result<()>,
+    mut set_timer: impl FnMut(bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    idle()?;
+    if active {
+        set_timer(false)?;
+        if let Err(e) = idle() {
+            set_timer(true).map_err(|resume| anyhow::anyhow!("{e}；恢复原定时器失败：{resume}"))?;
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 // Strip only excess read access. Never grant owner write permission to a
@@ -43,15 +76,69 @@ pub fn may_reload(now: i64, last: Option<i64>) -> bool {
     now > 0 && last.is_none_or(|ts| ts > 0 && now - ts >= RELOAD_INTERVAL)
 }
 
+// A leaf fingerprint alone cannot identify the full chain or the key.
+// The root-only journal needs only digests, not a second copy of the key.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairPin {
+    chain: String,
+    key: String,
+}
+
+impl PairPin {
+    pub fn new(chain: &[u8], key: &[u8]) -> Self {
+        Self {
+            chain: sha256(chain),
+            key: sha256(key),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PairChange {
+    pub before: PairPin,
+    pub after: PairPin,
+}
+
+impl PairChange {
+    pub fn can_restore(&self, backup: &PairPin, live: &PairPin) -> bool {
+        // Each rename is atomic, the pair is not. A crash during either
+        // deployment or rollback can leave a mix of the two known versions.
+        backup == &self.before
+            && (live.chain == self.before.chain || live.chain == self.after.chain)
+            && (live.key == self.before.key || live.key == self.after.key)
+    }
+}
+
 /// Never enter the live-file transaction after a failed service-side check.
 pub fn guarded_install(
-    check: impl FnOnce() -> Result<(), bool>,
-    install: impl FnOnce() -> anyhow::Result<ssh_tg_common::cert::Reply>,
-) -> anyhow::Result<ssh_tg_common::cert::Reply> {
+    check: impl FnOnce() -> Result<(), NginxIssue>,
+    install: impl FnOnce() -> anyhow::Result<Reply>,
+) -> anyhow::Result<Reply> {
     match check() {
         Ok(()) => install(),
-        Err(home) => Ok(ssh_tg_common::cert::Reply::PreflightFailed { home }),
+        Err(issue) => Ok(Reply::NginxFailed {
+            issue,
+            rolled_back: None,
+        }),
     }
+}
+
+/// Reporting a precise failure must never replace or short-circuit rollback.
+pub fn after_failure(
+    error: anyhow::Error,
+    rollback: impl FnOnce() -> anyhow::Result<Reply>,
+) -> Reply {
+    let restored = rollback();
+    if let Some(&issue) = error.downcast_ref::<NginxIssue>() {
+        return Reply::NginxFailed {
+            issue,
+            rolled_back: Some(restored.is_ok()),
+        };
+    }
+    restored.unwrap_or(Reply::Done {
+        state: "rollback_failed".into(),
+        fingerprint: String::new(),
+    })
 }
 
 #[cfg(test)]
@@ -59,17 +146,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_accepts_interrupted_pairs_but_not_other_writers_or_damaged_backups() {
+        let changes = PairChange {
+            before: PairPin::new(b"old", b"key1"),
+            after: PairPin::new(b"new", b"key2"),
+        };
+        for chain in [b"old", b"new"] {
+            for key in [b"key1", b"key2"] {
+                assert!(changes.can_restore(&changes.before, &PairPin::new(chain, key)));
+            }
+        }
+        for foreign in [
+            PairPin::new(b"new", b"foreign"),
+            PairPin::new(b"old-extra", b"key1"),
+        ] {
+            assert!(!changes.can_restore(&changes.before, &foreign));
+            assert!(!changes.can_restore(&foreign, &changes.after));
+        }
+        let record = serde_json::to_string(&changes).unwrap();
+        assert!(!record.contains("key1") && !record.contains("key2"));
+    }
+
+    #[test]
+    fn busy_before_maintenance_never_strands_a_running_timer() {
+        for (active, busy_at, expected) in [
+            (true, 1, vec![]),
+            (true, 2, vec![false, true]),
+            (true, 0, vec![false]),
+            (false, 1, vec![]),
+            (false, 0, vec![]),
+        ] {
+            let mut calls = 0;
+            let mut actions = vec![];
+            let result = pause_for_maintenance(
+                active,
+                || {
+                    calls += 1;
+                    anyhow::ensure!(calls != busy_at, "busy");
+                    Ok(())
+                },
+                |enable| {
+                    actions.push(enable);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), busy_at == 0);
+            assert_eq!(actions, expected);
+        }
+    }
+
+    #[test]
+    fn active_timer_must_not_hide_legacy_https_work() {
+        assert!(auto_check_only(true, true, false, "active"));
+        assert!(!auto_check_only(true, false, false, "active"));
+        assert!(!auto_check_only(false, true, false, "active"));
+        assert!(!auto_check_only(true, true, true, "active"));
+        assert!(!auto_check_only(true, true, false, "inactive"));
+    }
+
+    #[test]
     fn preflight_failure_never_enters_transaction() {
         use ssh_tg_common::cert::Reply;
-        for protected in [false, true] {
+        for problem in [
+            NginxIssue::ProtectedHome,
+            NginxIssue::DnsResolutionFailed,
+            NginxIssue::PreflightTimeout,
+        ] {
             let result =
-                guarded_install(|| Err(protected), || panic!("transaction started")).unwrap();
-            assert!(matches!(result, Reply::PreflightFailed { home } if home == protected));
+                guarded_install(|| Err(problem), || panic!("transaction started")).unwrap();
+            assert!(
+                matches!(result, Reply::NginxFailed { issue, rolled_back: None } if issue == problem)
+            );
         }
         assert!(matches!(
             guarded_install(|| Ok(()), || Ok(Reply::Wait)),
             Ok(Reply::Wait)
         ));
+    }
+
+    #[test]
+    fn reload_errors_run_rollback_and_keep_its_outcome() {
+        for ok in [false, true] {
+            let mut calls = 0;
+            let reply = after_failure(NginxIssue::ReloadFailed.into(), || {
+                calls += 1;
+                anyhow::ensure!(ok, "recovery required");
+                Ok(Reply::Done {
+                    state: "rolled_back".into(),
+                    fingerprint: String::new(),
+                })
+            });
+            assert_eq!(calls, 1);
+            assert!(
+                matches!(reply, Reply::NginxFailed { issue: NginxIssue::ReloadFailed, rolled_back: Some(value) } if value == ok)
+            );
+        }
     }
 
     #[test]

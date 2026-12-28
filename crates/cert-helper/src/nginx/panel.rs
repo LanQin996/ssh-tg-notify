@@ -10,6 +10,22 @@ pub fn render(text: &str, host: &str, ipv6: bool) -> Result<String> {
     process(text, host, ipv6, false)
 }
 
+// Unlike first issuance, a migration may not synthesize a missing include
+// or accept the inactive placeholder as evidence of an existing HTTPS site.
+pub fn render_legacy(
+    text: &str,
+    site: &super::HttpSite,
+    include: &[u8],
+    ipv6: bool,
+) -> Result<String> {
+    ensure!(site.prepared == text, "历史 HTTPS 引用缺失，不自动迁移");
+    ensure!(
+        include == super::snippet(&site.host).as_bytes(),
+        "历史 HTTPS 引用不是原有托管内容"
+    );
+    render(text, &site.host, ipv6)
+}
+
 pub fn active(text: &str, host: &str, ipv6: bool) -> bool {
     process(text, host, ipv6, true).is_ok()
 }
@@ -283,6 +299,27 @@ mod tests {
     }
 }
 "#;
+
+    #[test]
+    fn migrate_only_active_managed_includes_and_preserve_other_directives() {
+        let http = http(SITE).unwrap();
+        let snippet = super::super::snippet(HOST);
+        let original = &http.prepared;
+        let tls = render_legacy(original, &http, snippet.as_bytes(), false).unwrap();
+        assert!(active(&tls, HOST, false));
+        assert!(!tls.contains(SNIPPET));
+        assert!(tls.contains("proxy_pass https://127.0.0.1:9443;"));
+        assert!(tls.contains("proxy_ssl_verify on;"));
+        assert!(render_legacy(SITE, &http, snippet.as_bytes(), false).is_err());
+        assert!(render_legacy(&tls, &http, snippet.as_bytes(), false).is_err());
+        for bad in [
+            super::super::STUB.to_string(),
+            format!("{snippet}return 403;\n"),
+            super::super::snippet("other.example.test"),
+        ] {
+            assert!(render_legacy(original, &http, bad.as_bytes(), false).is_err());
+        }
+    }
 
     #[test]
     fn only_replace_our_include_and_exact_marker() {

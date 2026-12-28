@@ -168,7 +168,7 @@ pub(super) fn check(g: &Grant, text: &str) -> Result<Option<bool>> {
     Ok(Some(v6))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 pub(super) struct Plan {
     id: String,
     pin: String,
@@ -180,7 +180,28 @@ pub(super) struct Plan {
     new_json: String,
 }
 
-pub(super) fn preview(g: &Grant, automatic: bool) -> Result<Option<Plan>> {
+pub(super) fn legacy(g: &Grant, verified: &str) -> Result<Plan> {
+    let plan = preview(g, false)?.context(PanelDrift)?;
+    ensure!(
+        plan.old_conf == verified && !nginx::has_tls(verified),
+        "旧版配置在检查期间变化"
+    );
+    Ok(plan)
+}
+
+// Only interactive authorization may also review an already-native TLS
+// configuration or repair an independently changed panel switch.
+pub(super) fn review(g: &Grant) -> Result<Option<Plan>> {
+    if g.config_hash.is_empty() || nginx::has_tls(std::str::from_utf8(&bytes(&g.conf)?)?) {
+        return preview(g, false);
+    }
+    match assess(g)? {
+        Assessment::Legacy(plan) => Ok(Some(*plan)),
+        Assessment::Ready(_) => Ok(None),
+    }
+}
+
+fn preview(g: &Grant, automatic: bool) -> Result<Option<Plan>> {
     let Some(project) = project(g)? else {
         return Ok(None);
     };
@@ -232,9 +253,11 @@ pub(super) fn preview(g: &Grant, automatic: bool) -> Result<Option<Plan>> {
             "域名与授权不符"
         );
         if !g.config_hash.is_empty() {
-            managed_binding(g, &parsed.prepared)?;
+            managed_binding(g, &text)?;
+            nginx::panel::render_legacy(&text, &parsed, &bytes(&g.dir.join(SNIPPET))?, v6)?
+        } else {
+            nginx::panel::render(&text, &g.sni, v6)?
         }
-        nginx::panel::render(&text, &g.sni, v6)?
     };
     if g.config_hash.is_empty() {
         // The panel can still be disabled at this point. Validate the pinned
@@ -285,6 +308,128 @@ pub(super) fn queue(g: &Grant) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Approval {
+    Reviewed,
+    Queued,
+    Legacy { interactive: bool },
+}
+
+#[derive(Default)]
+pub(super) struct Migrations {
+    plans: Vec<Plan>,
+    blocked: usize,
+}
+
+pub(super) fn scan(sites: &[Grant], interactive: bool) -> Result<Migrations> {
+    ensure!(
+        !root(QUEUE).try_exists()?,
+        "存在待处理的首签原生切换，请等待 lanqin-cert-native.service 完成；若定时器已停，核对后执行 sudo systemctl start lanqin-cert-native.service"
+    );
+    let mut batch = Migrations::default();
+    let mut seen = std::collections::HashSet::new();
+    for g in sites {
+        ensure!(seen.insert(&g.conf), "站点配置重复，请先核对授权");
+        match assess(g) {
+            Ok(Assessment::Legacy(plan)) => {
+                if plan.ipv6 && g.panel_ipv6 != Some(true) && !interactive {
+                    batch.blocked += 1;
+                    eprintln!(
+                        "{}：历史配置待迁移，新增 IPv6 443 需通过 sudo lanqin-node cert auto 本机确认",
+                        g.sni
+                    );
+                    continue;
+                }
+                println!(
+                    "历史 {SNIPPET} 待迁移：{} · {} · SHA-256 {}",
+                    g.sni,
+                    plan.describe(),
+                    plan.fp
+                );
+                batch.plans.push(*plan);
+            }
+            Ok(Assessment::Ready(_)) => (),
+            Err(e) => {
+                batch.blocked += 1;
+                eprintln!("{}：需人工核对，未纳入旧版迁移：{e}", g.sni);
+            }
+        }
+    }
+    println!(
+        "宝塔原生 SSL：已检查 {} 个授权站点，历史配置待迁移 {} 个，需人工核对 {} 个。",
+        sites.len(),
+        batch.plans.len(),
+        batch.blocked
+    );
+    Ok(batch)
+}
+
+impl Migrations {
+    pub(super) fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+
+    pub(super) fn apply(&self, interactive: bool) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            !root(QUEUE).try_exists()?,
+            "存在待处理的首签原生切换，请稍后重试"
+        );
+        let mut audit = File::options()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root("migration-audit.jsonl"))?;
+        let meta = audit.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && meta.uid() == 0 && meta.mode() & 0o077 == 0,
+            "迁移审计文件不可信"
+        );
+        for plan in &self.plans {
+            let digest = sha256(serde_json::to_vec(plan)?);
+            let mut record = |status: &str| -> Result<()> {
+                let entry = serde_json::json!({
+                    "time": now(), "site": plan.id, "plan": digest,
+                    "mode": if interactive { "auto" } else { "migrate" }, "status": status
+                });
+                writeln!(audit, "{entry}")?;
+                audit.sync_all()?;
+                Ok(())
+            };
+            record("started")?;
+            let result = plan.apply(Approval::Legacy { interactive });
+            record(if result.is_ok() {
+                "committed"
+            } else {
+                "failed"
+            })?;
+            result.with_context(|| format!("站点 {} 迁移未完成；已停止后续迁移", plan.id))?;
+        }
+        Ok(())
+    }
+}
+
+// The caller holds the same deployment lock as serve/native/recover. Never
+// enroll sites, start an order, clear a queue or change the timer here.
+pub(super) fn migrate(apply: bool) -> Result<()> {
+    let batch = scan(&grants()?, false)?;
+    if !apply {
+        println!("仅预览，未修改配置。核对后可执行 sudo lanqin-node cert migrate --apply。");
+    } else if !batch.is_empty() {
+        batch.apply(false)?;
+        println!("本次已迁移 {} 个站点，未更换证书。", batch.plans.len());
+    }
+    ensure!(
+        batch.blocked == 0,
+        "{} 个站点仍需人工核对，请执行 sudo lanqin-node cert list",
+        batch.blocked
+    );
+    Ok(())
+}
+
 impl Plan {
     pub(super) fn describe(&self) -> String {
         format!(
@@ -297,6 +442,11 @@ impl Plan {
     fn restore(&self, g: &Grant) -> Result<()> {
         let file = Settings::open(g)?;
         let active = String::from_utf8(bytes(&g.conf)?)?;
+        let project = file.read()?.0;
+        ensure!(
+            project == self.old_json.as_bytes() || project == self.new_json.as_bytes(),
+            "宝塔项目已被外部修改，未覆盖站点配置"
+        );
         if active != self.old_conf {
             ensure!(active == self.new_conf, "外部修改，未覆盖站点配置");
             atomic(
@@ -305,14 +455,19 @@ impl Plan {
                 checked(&g.conf, false)?.mode() & 0o644,
             )?;
         }
-        if file.read()?.0 != self.old_json.as_bytes() {
+        if project != self.old_json.as_bytes() {
             file.replace(self.new_json.as_bytes(), self.old_json.as_bytes())?;
         }
-        nginx_cmd(&["-t"])?;
-        nginx_cmd(&["-s", "reload"])
+        checked_reload()?;
+        ensure!(
+            bytes(&g.conf)? == self.old_conf.as_bytes()
+                && Settings::open(g)?.read()?.0 == self.old_json.as_bytes(),
+            "回退期间配置被改写，保留恢复日志"
+        );
+        Ok(())
     }
 
-    pub(super) fn apply(&self) -> Result<()> {
+    pub(super) fn apply(&self, approval: Approval) -> Result<()> {
         ensure!(
             !root("journal").try_exists()? && !root(TXN).try_exists()?,
             "请先恢复上次事务"
@@ -330,11 +485,31 @@ impl Plan {
                 && !ledger()?.get(&g.id).is_some_and(|v| v.retired),
             "站点授权已变化"
         );
+        let (chain, key) = live_pair(g)?;
+        ensure!(
+            tls::metadata(&g.id, &chain)?.fingerprint == self.fp,
+            "迁移前证书已变化"
+        );
+        let original = policy::PairPin::new(&chain, &key);
+        preflight().context("原生迁移前 Nginx 隔离预检未通过")?;
+        if let Approval::Legacy { interactive } = approval {
+            let Assessment::Legacy(fresh) = assess(g)? else {
+                anyhow::bail!("站点已不属于旧版迁移目标");
+            };
+            ensure!(*fresh == *self, "待迁移内容已变化，请重新预览");
+            ensure!(
+                interactive || !self.ipv6 || g.panel_ipv6 == Some(true),
+                "旧授权未确认 IPv6 443，请使用 sudo lanqin-node cert auto 逐项核对"
+            );
+            probe(&g.sni, &self.fp).context("迁移前 HTTPS 入口与原证书不一致")?;
+        }
         let file = Settings::open(g)?;
         let mode = checked(&g.conf, false)?.mode() & 0o644;
+        require_pair(g, &original)?;
         ensure!(
             bytes(&g.conf)? == self.old_conf.as_bytes()
-                && file.read()?.0 == self.old_json.as_bytes(),
+                && file.read()?.0 == self.old_json.as_bytes()
+                && fs::read(config_path)? == policy,
             "确认期间配置已变化"
         );
         let backup = root(&g.id).join(format!("native-{}.json", sha256(serde_json::to_vec(self)?)));
@@ -351,7 +526,7 @@ impl Plan {
             nginx::panel::TemplatePin::capture(&self.new_conf, &g.sni, self.ipv6, template)
         });
         // Automatic conversion cannot approve a new template after local enrollment.
-        if g.panel_ipv6.is_none() && !g.config_hash.is_empty() {
+        if approval == Approval::Reviewed && g.panel_ipv6.is_none() && !g.config_hash.is_empty() {
             next.panel_template = shape;
         } else if g.panel_template != shape {
             next.panel_template = None;
@@ -370,6 +545,7 @@ impl Plan {
             if self.ipv6 {
                 probe_at(&next.sni, &self.fp, "[::1]:443")?;
             }
+            require_pair(&next, &original)?;
             ensure!(
                 bytes(&g.conf)? == self.new_conf.as_bytes()
                     && Settings::open(g)?.read()?.0 == self.new_json.as_bytes()
@@ -412,6 +588,8 @@ pub(super) fn recover() -> Result<()> {
         ensure!(
             g.config_hash.is_empty()
                 && g.https_hash == nginx::native_hash(&plan.new_conf)
+                && bytes(&g.conf)? == plan.new_conf.as_bytes()
+                && Settings::open(g)?.read()?.0 == plan.new_json.as_bytes()
                 && current(g)?.fingerprint == plan.fp,
             "站点被外部修改，保留备份"
         );
@@ -431,7 +609,8 @@ pub(super) fn after_sync() -> Result<()> {
         .iter()
         .find(|g| g.id == id && !g.config_hash.is_empty())
     {
-        let attempt = preview(g, true).and_then(|plan| plan.context("宝塔项目不可用")?.apply());
+        let attempt = preview(g, true)
+            .and_then(|plan| plan.context("宝塔项目不可用")?.apply(Approval::Queued));
         if !root(TXN).try_exists()? {
             finish(&root(QUEUE))?;
         }

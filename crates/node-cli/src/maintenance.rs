@@ -165,15 +165,21 @@ pub fn update(
     run(fixed("/usr/bin/sha256sum")
         .current_dir(release.path())
         .arg("package"))?;
+    let mut ssh = matches!(module, Module::Ssh) || matches!(module, Module::All) && installed(SSH);
+    let mut cert =
+        matches!(module, Module::Cert) || matches!(module, Module::All) && installed(CERT);
     if dir.is_none() && version == VERSION && matches!(module, Module::All) {
-        println!("可用源没有更高版本。单独更新组件可指定 ssh 或 cert。");
-        return Ok(());
+        ssh = ssh && components::differs(components::Component::Ssh, &release, false)?;
+        cert = cert && components::differs(components::Component::Cert, &release, false)?;
+        if !ssh && !cert {
+            println!("可用源没有更高版本，已安装组件与签名包一致。");
+            return Ok(());
+        }
+        println!("管理工具版本相同，但存在未完成升级或本机文件差异；仅更新有差异的组件。");
     }
     if check {
         return Ok(());
     }
-    let ssh = matches!(module, Module::Ssh) || matches!(module, Module::All) && installed(SSH);
-    let cert = matches!(module, Module::Cert) || matches!(module, Module::All) && installed(CERT);
     ensure!(cert || ssh, "未找到可升级的分机组件");
     if ssh {
         ssh_standalone()?

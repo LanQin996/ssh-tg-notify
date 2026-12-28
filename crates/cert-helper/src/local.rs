@@ -1,5 +1,6 @@
 use crate::{
     nginx::{self, CERT, SNIPPET, STUB},
+    nginx_guard::{self, NGINX, Operation},
     policy, retirement, tls, trust,
 };
 mod native;
@@ -8,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use rcgen::KeyPair;
 use serde::{Deserialize, Serialize};
 use ssh_tg_common::{
-    cert::{LocalIssue, Reply, Request, Site, Task},
+    cert::{LocalIssue, NginxIssue, Reply, Request, Site, Task},
     now, read_json, sha256, write_json,
 };
 use std::{
@@ -24,7 +25,6 @@ use std::{
 const BASE: &str = "/var/lib/lanqin-helper";
 const CONFIG: &str = "/etc/lanqin-cert/sites.json";
 const CONF: &str = "/www/server/panel/vhost/nginx";
-const NGINX: &str = "/www/server/nginx/sbin/nginx";
 const LIMIT: usize = 65536;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +67,10 @@ struct Journal {
     order: String,
     new: String,
     old: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pair: Option<policy::PairChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_chain: Option<String>,
 }
 fn root(name: &str) -> PathBuf {
     Path::new(BASE).join(name)
@@ -173,7 +177,30 @@ fn native_pin(g: &Grant, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct LegacyHttps;
+
+impl std::fmt::Display for LegacyHttps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("历史 lanqin-https.inc 配置待迁移至宝塔原生 SSL；请执行 sudo lanqin-node cert migrate 预览，或执行 sudo lanqin-node cert auto")
+    }
+}
+
+enum Assessment {
+    Ready(Site),
+    Legacy(Box<native::Plan>),
+}
+
+// All inventory and install paths fail closed on a pending migration. Only
+// local, explicitly approved maintenance can consume the plan itself.
 fn current(g: &Grant) -> Result<Site> {
+    match assess(g)? {
+        Assessment::Ready(site) => Ok(site),
+        Assessment::Legacy(_) => Err(anyhow::anyhow!(LegacyHttps)),
+    }
+}
+
+fn assess(g: &Grant) -> Result<Assessment> {
     let text = String::from_utf8(bytes(&g.conf)?)?;
     if g.config_hash.is_empty() {
         native_binding(g, &text)?;
@@ -184,29 +211,35 @@ fn current(g: &Grant) -> Result<Site> {
             e
         }
     })? {
-        return Ok(Site {
+        return Ok(Assessment::Ready(Site {
             id: g.id.clone(),
             names: g.names.clone(),
             expires: 0,
             fingerprint: String::new(),
             first_issue: true,
             local_issue: None,
-        });
-    }
-    if !g.config_hash.is_empty()
-        && native::needs_conversion(g).context(PanelDrift)?
-        && !native::queued(g)
-    {
-        return Err(anyhow::anyhow!(PanelDrift));
+        }));
     }
     let key =
         checked(&g.dir.join("privkey.pem"), false).context("请检查 privkey.pem 文件及权限")?;
     ensure!(key.mode() & 0o077 == 0, "privkey.pem 仅限 root 访问");
     let site = tls::metadata(&g.id, &bytes(&g.dir.join("fullchain.pem"))?)?;
     ensure!(site.names == g.names, "SAN drift");
-    Ok(site)
+    if !g.config_hash.is_empty()
+        && native::needs_conversion(g).context(PanelDrift)?
+        && !native::queued(g)
+    {
+        // pending() already validated the pinned vhost and exact active
+        // snippet. Do not infer legacy status from the filename alone.
+        let plan = native::legacy(g, &text)?;
+        return Ok(Assessment::Legacy(Box::new(plan)));
+    }
+    Ok(Assessment::Ready(site))
 }
 fn local_issue(g: &Grant, err: &anyhow::Error) -> LocalIssue {
+    if err.is::<LegacyHttps>() {
+        return LocalIssue::LegacyHttpsMigration;
+    }
     if err.is::<PanelDrift>() {
         return LocalIssue::PanelSslDrift;
     }
@@ -403,7 +436,11 @@ fn inspect(check: bool) -> Result<()> {
         let site = match current(g) {
             Ok(site) => site,
             Err(err) => {
-                eprintln!("  无法读取或站点配置已变化，请核对路径、权限和 SAN：{err}");
+                if err.is::<LegacyHttps>() {
+                    eprintln!("  待迁移：{err}");
+                } else {
+                    eprintln!("  需人工核对路径、权限、配置和 SAN：{err}");
+                }
                 if local_issue(g, &err) == LocalIssue::ConfigMissing {
                     eprintln!(
                         "  Nginx 配置不存在。仅在确认站点已删除后执行 sudo lanqin-node cert revoke {}",
@@ -607,7 +644,7 @@ fn confirm_key_access(g: &Grant, text: &str, chain: &[u8]) -> Result<()> {
     );
     ensure!(yes()?, "未修复私钥权限，文件未修改");
 
-    nginx_cmd(&["-t"]).context("修复前 Nginx 检查失败，未修改权限")?;
+    host_test().context("修复前 Nginx 检查失败，未修改权限")?;
     ensure!(
         bytes(&g.conf)? == text.as_bytes() && bytes(&g.dir.join("fullchain.pem"))? == chain,
         "确认期间配置或证书已变化，请重新扫描"
@@ -633,7 +670,7 @@ fn confirm_key_access(g: &Grant, text: &str, chain: &[u8]) -> Result<()> {
         same(&after) && after.mode() & 0o7777 == target,
         "私钥权限复核失败"
     );
-    nginx_cmd(&["-t"]).context("已收紧私钥权限，但 Nginx 检查失败；请检查配置，未重载")?;
+    host_test().context("已收紧私钥权限，但 Nginx 检查失败；请检查配置，未重载")?;
     println!("私钥权限已修复为 {target:03o}，Nginx 配置检查通过。");
     Ok(())
 }
@@ -742,7 +779,7 @@ fn prepare_http(g: &mut Grant, base: &Path) -> Result<()> {
     let prepared = http.prepared;
     ensure!(prepared.len() <= LIMIT, "配置过大");
     if prepared.as_bytes() != original {
-        nginx_cmd(&["-t"])?;
+        host_test()?;
         if !g.dir.try_exists()? {
             fs::create_dir(&g.dir)?;
             File::open(CERT)?.sync_all()?;
@@ -872,7 +909,7 @@ fn configure(append: bool) -> Result<()> {
     // Migration keeps the original order, fingerprint and rolling budget.
     let mut migrations = vec![];
     for g in &grants {
-        match native::preview(g, false) {
+        match native::review(g) {
             Ok(Some(plan)) => {
                 println!(
                     "{}：{}，将更新宝塔项目、检查并重载 Nginx。",
@@ -1035,7 +1072,7 @@ fn configure(append: bool) -> Result<()> {
                 continue;
             }
         }
-        plan.apply()
+        plan.apply(native::Approval::Reviewed)
             .with_context(|| format!("{host} 原生切换未完成"))?;
     }
     Ok(())
@@ -1147,70 +1184,86 @@ fn process(grants: &[Grant], req: Request) -> Result<Reply> {
     if old.first_issue && g.panel_ipv6.is_some() && root("native-pending").try_exists()? {
         return Ok(Reply::Wait);
     }
-    // Run inside the actual socket-activated unit, before backups, cooldown,
+    let before = if old.first_issue {
+        None
+    } else {
+        let (chain, key) = live_pair(g)?;
+        ensure!(
+            tls::metadata(&g.id, &chain)?.fingerprint == old.fingerprint,
+            "预检前证书已变化"
+        );
+        Some(policy::PairPin::new(&chain, &key))
+    };
+    // Wait for the isolated check before backups, cooldown,
     // journal creation, or any live certificate/configuration write. The same
     // pending key and order can be reused after the local issue is resolved.
-    policy::guarded_install(
-        || preflight(false),
-        || {
-            let backup_id = sha256(&order);
-            ensure!(!s.history.contains(&backup_id), "reused order");
-            let dir = base.join(&backup_id);
-            if !old.first_issue {
-                fs::create_dir_all(&dir)?;
-                File::open(&base)?.sync_all()?;
-                for name in ["fullchain.pem", "privkey.pem"] {
-                    atomic(&dir.join(name), &bytes(&g.dir.join(name))?, 0o600)?
-                }
+    policy::guarded_install(preflight, || {
+        let backup_id = sha256(&order);
+        ensure!(!s.history.contains(&backup_id), "reused order");
+        let dir = base.join(&backup_id);
+        let key_pem = key.serialize_pem();
+        let pair = if let Some(before) = before {
+            let (chain, original_key) = live_pair(g)?;
+            ensure!(
+                before == policy::PairPin::new(&chain, &original_key),
+                "预检期间证书或私钥已变化，停止部署"
+            );
+            fs::create_dir_all(&dir)?;
+            File::open(&base)?.sync_all()?;
+            atomic(&dir.join("fullchain.pem"), &chain, 0o600)?;
+            atomic(&dir.join("privkey.pem"), &original_key, 0o600)?;
+            Some(policy::PairChange {
+                before,
+                after: policy::PairPin::new(&pem, key_pem.as_bytes()),
+            })
+        } else {
+            None
+        };
+        let journal = Journal {
+            id: g.id.clone(),
+            order: order.clone(),
+            new: new.fingerprint.clone(),
+            old: old.fingerprint,
+            pair,
+            first_chain: old.first_issue.then(|| sha256(&pem)),
+        };
+        write_json(&stamp, &ts)?;
+        write_json(&root("journal"), &journal)?;
+        let result = if let Some(pair) = &journal.pair {
+            replace(g, &pem, key_pem.as_bytes(), &new.fingerprint, &pair.before)
+        } else {
+            activate(g, &pem, key_pem.as_bytes(), &new.fingerprint)
+        };
+        if let Err(error) = result {
+            return Ok(policy::after_failure(error, || rollback(g, &journal)));
+        }
+        s.finished = order.clone();
+        s.active.clear();
+        s.result = "deployed".into();
+        s.fingerprint = new.fingerprint;
+        if !old.first_issue {
+            s.history.push(backup_id);
+        }
+        let expired = if s.history.len() > 2 {
+            Some(s.history.remove(0))
+        } else {
+            None
+        };
+        save(g, &s)?;
+        if old.first_issue {
+            native::queue(g)?;
+        }
+        clear_journal()?;
+        let _ = fs::remove_file(keypath);
+        if let Some(id) = expired {
+            let dir = base.join(id);
+            for name in ["privkey.pem", "fullchain.pem"] {
+                let _ = fs::remove_file(dir.join(name));
             }
-            let journal = Journal {
-                id: g.id.clone(),
-                order: order.clone(),
-                new: new.fingerprint.clone(),
-                old: old.fingerprint,
-            };
-            write_json(&stamp, &ts)?;
-            write_json(&root("journal"), &journal)?;
-            let key_pem = key.serialize_pem();
-            let result = if old.first_issue {
-                activate(g, &pem, key_pem.as_bytes(), &new.fingerprint)
-            } else {
-                replace(g, &pem, key_pem.as_bytes(), &new.fingerprint)
-            };
-            if result.is_err() {
-                return Ok(rollback(g, &journal).unwrap_or(Reply::Done {
-                    state: "rollback_failed".into(),
-                    fingerprint: String::new(),
-                }));
-            }
-            s.finished = order.clone();
-            s.active.clear();
-            s.result = "deployed".into();
-            s.fingerprint = new.fingerprint;
-            if !old.first_issue {
-                s.history.push(backup_id);
-            }
-            let expired = if s.history.len() > 2 {
-                Some(s.history.remove(0))
-            } else {
-                None
-            };
-            save(g, &s)?;
-            if old.first_issue {
-                native::queue(g)?;
-            }
-            clear_journal()?;
-            let _ = fs::remove_file(keypath);
-            if let Some(id) = expired {
-                let dir = base.join(id);
-                for name in ["privkey.pem", "fullchain.pem"] {
-                    let _ = fs::remove_file(dir.join(name));
-                }
-                let _ = fs::remove_dir(dir);
-            }
-            Ok(done(&s))
-        },
-    )
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(done(&s))
+    })
 }
 fn clear_journal() -> Result<()> {
     fs::remove_file(root("journal"))?;
@@ -1231,19 +1284,51 @@ fn rollback(g: &Grant, j: &Journal) -> Result<Reply> {
     clear_journal()?;
     Ok(done(&s))
 }
+fn live_pair(g: &Grant) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((
+        bytes(&g.dir.join("fullchain.pem"))?,
+        bytes(&g.dir.join("privkey.pem"))?,
+    ))
+}
+
+fn require_pair(g: &Grant, expected: &policy::PairPin) -> Result<()> {
+    let (chain, key) = live_pair(g)?;
+    ensure!(
+        &policy::PairPin::new(&chain, &key) == expected,
+        "证书链或私钥已被外部修改，保留现场"
+    );
+    Ok(())
+}
+
 fn restore_pair(g: &Grant, j: &Journal) -> Result<()> {
     let dir = root(&g.id).join(sha256(&j.order));
-    let current = tls::metadata(&g.id, &bytes(&g.dir.join("fullchain.pem"))?)?;
+    let chain = bytes(&dir.join("fullchain.pem"))?;
+    let key = bytes(&dir.join("privkey.pem"))?;
+    ensure!(
+        tls::metadata(&g.id, &chain)?.fingerprint == j.old,
+        "备份证书指纹不符"
+    );
+    let (live_chain, live_key) = live_pair(g)?;
+    let current = tls::metadata(&g.id, &live_chain)?;
     ensure!(
         current.fingerprint == j.old || current.fingerprint == j.new,
         "external change during recovery"
     );
-    replace(
-        g,
-        &bytes(&dir.join("fullchain.pem"))?,
-        &bytes(&dir.join("privkey.pem"))?,
-        &j.old,
-    )
+    let live = policy::PairPin::new(&live_chain, &live_key);
+    if let Some(pair) = &j.pair {
+        ensure!(
+            pair.can_restore(&policy::PairPin::new(&chain, &key), &live),
+            "证书备份或线上文件已变化，拒绝覆盖，请人工核对"
+        );
+    } else {
+        // Pre-upgrade journals predate pair pins. The pending key is kept
+        // until commit, so an unrelated key is never a recovery target.
+        ensure!(
+            live_key == key || live_key == bytes(&root(&g.id).join("pending.pem"))?,
+            "旧版事务的私钥已被外部修改，拒绝覆盖"
+        );
+    }
+    replace(g, &chain, &key, &j.old, &live)
 }
 fn restore_http(g: &Grant, j: &Journal) -> Result<()> {
     managed_binding(g, &String::from_utf8(bytes(&g.conf)?)?)?;
@@ -1255,23 +1340,37 @@ fn restore_http(g: &Grant, j: &Journal) -> Result<()> {
     );
     let cert = g.dir.join("fullchain.pem");
     let key = g.dir.join("privkey.pem");
-    if cert.try_exists()? {
+    let snapshot = |path: &Path| -> Result<Option<Vec<u8>>> {
+        path.try_exists()?.then(|| bytes(path)).transpose()
+    };
+    let certificate = snapshot(&cert)?;
+    let private_key = snapshot(&key)?;
+    if let Some(data) = &certificate {
         ensure!(
-            tls::metadata(&g.id, &bytes(&cert)?)?.fingerprint == j.new,
+            tls::metadata(&g.id, data)?.fingerprint == j.new
+                && j.first_chain
+                    .as_ref()
+                    .is_none_or(|expected| &sha256(data) == expected),
             "external certificate change"
         );
     }
-    if key.try_exists()? {
+    if let Some(data) = &private_key {
         ensure!(
-            bytes(&key)? == bytes(&root(&g.id).join("pending.pem"))?,
+            data == &bytes(&root(&g.id).join("pending.pem"))?,
             "external key change"
         );
     }
     atomic(&inc, STUB.as_bytes(), 0o600)?;
-    nginx_cmd(&["-t"])?;
-    nginx_cmd(&["-s", "reload"])?;
-    for path in [cert, key] {
-        if path.try_exists()? {
+    checked_reload()?;
+    ensure!(
+        bytes(&inc)? == STUB.as_bytes()
+            && snapshot(&cert)? == certificate
+            && snapshot(&key)? == private_key,
+        "回滚重载期间文件已变化，保留现场"
+    );
+    for (path, previous) in [(cert, certificate), (key, private_key)] {
+        if let Some(data) = previous {
+            ensure!(bytes(&path)? == data, "文件已被外部修改，未删除");
             fs::remove_file(path)?;
         }
     }
@@ -1287,90 +1386,125 @@ fn activate(g: &Grant, chain: &[u8], key: &[u8], expected: &str) -> Result<()> {
         nginx::snippet(&g.sni).as_bytes(),
         0o600,
     )?;
-    reload(&g.sni, expected)
+    reload(&g.sni, expected)?;
+    require_pair(g, &policy::PairPin::new(chain, key))
 }
-fn replace(g: &Grant, chain: &[u8], key: &[u8], expected: &str) -> Result<()> {
+fn replace(
+    g: &Grant,
+    chain: &[u8],
+    key: &[u8],
+    expected: &str,
+    previous: &policy::PairPin,
+) -> Result<()> {
     ensure!(!current(g)?.first_issue, "missing original certificate");
     let cert = g.dir.join("fullchain.pem");
     let mode = checked(&cert, false)?.mode() & 0o644;
+    require_pair(g, previous)?;
     atomic(&g.dir.join("privkey.pem"), key, 0o600)?;
     atomic(&cert, chain, mode)?;
     reload(&g.sni, expected)?;
     if g.panel_ipv6 == Some(true) && g.config_hash.is_empty() {
-        probe_at(&g.sni, expected, "[::1]:443")?;
+        probe_at(&g.sni, expected, "[::1]:443").context(NginxIssue::ReloadFailed)?;
     }
-    Ok(())
+    require_pair(g, &policy::PairPin::new(chain, key))
 }
 fn nginx_process() -> Result<Command> {
     checked(Path::new(NGINX), false)?;
     let mut cmd = Command::new(NGINX);
-    cmd.args(["-c", "/www/server/nginx/conf/nginx.conf"])
+    cmd.args(["-c", nginx_guard::CONFIG])
         .env_clear()
         .stdin(std::process::Stdio::null());
     Ok(cmd)
 }
 
-// Local diagnostics use the shipped helper unit's restrictions. Deployment
-// always runs directly inside its service (including any local drop-ins).
-fn preflight(simulate: bool) -> Result<(), bool> {
-    let nginx = nginx_process().map_err(|_| false)?;
-    let mut cmd = if simulate {
-        let mut run = Command::new("/usr/bin/systemd-run");
-        run.env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .args([
-                "--quiet",
-                "--pipe",
-                "--wait",
-                "--collect",
-                "-p",
-                "RuntimeMaxSec=90",
-            ]);
-        for line in include_str!("../../../deploy/systemd/lanqin-cert-helper@.service").lines() {
-            if let Some((key, _)) = line.split_once('=')
-                && matches!(
-                    key,
-                    "UMask"
-                        | "NoNewPrivileges"
-                        | "PrivateTmp"
-                        | "ProtectHome"
-                        | "ProtectSystem"
-                        | "ReadWritePaths"
-                        | "InaccessiblePaths"
-                        | "ProtectKernelTunables"
-                        | "ProtectControlGroups"
-                        | "RestrictAddressFamilies"
-                        | "IPAddressDeny"
-                        | "IPAddressAllow"
-                )
-            {
-                run.arg("-p").arg(line);
-            }
-        }
-        run.arg("--")
-            .arg(nginx.get_program())
-            .args(nginx.get_args());
-        run
+// Resolve anew for every command. A root-managed symlink to NetworkManager
+// or systemd-resolved is normal. Never follow a link into a writable tree.
+fn resolver_snapshot(source: &Path) -> Result<String> {
+    let path = source.canonicalize()?;
+    let parent = path.parent().context("resolver directory")?;
+    let owner = if parent == Path::new("/run/systemd/resolve") {
+        // resolved owns its private runtime directory on some distributions.
+        checked(Path::new("/run/systemd"), true)?;
+        let m = fs::symlink_metadata(parent)?;
+        ensure!(m.is_dir() && m.mode() & 0o022 == 0, "resolver directory");
+        m.uid()
     } else {
-        nginx
+        checked(parent, true)?;
+        0
     };
-    let output = cmd
-        .arg("-t")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|_| false)?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let home = trust::home_error(&output.stderr);
-    if home {
-        eprintln!(
-            "Nginx 预检失败：引用了受 ProtectHome 保护的路径。请在本机执行 sudo lanqin-node cert trust 检查上游信任证书。"
-        );
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let m = file.metadata()?;
+    ensure!(
+        m.is_file()
+            && (m.uid() == 0 || m.uid() == owner)
+            && m.mode() & 0o022 == 0
+            && m.len() <= LIMIT as u64,
+        "untrusted resolver"
+    );
+    let mut text = String::new();
+    file.take(LIMIT as u64 + 1).read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= LIMIT && source.canonicalize()? == path,
+        "resolver changed"
+    );
+    Ok(text)
+}
+
+fn run_isolated(mut cmd: Command) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut pipe = child.stderr.take().expect("piped stderr");
+    let mut diagnostic = Vec::new();
+    let read = pipe
+        .by_ref()
+        .take(LIMIT as u64)
+        .read_to_end(&mut diagnostic)
+        .and_then(|_| io::copy(&mut pipe, &mut io::sink()));
+    drop(pipe);
+    let status = child.wait()?;
+    read?;
+    Ok((status, diagnostic))
+}
+
+fn system_dns() -> String {
+    resolver_snapshot(Path::new("/etc/resolv.conf")).unwrap_or_else(|_| {
+        eprintln!("无法安全读取系统 DNS 配置，仅允许回环解析");
+        String::new()
+    })
+}
+
+fn guarded_nginx(op: Operation) -> Result<(), NginxIssue> {
+    let binary = Path::new(NGINX);
+    let issue = if matches!(binary.try_exists(), Ok(false)) {
+        NginxIssue::BinaryNotFound
+    } else if !checked(binary, false).is_ok_and(|m| m.mode() & 0o111 != 0) {
+        NginxIssue::PermissionDenied
     } else {
-        eprintln!("Nginx 预检失败，请检查本机配置和服务隔离环境。");
-    }
-    Err(home)
+        match run_isolated(nginx_guard::command(op, &system_dns())) {
+            Ok((status, _)) if status.success() => return Ok(()),
+            Ok((status, stderr)) => {
+                if let Some(location) = nginx_guard::location(&stderr) {
+                    eprintln!("Nginx 配置报错位置：{location}");
+                }
+                nginx_guard::classify(op, status.code(), &stderr)
+            }
+            Err(_) => NginxIssue::SandboxRestricted,
+        }
+    };
+    let (code, message, suggestion) = issue.details();
+    eprintln!("{code}：{message}；{suggestion}");
+    Err(issue)
+}
+
+fn preflight() -> Result<(), NginxIssue> {
+    guarded_nginx(Operation::Test)
 }
 fn check_include(g: &Grant) -> Result<()> {
     // -T validates syntax and confirms this isn't an unused vhost file.
@@ -1388,27 +1522,28 @@ fn check_include(g: &Grant) -> Result<()> {
     }
     Ok(())
 }
-fn nginx_cmd(args: &[&str]) -> Result<()> {
+// Only interactive admin workflows compare the host with the isolated unit.
+fn host_test() -> Result<()> {
     ensure!(
-        nginx_process()?
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .status()?
-            .success(),
+        nginx_process()?.arg("-t").output()?.status.success(),
         "nginx failed"
     );
     Ok(())
 }
+fn checked_reload() -> Result<()> {
+    preflight()?;
+    guarded_nginx(Operation::Reload)?;
+    Ok(())
+}
 fn reload(host: &str, expected: &str) -> Result<()> {
-    nginx_cmd(&["-t"])?;
-    nginx_cmd(&["-s", "reload"])?;
+    checked_reload()?;
     for _ in 0..8 {
         std::thread::sleep(Duration::from_millis(350));
         if probe(host, expected).is_ok() {
             return Ok(());
         }
     }
-    anyhow::bail!("fingerprint mismatch")
+    Err(NginxIssue::ReloadFailed.into())
 }
 fn probe(host: &str, fp: &str) -> Result<()> {
     probe_at(host, fp, "127.0.0.1:443")
@@ -1460,6 +1595,17 @@ pub fn run() -> Result<()> {
     } else {
         // SAFETY: geteuid takes no arguments and reads the current process identity.
         ensure!(unsafe { libc::geteuid() } == 0, "仅本地管理员可以操作");
+        if cmd == "sandbox-check" {
+            // Installer holds the transaction lock. This read-only probe
+            // takes no inputs and must never try to acquire it recursively.
+            ensure!(args.len() == 0, "参数无效");
+            let (status, _) = run_isolated(nginx_guard::installation_probe(&system_dns()))?;
+            ensure!(
+                status.success(),
+                "systemd 无法启动完整隔离策略，请核对单元属性、目录与权限"
+            );
+            return Ok(());
+        }
         ensure!(
             matches!(
                 cmd.as_str(),
@@ -1473,6 +1619,8 @@ pub fn run() -> Result<()> {
                     | "preflight"
                     | "trust"
                     | "auto"
+                    | "migrate"
+                    | "migrate-apply"
             ),
             "mode"
         );
@@ -1511,18 +1659,22 @@ pub fn run() -> Result<()> {
         if cmd == "trust" {
             return upstream::wizard();
         }
-        preflight(true).map_err(|_| anyhow::anyhow!("隔离预检未通过；未修改站点"))?;
-        println!("Nginx 隔离预检通过（按出厂服务策略模拟，实际部署会再次检查）。");
+        preflight().context("隔离预检未通过；未修改站点")?;
+        println!("Nginx 隔离预检通过（部署时将重新读取 DNS 并再次检查）。");
         ensure!(!unfinished, "仍需处理未完成的部署事务");
         return Ok(());
     }
-    if matches!(cmd.as_str(), "list" | "check" | "authorize" | "revoke") {
+    if matches!(
+        cmd.as_str(),
+        "list" | "check" | "authorize" | "revoke" | "migrate" | "migrate-apply"
+    ) {
         ensure!(
             !unfinished,
             "存在未完成的部署事务，请先执行 sudo lanqin-node cert preflight，勿删除 journal"
         );
         return match cmd.as_str() {
             "authorize" => configure(true),
+            "migrate" | "migrate-apply" => native::migrate(cmd == "migrate-apply"),
             "revoke" => {
                 let id = args.next();
                 let yes = args.next();
@@ -1576,6 +1728,85 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_release_journals_can_still_be_read() {
+        let old = r#"{"id":"site","order":"order","new":"new","old":"old"}"#;
+        let journal: Journal = serde_json::from_str(old).unwrap();
+        assert!(journal.pair.is_none() && journal.first_chain.is_none());
+        assert_eq!(serde_json::to_string(&journal).unwrap(), old);
+    }
+
+    // The Linux verify job installs nginx-light. Use its parser only; never
+    // load the machine's vhosts, contact a backend or signal a running master.
+    #[test]
+    fn global_nginx_test_includes_unrelated_vhosts() -> Result<()> {
+        let binary = Path::new("/usr/sbin/nginx");
+        if !binary.is_file() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("nginx.conf");
+        let other = tmp.path().join("other.conf");
+        fs::write(
+            &config,
+            r#"
+            pid nginx.pid;
+            error_log stderr;
+            events {}
+            http {
+                access_log off;
+                client_body_temp_path body;
+                proxy_temp_path proxy;
+                fastcgi_temp_path fastcgi;
+                uwsgi_temp_path uwsgi;
+                scgi_temp_path scgi;
+                server { listen 127.0.0.1:18789; server_name target.test; return 204; }
+                include other.conf;
+            }
+        "#,
+        )?;
+        for (action, problem) in [
+            ("return 200;", None),
+            ("proxy_pass http://192.0.2.1/;", None),
+            ("proxy_pass http://localhost/;", None),
+            (
+                "proxy_pass http://bad..invalid/;",
+                Some(NginxIssue::DnsResolutionFailed),
+            ),
+            ("not_a_directive;", Some(NginxIssue::ConfigInvalid)),
+        ] {
+            fs::write(
+                &other,
+                format!(
+                    "server {{ listen 127.0.0.1:18789; server_name other.test; location / {{ {action} }} }}"
+                ),
+            )?;
+            let mut cmd = Command::new(binary);
+            cmd.arg("-t")
+                .arg("-p")
+                .arg(tmp.path().join(""))
+                .arg("-c")
+                .arg(&config);
+            let (status, stderr) = run_isolated(cmd)?;
+            let actual = (!status.success())
+                .then(|| nginx_guard::classify(Operation::Test, status.code(), &stderr));
+            assert_eq!(actual, problem, "{action}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolver_link_to_writable_tree_is_not_authoritative() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("managed");
+        let link = tmp.path().join("resolv.conf");
+        fs::write(&target, "nameserver 192.0.2.1\n")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o666))?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(resolver_snapshot(&link).is_err());
+        Ok(())
+    }
 
     #[test]
     fn missing_vhost_is_reported_without_paths_or_install_permission() -> Result<()> {

@@ -127,7 +127,7 @@ impl Component {
                 _ => return Health::Failed,
             }
         }
-        if self == Self::Cert && service(CERT) == "failed" {
+        if self == Self::Cert && (service(CERT) == "failed" || service(NATIVE) == "failed") {
             return Health::Failed;
         }
         result
@@ -173,6 +173,34 @@ fn cache() -> Result<TempDir> {
     sources::version(&release)?;
     Ok(release)
 }
+// The CLI and each installed component can be updated independently.
+// A matching CLI version is not evidence that a previous upgrade finished.
+pub(super) fn differs(target: Component, release: &TempDir, verbose: bool) -> Result<bool> {
+    if target == Component::Ssh {
+        run(fixed("/usr/bin/tar")
+            .current_dir(release.path())
+            .args(["--no-same-owner", "-xzf", maintenance::AGENT_PACKAGE, "--"])
+            .args(SSH_FILES))?;
+    }
+    let mut changed = false;
+    for &name in target.files() {
+        let path = destination(name);
+        let source = release.path().join(name);
+        if name == NATIVE && !source.try_exists()? {
+            continue; // Legacy signed bundle.
+        }
+        let expected = fs::read(source)?;
+        let valid = matches_file(Path::new(&path), &expected, path.starts_with(BIN));
+        if !valid {
+            println!("[缺失、权限异常或内容不同] {path}");
+            changed = true;
+        } else if verbose {
+            println!("[一致] {path}");
+        }
+    }
+    Ok(changed)
+}
+
 fn check() -> Result<()> {
     let release = cache().context("本机发行包不可用或验签失败；请先恢复签名缓存")?;
     println!(
@@ -185,31 +213,8 @@ fn check() -> Result<()> {
             println!("{}：未安装，跳过", target.label());
             continue;
         }
-        if target == Component::Ssh {
-            run(fixed("/usr/bin/tar")
-                .current_dir(release.path())
-                .args(["--no-same-owner", "-xzf", maintenance::AGENT_PACKAGE, "--"])
-                .args(SSH_FILES))?;
-        }
-        for &name in target.files() {
-            let path = destination(name);
-            let source = release.path().join(name);
-            if name == NATIVE && !source.try_exists()? {
-                continue; // Legacy signed bundle.
-            }
-            let expected = fs::read(source)?;
-            let valid = matches_file(Path::new(&path), &expected, path.starts_with(BIN));
-            println!(
-                "{} {path}",
-                if valid {
-                    "[一致]"
-                } else {
-                    "[缺失、权限异常或内容不同]"
-                }
-            );
-            if !valid {
-                errors += 1
-            }
+        if differs(target, &release, true)? {
+            errors += 1;
         }
         if target.health() == Health::Incomplete {
             println!("{}：请检查配对和授权文件", target.label());
@@ -328,6 +333,17 @@ mod tests {
     fn component_inventory_does_not_confuse_idle_and_missing() {
         let cert = Component::Cert;
         let active = |_: &str| "active".to_owned();
+        assert_eq!(
+            cert.inspect(
+                |_| true,
+                |unit| if unit == NATIVE {
+                    "failed".into()
+                } else {
+                    active(unit)
+                }
+            ),
+            Health::Failed
+        );
         assert_eq!(cert.inspect(|_| false, active), Health::Missing);
         assert_eq!(cert.inspect(|p| p == CERT_ID, active), Health::Retained);
         assert_eq!(cert.inspect(|p| p != HELPER, active), Health::Incomplete);

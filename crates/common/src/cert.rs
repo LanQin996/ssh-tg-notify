@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum LocalIssue {
     ConfigMissing,
     PanelSslDrift,
+    LegacyHttpsMigration,
     FileMissing,
     PermissionDenied,
     ValidationFailed,
@@ -39,14 +40,97 @@ pub enum Request {
     Prepare { task: Task },
     Install { task: Task, chain: String },
 }
+// No untrusted strings in diagnostics: the controller is not necessarily
+// authorized to know the names of other virtual hosts on this node.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NginxIssue {
+    DnsResolutionFailed,
+    ConfigInvalid,
+    PermissionDenied,
+    SandboxRestricted,
+    ProtectedHome,
+    BinaryNotFound,
+    PreflightTimeout,
+    ReloadFailed,
+}
+
+impl std::fmt::Display for NginxIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.details().0)
+    }
+}
+impl std::error::Error for NginxIssue {}
+
+impl NginxIssue {
+    pub fn details(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::DnsResolutionFailed => (
+                "nginx_dns_resolution_failed",
+                "Nginx 上游域名解析失败",
+                "检查全部站点的上游域名、系统 DNS 及隔离策略",
+            ),
+            Self::ConfigInvalid => (
+                "nginx_config_invalid",
+                "Nginx 配置检查失败",
+                "检查全局配置及包含的站点文件",
+            ),
+            Self::PermissionDenied => (
+                "nginx_permission_denied",
+                "Nginx 文件访问被拒绝",
+                "核对文件权限、所有者和路径",
+            ),
+            Self::SandboxRestricted => (
+                "nginx_sandbox_restricted",
+                "Nginx 隔离服务受限或无法启动",
+                "检查 systemd-run、隔离目录和网络策略",
+            ),
+            Self::ProtectedHome => (
+                "nginx_protected_home",
+                "Nginx 引用了 ProtectHome 保护的路径",
+                "请在本机执行 sudo lanqin-node cert trust 检查上游信任证书",
+            ),
+            Self::BinaryNotFound => (
+                "nginx_binary_not_found",
+                "找不到宝塔 Nginx",
+                "检查本机 Nginx 安装路径",
+            ),
+            Self::PreflightTimeout => (
+                "nginx_preflight_timeout",
+                "Nginx 配置检查超时",
+                "检查解析延迟及磁盘负载",
+            ),
+            Self::ReloadFailed => (
+                "nginx_reload_failed",
+                "Nginx 重载或 HTTPS 指纹验证失败",
+                "核对回滚结果、Nginx 状态及本机 HTTPS 证书",
+            ),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, tag = "result", rename_all = "snake_case")]
 pub enum Reply {
-    Sites { sites: Vec<Site> },
-    Csr { csr: String },
-    Done { state: String, fingerprint: String },
+    Sites {
+        sites: Vec<Site>,
+    },
+    Csr {
+        csr: String,
+    },
+    Done {
+        state: String,
+        fingerprint: String,
+    },
     // Only a category crosses the socket, never stderr, a path or PEM data.
-    PreflightFailed { home: bool },
+    PreflightFailed {
+        home: bool,
+    },
+    NginxFailed {
+        issue: NginxIssue,
+        // None: no transaction started. Otherwise the rollback outcome.
+        rolled_back: Option<bool>,
+    },
     Wait,
     Denied,
 }

@@ -213,15 +213,15 @@ impl Plan<'_> {
 }
 
 fn validate() -> Result<()> {
-    nginx_cmd(&["-t"]).context("宿主机 Nginx 配置检查失败")?;
-    preflight(true).map_err(|_| anyhow::anyhow!("Nginx 隔离预检未通过"))
+    host_test().context("宿主机 Nginx 配置检查失败")?;
+    preflight().context("Nginx 隔离预检未通过")
 }
 
 fn apply_batch(plans: &[Plan<'_>]) -> Result<()> {
     if plans.is_empty() {
         return validate();
     }
-    nginx_cmd(&["-t"]).context("原配置在宿主机检查失败，未修改配置")?;
+    host_test().context("原配置在宿主机检查失败，未修改配置")?;
     for p in plans {
         p.prepare()
             .with_context(|| format!("{}：准备失败，未改写站点", p.grant.sni))?;
@@ -282,7 +282,7 @@ fn scan(sites: &[Grant]) -> Result<Vec<Plan<'_>>> {
         }
     }
     println!(
-        "已扫描 {} 个授权站点：待更新 {}，无需变更 {}，需人工核对 {skipped}。",
+        "上游信任证书：已扫描 {} 个授权站点，待更新 {}，未计划更新 {}，需人工核对 {skipped}。",
         sites.len(),
         plans.len(),
         sites.len() - plans.len() - skipped
@@ -374,6 +374,14 @@ pub(super) fn automatic(lock: File) -> Result<()> {
     let plans = scan(&sites)?;
     let journal = root("journal");
     let pending = journal.try_exists()?;
+    // Recovery can replace the certificate underneath a preview. Do not
+    // prepare or replay legacy plans across that boundary.
+    let migrations = if pending {
+        println!("先处理证书事务；恢复后请重新运行 cert auto 核对历史 HTTPS 配置。");
+        native::Migrations::default()
+    } else {
+        native::scan(&sites, true)?
+    };
     let timer = state(TIMER)?;
     ensure!(
         matches!(timer.as_str(), "active" | "inactive" | "failed"),
@@ -389,16 +397,16 @@ pub(super) fn automatic(lock: File) -> Result<()> {
             "{} 有未完成的事务。请确认已核对备份、无其他程序写入。恢复可能还原旧证书并重载 Nginx。",
             site.sni
         );
-    } else if !plans.is_empty() {
-        println!("配置检查通过后将重载 Nginx。");
+    } else if !plans.is_empty() || !migrations.is_empty() {
+        println!("将按清单更新配置，逐站备份并切换历史 HTTPS，检查通过后重载 Nginx。");
     }
     if plans.is_empty() {
         validate()?;
-        if !pending && timer == "active" {
-            inspect(true)?;
-            println!("预检通过，无遗留事务，定时器已运行。未改动配置或服务。");
-            return Ok(());
-        }
+    }
+    if policy::auto_check_only(plans.is_empty(), migrations.is_empty(), pending, &timer) {
+        inspect(true)?;
+        println!("预检通过，无遗留事务，定时器已运行。未改动配置或服务。");
+        return Ok(());
     }
     println!(
         "确认执行以上操作？将暂停定时器，检查通过后启动自动同步并立即同步一次（可能部署已批准的证书）。[y/N]"
@@ -407,36 +415,50 @@ pub(super) fn automatic(lock: File) -> Result<()> {
         println!("已取消，未修改配置或服务。");
         return Ok(());
     }
-    if timer != "inactive" {
-        systemctl(&["stop", TIMER])?;
-    }
+    policy::pause_for_maintenance(
+        timer == "active",
+        || {
+            for unit in [SYNC, RECOVER, "lanqin-cert-native.service"] {
+                ensure!(
+                    matches!(state(unit)?.as_str(), "inactive" | "failed"),
+                    "{unit} 正在运行，请等待结束后重新执行 cert auto"
+                );
+            }
+            Ok(())
+        },
+        |enable| systemctl(&[if enable { "start" } else { "stop" }, TIMER]),
+    )?;
     println!("定时器已暂停，若中途失败请先检查提示，不要删除 journal。");
-    for unit in [SYNC, RECOVER] {
-        ensure!(
-            matches!(state(unit)?.as_str(), "inactive" | "failed"),
-            "{unit} 正在运行，请等待结束后重新执行 cert auto"
-        );
-    }
     apply_batch(&plans)?;
-    // Both services acquire the same lock. Do not start them while holding it.
+    // Recovery and sync acquire this lock themselves. Reacquire it before
+    // inspecting the recovered pair, never read a half-written certificate.
     if pending {
-        drop(lock);
+        lock.unlock()?;
         systemctl(&["start", RECOVER])?;
+        lock.lock()?;
         ensure!(!journal.try_exists()?, "恢复未完成，已停止自动处理");
         println!("遗留事务已处理。若主控计划已暂停，仍需在主控核对后恢复。");
     } else {
         if !plans.is_empty() {
-            nginx_cmd(&["-s", "reload"])?;
+            checked_reload()?;
         }
-        drop(lock);
+        migrations.apply(true)?;
     }
     inspect(true).context("站点检查未通过，定时器保持暂停")?;
-    ensure!(!journal.try_exists()?, "发现新的未完成事务，未启动同步");
-    systemctl(&["start", "lanqin-cert-helper.socket"])?;
-    systemctl(&["start", SYNC])
-        .context("同步未成功，定时器保持暂停。请检查 sudo lanqin-node logs cert -n 40")?;
     ensure!(
-        !journal.try_exists()?,
+        !journal.try_exists()? && !root("native-journal").try_exists()?,
+        "发现新的未完成事务，未启动同步"
+    );
+    drop(lock);
+    systemctl(&["start", "lanqin-cert-helper.socket"])?;
+    // Wants= starts the ordered native job, but waiting for SYNC alone
+    // can return while native still holds a journal or is about to fail.
+    systemctl(&["start", SYNC, "lanqin-cert-native.service"])
+        .context("同步或原生切换未成功，定时器保持暂停。请检查 sudo lanqin-node logs cert -n 40")?;
+    ensure!(
+        !journal.try_exists()?
+            && !root("native-journal").try_exists()?
+            && !root("native-pending").try_exists()?,
         "同步后仍有未完成事务，定时器保持暂停"
     );
     systemctl(&["start", TIMER])?;

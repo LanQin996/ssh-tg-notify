@@ -1,4 +1,4 @@
-# SSH-TG Notify · Rust Edition 1.20.0
+# SSH-TG Notify · Rust Edition 1.20.1
 
 [版本变更](CHANGELOG.md) · [验证记录](VERIFICATION.md)
 
@@ -325,6 +325,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 python3 -B tests/test_hardening.py
+python3 -B tests/test_cert_upgrade.py
 python3 -B tests/test_image.py
 python3 -B tests/test_nginx.py    # 仅在隔离构建机执行，需空闲回环端口 8787、18787
 CC_aarch64_unknown_linux_musl=musl-gcc cargo build --workspace --release --locked --target "$arch-unknown-linux-musl"

@@ -1,6 +1,7 @@
 [Unit]
 Description=Recover interrupted LanQin certificate transaction
-After=local-fs.target network.target nginx.service
+After=local-fs.target network-online.target nginx.service
+Wants=network-online.target
 Before=lanqin-cert.service
 ConditionPathExists=/var/lib/lanqin-helper/journal
 
@@ -12,7 +13,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/lanqin-helper /www/server/panel/vhost/cert -/www/wwwlogs -/www/server/nginx/logs
+InaccessiblePaths=-/var/lib/lanqin-cert -/etc/ssh-tg
+ReadWritePaths=/var/lib/lanqin-helper /www/server/panel/vhost/cert
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

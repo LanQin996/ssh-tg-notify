@@ -103,6 +103,7 @@ jobs:
           bash -n docker-hub.sh
           bash -n deploy/package-docker.sh
           python3 -B tests/test_hardening.py
+          python3 -B tests/test_cert_upgrade.py
           python3 -B tests/test_image.py
           python3 -B tests/test_nginx.py
       - name: Build and smoke-test native static binaries
@@ -284,7 +285,9 @@ jobs:
           notes="已附签名、公钥和首装引导。ghfast.top 仅作为第三方兜底。引导 SHA-256: $(sha256sum lanqin-bootstrap.sh | cut -d ' ' -f1)。"
           changes="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/CHANGELOG.md"
           summary="支持 x86_64 与 ARM64。详见[版本变更]($changes)。"
-          if [[ "$GITHUB_REF_NAME" == v1.20.0 ]]; then
+          if [[ "$GITHUB_REF_NAME" == v1.20.1 ]]; then
+            summary+=$'\n\n修复域名反代预检失败及 cert auto 漏检历史 HTTPS 配置。升级后请核对旧 DNS 放行 drop-in，使用 cert migrate 预览宝塔原生迁移。部分站点受阻时同步返回 78。'
+          elif [[ "$GITHUB_REF_NAME" == v1.20.0 ]]; then
             summary+=$'\n\n本次包含 v1.16.1 至 v1.20.0：修复多渠道通知合并，新增队列与批次重试、分机批量管理、标签、维护模式、离线历史和分层登录风控，优化 SQLite 读写与自动快照。\n\n**升级提示**：请先备份数据。使用 Nginx 的管理面板请同步 deploy/nginx.conf，仅将 /ui-api/settings 的请求体上限调整为 192k，避免保存多条策略时报 413。'
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \

@@ -27,6 +27,7 @@
 !deploy/Caddyfile
 !deploy/systemd/
 !deploy/systemd/*.service
+!deploy/systemd/nginx-guard.properties
 !deploy/systemd/lanqin-cert.timer
 !deploy/systemd/lanqin-cert-helper.socket
 web/node_modules/
